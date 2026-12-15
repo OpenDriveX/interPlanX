@@ -7,6 +7,8 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/interPlanX/"><img src="https://img.shields.io/pypi/v/interPlanX" alt="PyPI" /></a>
+  <img src="https://img.shields.io/badge/python-3.10+-important" alt="Python version" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 License" /></a>
   <a href="https://arxiv.org/abs/2404.07569"><img src="https://img.shields.io/badge/arXiv-2404.07569-b31b1b.svg" alt="interPlan Paper" /></a>
 </p>
