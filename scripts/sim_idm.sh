@@ -2,7 +2,7 @@ EXPERIMENT=sim_interplan_idm
 NUPLAN_EXP_ROOT=~/interplan_workspace/exp/
 INTERPLAN_PLUGIN_ROOT=~/interplan_workspace/interplan-plugin
 
-python $INTERPLAN_PLUGIN_ROOT/interplan/planning/script/run_simulation.py \
+python -m interplan.planning.script.run_simulation \
 +simulation=default_interplan_benchmark \
 planner=idm_planner \
 scenario_filter=interplan10 \

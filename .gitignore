@@ -20,6 +20,7 @@ _ext
 *.out
 *.pdf
 *.png
+!docs/assets/*.png
 .project
 *.pth.tar
 *.pyc
@@ -29,6 +30,13 @@ _ext
 .vscode/*
 *.swp
 .tox/*
-.pytest_cache/*
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.agents/
+.venv/
+build/
+dist/
+wheelhouse/
 docs/_build/
 docs/generated/

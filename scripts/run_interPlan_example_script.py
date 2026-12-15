@@ -1,8 +1,10 @@
-import hydra
 import os
-from pathlib import Path
-from nuplan.planning.script.run_simulation import main as main_simulation
 import warnings
+from pathlib import Path
+
+import hydra
+from nuplan.planning.script.run_simulation import main as main_simulation
+
 warnings.filterwarnings('ignore', message="(.|\n)*invalid value encountered in line_locate_point")
 
 #-------------------------------------------------
@@ -16,7 +18,7 @@ CONFIG_PATH = os.path.join(path_to_devkit, config_path)
 CONFIG_NAME = 'default_simulation'
 
 experiments_path = "/home/USER/scripts/" # For example
-SAVE_DIR = Path(experiments_path + "Experiments") 
+SAVE_DIR = Path(experiments_path + "Experiments")
 CHECKPOINT_PDM = Path(experiments_path + "model_checkpoints/checkpoints/pdm_open_checkpoint.ckpt")
 CHECKPOINT_GCPGP = Path(experiments_path + "model_checkpoints/checkpoints/gc_pgp_checkpoint.ckpt")
 CHECKPOINT_URBANDRIVER = Path(experiments_path + "model_checkpoints/checkpoints/urbandriver_checkpoint.ckpt")
@@ -33,10 +35,10 @@ DATASET_PARAMS = [
 
     f"planner.pdm_open_planner.checkpoint_path={CHECKPOINT_PDM}",
     f"planner.urban_driver_planner.checkpoint_path={CHECKPOINT_URBANDRIVER}" ,
-    f"planner.gc_pgp_planner.checkpoint_path={CHECKPOINT_GCPGP}", 
+    f"planner.gc_pgp_planner.checkpoint_path={CHECKPOINT_GCPGP}",
     "+model@urban_driver_model=urban_driver_open_loop_model",
-    "+model@gc_pgp_model=gc_pgp_model", 
-    
+    "+model@gc_pgp_model=gc_pgp_model",
+
     'hydra.searchpath=[\
         \"pkg://interplan.planning.script.config.common\", \
         \"pkg://interplan.planning.script.config.simulation\", \
@@ -44,7 +46,7 @@ DATASET_PARAMS = [
         \"pkg://nuplan_garage.planning.script.config.common\", \
         \"pkg://nuplan_garage.planning.script.config.simulation\",\
         \"pkg://nuplan.planning.script.config.common\", \
-        \"pkg://nuplan.planning.script.experiments\"]', 
+        \"pkg://nuplan.planning.script.experiments\"]',
                 ]
 
 # Name of the experiment

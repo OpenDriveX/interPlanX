@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "interPlanX"
+version = "0.1.0"
+description = "Modernized, dual-mode (algo_exact / math_exact) accelerated drop-in fork of the interPlan autonomous driving benchmark built on nuplan-devkitX."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "Wenlian Liu" },
+]
+keywords = [
+    "autonomous-driving",
+    "interplan",
+    "nuplan",
+    "motion-planning",
+    "closed-loop-evaluation",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "hydra-core>=1.3",
+    "nuplan-devkitx>=0.1.0",
+    "numpy>=1.26",
+    "omegaconf>=2.3,<2.4",
+    "pandas>=2.0",
+    "PyYAML>=6.0",
+    "scipy>=1.11",
+    "Shapely>=2.0",
+    "tqdm>=4.65",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch>=2.1",
+    "torchmetrics>=1.2",
+]
+dev = [
+    "build>=1.0",
+    "pytest>=8.0",
+    "python-flint>=0.6",
+    "ruff>=0.8",
+    "scalene>=1.5",
+]
+
+[project.scripts]
+interplan-sim = "interplan.planning.script.run_simulation:main"
+
+[project.urls]
+Homepage = "https://github.com/OpenDriveX/interPlanX"
+Repository = "https://github.com/OpenDriveX/interPlanX"
+Issues = "https://github.com/OpenDriveX/interPlanX/issues"
+Upstream = "https://github.com/mh0797/interPlan"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["interplan*"]
+
+[tool.setuptools.package-data]
+interplan = ["**/*.yaml", "**/*.yml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

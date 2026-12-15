@@ -4,7 +4,7 @@ INTERPLAN_PLUGIN_ROOT=~/interplan_workspace/interplan-plugin
 
 CHECKPOINT_PATH=/path/to/checkpoints/gc_pgp_checkpoint.ckpt
 
-python $INTERPLAN_PLUGIN_ROOT/interplan/planning/script/run_simulation.py \
+python -m interplan.planning.script.run_simulation \
 +simulation=default_interplan_benchmark \
 scenario_filter=interplan10 \
 planner=ml_planner \

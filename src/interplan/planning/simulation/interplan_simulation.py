@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional, Tuple, Type
+
+import numpy as np
+from nuplan._fast.config import is_exact_math_mode, is_fast_cpp_enabled, is_fast_enabled
+from nuplan._fast.exact_math import (
+    algo_polyline_index_project,
+    build_algo_polyline_index,
+    build_exact_polyline_index,
+    exact_polyline_index_project,
+    exact_polyline_project_point,
+)
+from nuplan.common.actor_state.ego_state import EgoState
+from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
+from nuplan.planning.simulation.callback.abstract_callback import AbstractCallback
+from nuplan.planning.simulation.callback.multi_callback import MultiCallback
+from nuplan.planning.simulation.history.simulation_history import (
+    SimulationHistory,
+    SimulationHistorySample,
+)
+from nuplan.planning.simulation.history.simulation_history_buffer import (
+    SimulationHistoryBuffer,
+)
+from nuplan.planning.simulation.planner.abstract_planner import (
+    PlannerInitialization,
+    PlannerInput,
+)
+from nuplan.planning.simulation.simulation_setup import SimulationSetup
+from nuplan.planning.simulation.trajectory.abstract_trajectory import AbstractTrajectory
+from shapely import LineString, Point
+
+logger = logging.getLogger(__name__)
+
+
+def _extract_xy(point: Any) -> Tuple[float, float]:
+    """Extract 2D (x, y) coordinates from StateSE2, Point2D, Shapely Point, or 2-sequence."""
+    if hasattr(point, "x"):
+        return (float(point.x), float(point.y))
+    return (float(point[0]), float(point[1]))
+
+
+class Simulation:
+    """
+    This class queries data for initialization of a planner, and propagates simulation a step forward based on the
+        planned trajectory of a planner.
+    """
+
+    def __init__(
+        self,
+        simulation_setup: SimulationSetup,
+        callback: Optional[AbstractCallback] = None,
+        simulation_history_buffer_duration: float = 2,
+    ):
+        """
+        Create Simulation.
+        :param simulation_setup: Configuration that describes the simulation.
+        :param callback: A callback to be executed for this simulation setup
+        :param simulation_history_buffer_duration: [s] Duration to pre-load scenario into the buffer.
+        """
+        if (
+            simulation_history_buffer_duration
+            < simulation_setup.scenario.database_interval
+        ):
+            raise ValueError(
+                f"simulation_history_buffer_duration {simulation_history_buffer_duration} has to be larger than the scenario database_interval {simulation_setup.scenario.database_interval}"
+            )
+
+        # Store all engines
+        self._setup = simulation_setup
+
+        # Proxy
+        self._time_controller = simulation_setup.time_controller
+        self._ego_controller = simulation_setup.ego_controller
+        self._observations = simulation_setup.observations
+        self._scenario = simulation_setup.scenario
+        self._callback = MultiCallback([]) if callback is None else callback
+
+        # History where the steps of a simulation are stored
+        self._history = SimulationHistory(
+            self._scenario.map_api, self._scenario.get_mission_goal()
+        )
+
+        # Rolling window of past states
+        # We add self._scenario.database_interval to the buffer duration here to ensure that the minimum
+        # simulation_history_buffer_duration is satisfied
+        self._simulation_history_buffer_duration = (
+            simulation_history_buffer_duration + self._scenario.database_interval
+        )
+
+        # The + 1 here is to account for duration. For example, 20 steps at 0.1s starting at 0s will have a duration
+        # of 1.9s. At 21 steps the duration will achieve the target 2s duration.
+        self._history_buffer_size = (
+            int(
+                self._simulation_history_buffer_duration
+                / self._scenario.database_interval
+            )
+            + 1
+        )
+        self._history_buffer: Optional[SimulationHistoryBuffer] = None
+
+        # Flag that keeps track whether simulation is still running
+        self._is_simulation_running = True
+        self._cached_expert_traj_ref: Any = None
+        self._cached_expert_traj_sig: Optional[Tuple[int, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = None
+        self._cached_expert_linestring: Optional[LineString] = None
+        self._cached_expert_xy: Optional[np.ndarray] = None
+        self._cached_expert_exact_cap: Any = None
+        self._cached_expert_algo_cap: Any = None
+        self._cached_goal_progress: dict = {}
+
+    def __reduce__(self) -> Tuple[Type[Simulation], Tuple[Any, ...]]:
+        """
+        Hints on how to reconstruct the object when pickling.
+        :return: Object type and constructor arguments to be used.
+        """
+        return self.__class__, (
+            self._setup,
+            self._callback,
+            self._simulation_history_buffer_duration,
+        )
+
+    def is_simulation_running(self) -> bool:
+        """
+        Check whether a simulation reached the end
+        :return True if simulation hasn't reached the end, otherwise false.
+        """
+        return not self._time_controller.reached_end() and self._is_simulation_running
+
+    def reset(self) -> None:
+        """
+        Reset all internal states of simulation.
+        """
+        # Clear created log
+        self._history.reset()
+
+        # Reset all simulation internal members
+        self._setup.reset()
+
+        # Clear history buffer
+        self._history_buffer = None
+
+        # Restart simulation
+        self._is_simulation_running = True
+        self._cached_expert_traj_ref = None
+        self._cached_expert_traj_sig = None
+        self._cached_expert_linestring = None
+        self._cached_expert_xy = None
+        self._cached_expert_exact_cap = None
+        self._cached_expert_algo_cap = None
+        self._cached_goal_progress.clear()
+
+    def initialize(self) -> PlannerInitialization:
+        """
+        Initialize the simulation
+         - Initialize Planner with goals and maps
+        :return data needed for planner initialization.
+        """
+        self.reset()
+
+        # Initialize history from scenario
+        self._history_buffer = SimulationHistoryBuffer.initialize_from_scenario(
+            self._history_buffer_size,
+            self._scenario,
+            self._observations.observation_type(),
+        )
+
+        # Initialize observations
+        self._observations.initialize()
+
+        # Add the current state into the history buffer
+        self._history_buffer.append(
+            self._ego_controller.get_state(), self._observations.get_observation()
+        )
+
+        # Return the planner initialization structure for this simulation
+        return PlannerInitialization(
+            route_roadblock_ids=self._scenario.get_route_roadblock_ids(),
+            mission_goal=self._scenario.get_mission_goal(),
+            map_api=self._scenario.map_api,
+        )
+
+    def get_planner_input(self) -> PlannerInput:
+        """
+        Construct inputs to the planner for the current iteration step
+        :return Inputs to the planner.
+        """
+        if self._history_buffer is None:
+            raise RuntimeError("Simulation was not initialized!")
+
+        if not self.is_simulation_running():
+            raise RuntimeError(
+                "Simulation is not running, stepping can not be performed!"
+            )
+
+        # Extract current state
+        iteration = self._time_controller.get_iteration()
+
+        # Extract traffic light status data
+        traffic_light_data = list(
+            self._scenario.get_traffic_light_status_at_iteration(iteration.index)
+        )
+        logger.debug(f"Executing {iteration.index}!")
+        return PlannerInput(
+            iteration=iteration,
+            history=self._history_buffer,
+            traffic_light_data=traffic_light_data,
+        )
+
+    def propagate(self, trajectory: AbstractTrajectory) -> None:
+        """
+        Propagate the simulation based on planner's trajectory and the inputs to the planner
+        This function also decides whether simulation should still continue. This flag can be queried through
+        reached_end() function
+        :param trajectory: computed trajectory from planner.
+        """
+        if self._history_buffer is None:
+            raise RuntimeError("Simulation was not initialized!")
+
+        if not self.is_simulation_running():
+            raise RuntimeError(
+                "Simulation is not running, simulation can not be propagated!"
+            )
+
+        # Measurements
+        iteration = self._time_controller.get_iteration()
+        ego_state, observation = self._history_buffer.current_state
+        traffic_light_status = list(
+            self._scenario.get_traffic_light_status_at_iteration(iteration.index)
+        )
+
+        # Add new sample to history
+        logger.debug(f"Adding to history: {iteration.index}")
+        self._history.add_sample(
+            SimulationHistorySample(
+                iteration, ego_state, trajectory, observation, traffic_light_status
+            )
+        )
+
+        # Propagate state to next iteration
+        next_iteration = self._time_controller.next_iteration()
+
+        # Propagate state
+        if next_iteration and not self.goal_reached(ego_state):
+            self._ego_controller.update_state(
+                iteration, next_iteration, ego_state, trajectory
+            )
+            self._observations.update_observation(
+                iteration, next_iteration, self._history_buffer
+            )
+        else:
+            self._is_simulation_running = False
+
+        # Append new state into history buffer
+        self._history_buffer.append(
+            self._ego_controller.get_state(), self._observations.get_observation()
+        )
+
+    @property
+    def scenario(self) -> AbstractScenario:
+        """
+        :return: used scenario in this simulation.
+        """
+        return self._scenario
+
+    @property
+    def setup(self) -> SimulationSetup:
+        """
+        :return: Setup for this simulation.
+        """
+        return self._setup
+
+    @property
+    def callback(self) -> AbstractCallback:
+        """
+        :return: Callback for this simulation.
+        """
+        return self._callback
+
+    @property
+    def history(self) -> SimulationHistory:
+        """
+        :return History from the simulation.
+        """
+        return self._history
+
+    @property
+    def history_buffer(self) -> SimulationHistoryBuffer:
+        """
+        :return SimulationHistoryBuffer from the simulation.
+        """
+        if self._history_buffer is None:
+            raise RuntimeError(
+                "_history_buffer is None. Please initialize the buffer by calling Simulation.initialize()"
+            )
+        return self._history_buffer
+
+    def goal_reached(self, ego_state: EgoState) -> bool:
+        if not is_fast_enabled():
+            expert_trajectory = LineString(self._scenario.modified_expert_trajectory)
+            return bool(
+                expert_trajectory.line_locate_point(Point(*ego_state.center))
+                > expert_trajectory.line_locate_point(Point(*self._scenario.get_mission_goal())) - 0.1
+            )
+
+        raw_traj = self._scenario.modified_expert_trajectory
+        n_pts = len(raw_traj)
+        if n_pts == 0:
+            return False
+        # O(1) cache signature: modified_expert_trajectory is immutable per scenario in standard
+        # ModifiedNuPlanScenario runs; sampling (len, first, mid, last) avoids O(N) per-step checks
+        # while catching replacements, reversals, and length changes (reset() clears all caches).
+        traj_sig = (n_pts, _extract_xy(raw_traj[0]), _extract_xy(raw_traj[n_pts // 2]), _extract_xy(raw_traj[-1]))
+        if (
+            getattr(self, "_cached_expert_xy", None) is None
+            or getattr(self, "_cached_expert_traj_ref", None) is not raw_traj
+            or getattr(self, "_cached_expert_traj_sig", None) != traj_sig
+        ):
+            coords_xy = [_extract_xy(p) for p in raw_traj]
+            self._cached_expert_traj_ref = raw_traj
+            self._cached_expert_traj_sig = traj_sig
+            self._cached_expert_linestring = None
+            self._cached_expert_exact_cap = None
+            self._cached_expert_algo_cap = None
+            self._cached_expert_xy = (
+                np.ascontiguousarray(coords_xy, dtype=np.float64)
+                if coords_xy
+                else np.empty((0, 2), dtype=np.float64)
+            )
+            self._cached_goal_progress.clear()
+
+        exact_mode = is_exact_math_mode()
+        cpp_enabled = is_fast_cpp_enabled()
+        expert_xy = self._cached_expert_xy
+        cap = None
+        if cpp_enabled:
+            if exact_mode:
+                cap = getattr(self, "_cached_expert_exact_cap", None)
+                if cap is None and expert_xy.shape[0] >= 2:
+                    cap = build_exact_polyline_index(expert_xy)
+                    self._cached_expert_exact_cap = cap
+            else:
+                cap = getattr(self, "_cached_expert_algo_cap", None)
+                if cap is None and expert_xy.shape[0] >= 2:
+                    cap = build_algo_polyline_index(expert_xy)
+                    self._cached_expert_algo_cap = cap
+
+        def _project(px: float, py: float) -> float:
+            if exact_mode:
+                if cap is not None:
+                    res = exact_polyline_index_project(cap, px, py)
+                    if res is not None:
+                        return res
+                return exact_polyline_project_point(expert_xy, px, py)
+            if cap is not None:
+                res = algo_polyline_index_project(cap, px, py)
+                if res is not None:
+                    return res
+            ls = getattr(self, "_cached_expert_linestring", None)
+            if ls is None:
+                ls = LineString(expert_xy)
+                self._cached_expert_linestring = ls
+            return float(ls.project(Point(px, py)))
+
+        goal = self._scenario.get_mission_goal()
+        gx, gy = _extract_xy(goal)
+        goal_key = (exact_mode, cpp_enabled, gx, gy)
+        goal_prog = self._cached_goal_progress.get(goal_key)
+        if goal_prog is None:
+            goal_prog = _project(gx, gy)
+            self._cached_goal_progress[goal_key] = goal_prog
+
+        ec = ego_state.center
+        ego_prog = _project(float(ec.x), float(ec.y))
+        return bool(ego_prog > goal_prog - 0.1)

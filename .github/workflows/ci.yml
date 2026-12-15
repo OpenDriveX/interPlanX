@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Check ruff lint and optional lockfile
+        run: |
+          uvx ruff check
+          if [ -f uv.lock ]; then uv lock --check; fi
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build pure-Python wheel and sdist
+        run: uv build --out-dir dist
+      - name: Install wheel and test dependencies into isolated venv
+        run: |
+          uv venv --clear .venv --python ${{ matrix.python-version }}
+          if ! uv pip install --python .venv/bin/python dist/interplanx-*.whl pytest python-flint; then
+            uv pip install --python .venv/bin/python "git+https://github.com/OpenDriveX/nuplan-devkitX.git"
+            uv pip install --python .venv/bin/python dist/interplanx-*.whl pytest python-flint
+          fi
+      - name: Verify imports and dual-mode test suite
+        run: |
+          cd /tmp
+          "${{ github.workspace }}/.venv/bin/python" -c "import interplan, nuplan; print(interplan.__file__)"
+          NUPLAN_MATH_MODE=algo_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
+          NUPLAN_MATH_MODE=math_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
+          NUPLAN_FAST=0 "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"

@@ -1,0 +1,18 @@
+# @package _global_
+job_name: default_interplan_benchmark
+
+# Optional dual-mode passthrough for nuplan-devkitX / interPlanX:
+#   null -> inherit NUPLAN_MATH_MODE env var (default: algo_exact)
+#   algo_exact -> upstream-equivalent Pareto-accelerated mode (default)
+#   math_exact -> continuous mathematical/physical theoretical mode
+math_mode: null
+
+defaults:
+  - override /observation: idm_modified_agents_observation
+  - override /ego_controller: two_stage_controller
+  - override /planner: simple_planner
+  - override /simulation_metric: simulation_benchmark
+  - override /metric_aggregator:
+      - benchmark_weighted_average
+  - override /scenario_filter: benchmark_scenarios
+  - override /scenario_builder: interplan
