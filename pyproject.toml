@@ -9,7 +9,7 @@ description = "Modernized, dual-mode (algo_exact / math_exact) accelerated drop-
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 authors = [
     { name = "Wenlian Liu" },
 ]
