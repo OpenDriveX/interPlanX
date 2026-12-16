@@ -31,6 +31,27 @@ Full-scale closed-loop validation speed and accuracy comparison between unmodifi
 - Repeat determinism across 3 runs: `0.0` maximum score drift in both `algo_exact` and `math_exact`.
 - `math_exact` replaces upstream discrete IDM/kinematic approximations, polyline projection, and swept TTC quantization with continuous-time solvers, so its aggregate score differs from upstream and should be reported separately when publishing results.
 
+## Latest End-to-End Optimization Pass (338 Scenarios, 96 Workers)
+
+Same-harness 3-repeat median `[min..max]` comparison against prior baseline (`interPlanX@50457a5107` + `nuplan-devkitX@16bc6c33c3`) on the same dual Intel Xeon Platinum 8352V (144 logical CPUs) host with 96 persistent city-grouped `fork` workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`, deterministic per-scenario seeding). Cold-to-done wall time includes package import, Hydra composition, sequential scenario discovery, worker startup, warm simulation + metrics, `MetricFileCallback`, and `MetricAggregatorCallback`.
+
+| Metric | Prior Baseline (`algo_exact`) | Current (`algo_exact`) | Prior Baseline (`math_exact`) | Current (`math_exact`) |
+|---|---:|---:|---:|---:|
+| Cold-to-done wall time | 39.06 s [38.75..39.18] | **13.12 s** [12.96..14.18] (**2.98×**) | 36.06 s [35.44..36.33] | **14.30 s** [13.63..14.35] (**2.52×**) |
+| Scenario discovery wall time | 18.73 s [18.63..19.00] | **3.79 s** [3.74..4.01] (**4.94×**) | 17.46 s [17.28..17.78] | **4.02 s** [3.88..4.20] (**4.34×**) |
+| Worker spawn ready time | 8.24 s [7.91..8.37] | **1.87 s** [1.75..2.32] (**4.40×**) | 8.25 s [8.24..8.49] | **2.50 s** [1.85..2.64] (**3.29×**) |
+| Warm work wall time | 7.81 s [7.53..7.81] | **4.67 s** [4.32..4.97] (**1.67×**) | 6.05 s [6.03..6.29] | **4.84 s** [4.72..4.87] (**1.25×**) |
+| `MetricFileCallback` wall time | 2.10 s [2.08..2.12] | **0.88 s** [0.76..0.96] (**2.38×**) | 1.95 s [1.78..1.97] | **0.83 s** [0.69..0.89] (**2.34×**) |
+| Total simulation + metric CPU | 357.3 s | **217.0 s** (**1.65×**) | 298.5 s | **235.7 s** (**1.27×**) |
+| Simulation / metric CPU | 289.8 / 68.3 s | **194.8 / 22.2 s** (**1.49× / 3.07×**) | 232.6 / 64.9 s | **215.2 / 20.6 s** (**1.08× / 3.16×**) |
+| Per-scenario median / max | 0.811 / 4.085 s | **0.543 / 1.966 s** (**1.49× / 2.08×**) | 0.652 / 2.952 s | **0.606 / 1.788 s** (**1.08× / 1.65×**) |
+
+### Parity Against Prior Baseline (All 338 Scenarios)
+
+- **`algo_exact`**: aggregate union score `0.437911` (`benchmark_scenarios`: `0.441833`, `interplan10`: `0.308993`, `diff = -2.89e-14`), final pose med / p99 / max err `0.00e+00` / `6.99e-09` / `2.54e-08 m`, max non-`lane_changes_to_goal` metric diff `5.59e-11`, discrete agreement `338 / 338 (100.00%)`.
+- **`math_exact`**: aggregate union score `0.534262` (`benchmark_scenarios`: `0.539047`, `interplan10`: `0.204319`, `diff = 0.00e+00`), final pose max err `0.00e+00 m`, max non-`lane_changes_to_goal` metric diff `0.00e+00`, boolean discrete agreement `338 / 338 (100.00%)`.
+- **Repeat determinism (`PYTHONHASHSEED=1`, 3 runs)**: `0.00e+00` max pose and per-metric drift across all 338 scenarios in both `algo_exact` and `math_exact`. Upstream `lane_changes_to_goal` (`list(set(candidates))` over `NuPlanLaneConnector`) is kept unmodified to preserve upstream metric definitions.
+
 ## Reproducing Locally
 
 Run local speed and dual-mode parity benchmarks with [bench_interplan.py](bench_interplan.py):
