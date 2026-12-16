@@ -82,7 +82,8 @@ class AgentsModifier:
         log_file: str,
         token_list: str,
         modification_details_dictionary: Dict = {},
-        ego_lane = None
+        ego_lane=None,
+        ego_state: Optional[EgoState] = None,
     ) -> None:
         if not modification:
             logger.warning(
@@ -100,8 +101,10 @@ class AgentsModifier:
         self.mod_details = modification_details_dictionary
         self.map_api = map_api
         self.initial_tracked_objects = []
-        self.ego_state: EgoState = get_ego_state_for_lidarpc_token_from_db(
-            log_file, token_list[0]
+        self.ego_state: EgoState = (
+            ego_state
+            if ego_state is not None
+            else get_ego_state_for_lidarpc_token_from_db(log_file, token_list[0])
         )
         self.modified_ego_speed = (
             self.ego_state.dynamic_car_state.speed
@@ -115,6 +118,8 @@ class AgentsModifier:
         self.deleted_agents = []
         self._raw_store_bundle: Any = None
         self._raw_store_tried: bool = False
+        self._raw_store_frame0: Any = None
+        self._raw_store_frame0_tried: bool = False
         initial_tracked_objects_from_db = self.get_tracked_objects_from_db_at_iteration(0)
         self.max_track_id = (
             max(
@@ -139,7 +144,20 @@ class AgentsModifier:
         state = self.__dict__.copy()
         state["_raw_store_bundle"] = None
         state["_raw_store_tried"] = False
+        state["_raw_store_frame0"] = None
+        state["_raw_store_frame0_tried"] = False
         return state
+
+    def _ensure_raw_store_frame0(self) -> Any:
+        bundle0 = getattr(self, "_raw_store_frame0", None)
+        if bundle0 is None and not getattr(self, "_raw_store_frame0_tried", False):
+            self._raw_store_frame0_tried = True
+            if self.log_file and os.path.isfile(self.log_file) and self.token_list:
+                bundle0 = fetch_raw_tracked_objects_store_from_db(
+                    self.log_file, [self.token_list[0]]
+                )
+                self._raw_store_frame0 = bundle0
+        return bundle0
 
     def _ensure_raw_store(self) -> Any:
         bundle = getattr(self, "_raw_store_bundle", None)
@@ -156,7 +174,12 @@ class AgentsModifier:
         self, iteration: int, allowed_cats: Optional[FrozenSet[str]] = None
     ) -> TrackedObjects:
         if is_fast_enabled():
-            bundle = self._ensure_raw_store()
+            bundle = getattr(self, "_raw_store_bundle", None)
+            if bundle is None:
+                if iteration == 0:
+                    bundle = self._ensure_raw_store_frame0()
+                else:
+                    bundle = self._ensure_raw_store()
             if bundle is not None:
                 objs = materialize_tracked_objects_from_store(
                     bundle,
@@ -832,7 +855,15 @@ class ModifiedAgent(Agent):
 
     @classmethod
     def from_new_pose(cls, agent: AgentState, pose: StateSE2) -> AgentState:
-        return cls.from_agent_state(super().from_new_pose(agent, pose))
+        return cls(
+            tracked_object_type=agent.tracked_object_type,
+            oriented_box=OrientedBox.from_new_pose(agent.box, pose),
+            velocity=agent.velocity,
+            metadata=agent.metadata,
+            angular_velocity=agent.angular_velocity,
+            predictions=None,
+            past_trajectory=None,
+        )
 
     @classmethod
     def from_new_oriented_box(cls, agent: AgentState, box: OrientedBox) -> AgentState:

@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from collections.abc import Generator
 from functools import cached_property
 from random import gauss
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 import numpy as np
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan.common.actor_state.agent import Agent
+from nuplan.common.actor_state.agent_state import AgentState
 from nuplan.common.actor_state.ego_state import EgoState, StateSE2
+from nuplan.common.actor_state.oriented_box import OrientedBox
+from nuplan.common.actor_state.scene_object import SceneObjectMetadata
 from nuplan.common.actor_state.state_representation import Point2D
+from nuplan.common.actor_state.state_representation import StateSE2 as _StateSE2
 from nuplan.common.actor_state.tracked_objects import TrackedObjects
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
@@ -42,6 +49,7 @@ from shapely.ops import split
 
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import (
     AgentsModifier,
+    ModifiedSceneObjectMetadata,
 )
 from interplan.planning.scenario_builder.scenario_utils import (
     ModificationsSerializableDictionary as ModDict,
@@ -49,6 +57,41 @@ from interplan.planning.scenario_builder.scenario_utils import (
 from interplan.planning.simulation.planner.utils.breadth_first_search_lane_goal import (
     BreadthFirstSearch,
 )
+
+_SCENARIO_CACHE_MAX = 256
+_INIT_EGO_LANE_CACHE: OrderedDict[Any, Tuple[EgoState, Any]] = OrderedDict()
+_EXPERT_ROUTE_PLAN_CACHE: OrderedDict[Any, Tuple[Tuple[str, ...], Tuple[Any, ...]]] = OrderedDict()
+
+
+def _db_file_sig(log_file: str) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(log_file)
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _fast_clone_metadata(meta: Any) -> Any:
+    """Fast copy of immutable SceneObjectMetadata / ModifiedSceneObjectMetadata avoiding copy.deepcopy."""
+    t = type(meta)
+    if t is ModifiedSceneObjectMetadata:
+        return ModifiedSceneObjectMetadata(
+            meta.timestamp_us,
+            meta.token,
+            meta.track_id,
+            meta.track_token,
+            meta.category_name,
+            meta.behavior,
+        )
+    if t is SceneObjectMetadata:
+        return SceneObjectMetadata(
+            timestamp_us=meta.timestamp_us,
+            token=meta.token,
+            track_id=meta.track_id,
+            track_token=meta.track_token,
+            category_name=meta.category_name,
+        )
+    return None
 
 
 class ModifiedNuPlanScenario(NuPlanScenario):
@@ -135,10 +178,40 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         else:
             self.goal_location = None
 
-        # Get ego_lane
-        ego_lane = next(iter(get_route(
-            self.map_api, extract_ego_center([super().get_ego_state_at_iteration(0)])
-        )[0]), None)
+        self._fast_mod_ego_cache: Dict[int, EgoState] = {}
+
+        # Get ego_lane and initial ego state without bulk-fetching all 300 ego poses during discovery.
+        fast_mode = is_fast_enabled()
+        ego_state_0: Optional[EgoState] = None
+        if fast_mode:
+            db_sig = _db_file_sig(self._log_file)
+            init_key = (
+                self._log_file,
+                db_sig,
+                self._lidarpc_tokens[0],
+                id(self.map_api),
+                is_exact_math_mode(),
+            )
+            cached_init = _INIT_EGO_LANE_CACHE.get(init_key)
+            if cached_init is not None:
+                _INIT_EGO_LANE_CACHE.move_to_end(init_key)
+                ego_state_0, ego_lane = cached_init
+            else:
+                ego_state_0 = get_ego_state_for_lidarpc_token_from_db(
+                    self._log_file, self._lidarpc_tokens[0]
+                )
+                ego_lane = next(
+                    iter(get_route(self.map_api, extract_ego_center([ego_state_0]))[0]),
+                    None,
+                )
+                if db_sig is not None:
+                    _INIT_EGO_LANE_CACHE[init_key] = (ego_state_0, ego_lane)
+                    if len(_INIT_EGO_LANE_CACHE) > _SCENARIO_CACHE_MAX:
+                        _INIT_EGO_LANE_CACHE.popitem(last=False)
+        else:
+            ego_lane = next(iter(get_route(
+                self.map_api, extract_ego_center([super().get_ego_state_at_iteration(0)])
+            )[0]), None)
 
         # Initialize agent modifier if necessary
         if modification.augment_agents():
@@ -148,7 +221,8 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                 self._log_file,
                 self._lidarpc_tokens,
                 self.mod_details,
-                ego_lane = ego_lane
+                ego_lane=ego_lane,
+                ego_state=ego_state_0,
             )
             (
                 _,
@@ -221,6 +295,12 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         if iteration == 0:
             return self.initial_ego_state
 
+        fast_mode = is_fast_enabled()
+        if fast_mode:
+            cached = self._fast_mod_ego_cache.get(iteration)
+            if cached is not None:
+                return cached
+
         index = int(
             (
                 len(self.modified_expert_trajectory)
@@ -228,7 +308,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             )
             * iteration
         )
-        return EgoState.build_from_center(
+        ego_state = EgoState.build_from_center(
             self.modified_expert_trajectory[index],
             # remaining components are unused, thus we pad with the initial state
             self.initial_ego_state.dynamic_car_state.center_velocity_2d,
@@ -237,6 +317,9 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             self.initial_ego_state.time_point,
             self.initial_ego_state.car_footprint.vehicle_parameters,
         )
+        if fast_mode:
+            self._fast_mod_ego_cache[iteration] = ego_state
+        return ego_state
 
     @cached_property
     def initial_ego_state(self) -> EgoState:
@@ -449,6 +532,31 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         return list(dict.fromkeys([edge.parent.id for edge in route_plan])), route_plan
 
     def _initialize_expert_route_plan(self) -> List[LaneGraphEdgeMapObject]:
+        cache_key = None
+        if is_fast_enabled():
+            db_sig = _db_file_sig(self._log_file)
+            if db_sig is not None:
+                goal_cmd = self.modification.get("goal")
+                goal_xy = (
+                    (float(self.goal_location.x), float(self.goal_location.y))
+                    if self.goal_location is not None
+                    else None
+                )
+                cache_key = (
+                    id(self.map_api),
+                    self._log_file,
+                    db_sig,
+                    self._initial_lidar_token,
+                    self.duration_s.time_us,
+                    goal_cmd,
+                    goal_xy,
+                    is_exact_math_mode(),
+                )
+                cached = _EXPERT_ROUTE_PLAN_CACHE.get(cache_key)
+                if cached is not None:
+                    _EXPERT_ROUTE_PLAN_CACHE.move_to_end(cache_key)
+                    return list(cached[0]), list(cached[1])
+
         if "goal" in self.modification:
             assert (
                 self.modification["goal"]
@@ -459,12 +567,12 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                 self.modification["goal"]
             ]
             if self.goal_location:
-                return self._infer_route_plan_from_goal_location(
+                rb_ids, route_plan = self._infer_route_plan_from_goal_location(
                     goal_location=self.goal_location
                 )
             else:
                 original_route_length = len(super().get_route_roadblock_ids())
-                return self._infer_route_plan_from_command(
+                rb_ids, route_plan = self._infer_route_plan_from_command(
                     route_length=original_route_length, command=command
                 )
         else:
@@ -473,7 +581,13 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                 self.map_api, extract_ego_center(self.get_expert_ego_trajectory())
             )
             route_plan = [element[0] for element in get_route_simplified(expert_route)]
-            return super().get_route_roadblock_ids(), route_plan
+            rb_ids = super().get_route_roadblock_ids()
+
+        if cache_key is not None:
+            _EXPERT_ROUTE_PLAN_CACHE[cache_key] = (tuple(rb_ids), tuple(route_plan))
+            if len(_EXPERT_ROUTE_PLAN_CACHE) > _SCENARIO_CACHE_MAX:
+                _EXPERT_ROUTE_PLAN_CACHE.popitem(last=False)
+        return rb_ids, route_plan
 
     @property
     def scenario_name(self) -> str:
@@ -519,14 +633,16 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             (vehicle, *get_starting_segment(vehicle, self.map_api))
             for vehicle in vehicles
         ]
+        fast_mode = is_fast_enabled()
+        exact_mode = is_exact_math_mode() if fast_mode else False
+        db_interval = self.database_interval
         for sample_number in range(num_samples + 1):
             tracked_objects_list = []
+            step_mult = db_interval * (23 - sample_number)
             for agent, lane, progress in vehicles:
                 if lane:
                     # Update progress
-                    progress -= agent.velocity.x * self.database_interval * (
-                        23 - sample_number
-                    ) + gauss(0, 0.1)
+                    progress -= agent.velocity.x * step_mult + gauss(0, 0.1)
                     # In case progress < 0: get previous lane
                     if progress < 0:
                         candidate_lane = next(iter(lane.incoming_edges), None)
@@ -536,12 +652,40 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                             lane = candidate_lane
                             progress = lane.baseline_path.length + progress
                     # Get pose from progress
-                    position = lane.baseline_path.linestring.interpolate(progress)
-                    pose = lane.baseline_path.get_nearest_pose_from_position(position)
+                    bl = lane.baseline_path
+                    if fast_mode and not exact_mode and hasattr(bl, "_ensure_algo_cpp_cap"):
+                        cpp, cap = bl._ensure_algo_cpp_cap()
+                        interp_fn = getattr(cpp, "algo_polyline_index_interpolate_xy_c", None) if cpp is not None else None
+                        nearest_fn = getattr(cpp, "algo_polyline_index_nearest_pose_c", None) if cpp is not None else None
+                        if cap is not None and interp_fn is not None and nearest_fn is not None:
+                            px, py = interp_fn(cap, float(progress))
+                            gx, gy, hdg = nearest_fn(
+                                cap, px, py, float(bl._distance_for_heading_estimation)
+                            )
+                            pose = _StateSE2(gx, gy, hdg)
+                        else:
+                            position = bl.linestring.interpolate(progress)
+                            pose = bl.get_nearest_pose_from_position(position)
+                    else:
+                        position = bl.linestring.interpolate(progress)
+                        pose = bl.get_nearest_pose_from_position(position)
                 else:
                     pose = agent.center
                 # Create new agent from pose and add to list
-                new_agent = Agent.from_new_pose(agent, pose)
+                if fast_mode:
+                    md_copy = _fast_clone_metadata(agent.metadata)
+                    if md_copy is not None:
+                        new_agent = AgentState(
+                            tracked_object_type=agent.tracked_object_type,
+                            oriented_box=OrientedBox.from_new_pose(agent.box, pose),
+                            velocity=agent.velocity,
+                            angular_velocity=agent.angular_velocity,
+                            metadata=md_copy,
+                        )
+                    else:
+                        new_agent = Agent.from_new_pose(agent, pose)
+                else:
+                    new_agent = Agent.from_new_pose(agent, pose)
                 tracked_objects_list.append(new_agent)
             yield DetectionsTracks(TrackedObjects(tracked_objects_list))
 
