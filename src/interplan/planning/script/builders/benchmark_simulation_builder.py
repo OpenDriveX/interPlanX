@@ -3,6 +3,8 @@ import os
 from typing import List, Optional
 
 from hydra.utils import instantiate
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.hydra_fast import compile_instantiate_plan
 from nuplan.common.utils.distributed_scenario_filter import (
     DistributedMode,
     DistributedScenarioFilter,
@@ -115,6 +117,10 @@ def _build_simulations_impl(
 
     logger.info("Building simulations from %d scenarios...", len(scenarios))
 
+    fast_mode = is_fast_enabled()
+    ego_ctrl_plan = compile_instantiate_plan(cfg.ego_controller) if fast_mode else None
+    sim_time_plan = compile_instantiate_plan(cfg.simulation_time_controller) if fast_mode else None
+
     # Build a metric metadata file
     for scenario in scenarios:
         # Build planners
@@ -130,13 +136,17 @@ def _build_simulations_impl(
 
         for planner in planners:
             # Ego Controller
-            ego_controller: AbstractEgoController = instantiate(
-                cfg.ego_controller, scenario=scenario
+            ego_controller: AbstractEgoController = (
+                ego_ctrl_plan(scenario=scenario)
+                if ego_ctrl_plan is not None
+                else instantiate(cfg.ego_controller, scenario=scenario)
             )
 
             # Simulation Manager
-            simulation_time_controller: AbstractSimulationTimeController = instantiate(
-                cfg.simulation_time_controller, scenario=scenario
+            simulation_time_controller: AbstractSimulationTimeController = (
+                sim_time_plan(scenario=scenario)
+                if sim_time_plan is not None
+                else instantiate(cfg.simulation_time_controller, scenario=scenario)
             )
             if "observation" in scenario.modification:
                 cfg.observation["IDM_agents_behavior"] = \

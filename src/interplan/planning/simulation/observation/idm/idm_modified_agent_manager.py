@@ -142,17 +142,45 @@ class IDMAgentManager:
         """Replicate vanilla STRTreeOccupancyMap tie-breaking with ego_expanded placed after ego."""
         q_buf = agent._fast_get_path_to_go_buffer()
         fidx = occ._fast_index
-        if fidx is not None:
-            fidx.materialize_all()
         hit_map: Dict[str, Any] = {}
         inserted_exp = False
-        for gid, geom in occ._geom_map.items():
-            if geom.intersects(q_buf):
-                hit_map[gid] = geom
-            if gid == "ego":
-                if ego_exp_geom.intersects(q_buf):
-                    hit_map["ego_expanded"] = ego_exp_geom
-                inserted_exp = True
+        if fidx is not None:
+            qb = q_buf.bounds
+            if len(qb) == 4:
+                qx0, qy0, qx1, qy1 = qb
+                bounds_arr = fidx.bounds
+                ids = fidx.ids
+                for slot, gid in enumerate(ids):
+                    if gid == agent_token or not (
+                        bounds_arr[slot, 2] < qx0
+                        or bounds_arr[slot, 0] > qx1
+                        or bounds_arr[slot, 3] < qy0
+                        or bounds_arr[slot, 1] > qy1
+                    ):
+                        geom = fidx.materialize_slot(slot)
+                        if geom is not None and geom.intersects(q_buf):
+                            hit_map[gid] = geom
+                    if gid == "ego":
+                        if ego_exp_geom.intersects(q_buf):
+                            hit_map["ego_expanded"] = ego_exp_geom
+                        inserted_exp = True
+            else:
+                fidx.materialize_all()
+                for gid, geom in occ._geom_map.items():
+                    if geom.intersects(q_buf):
+                        hit_map[gid] = geom
+                    if gid == "ego":
+                        if ego_exp_geom.intersects(q_buf):
+                            hit_map["ego_expanded"] = ego_exp_geom
+                        inserted_exp = True
+        else:
+            for gid, geom in occ._geom_map.items():
+                if geom.intersects(q_buf):
+                    hit_map[gid] = geom
+                if gid == "ego":
+                    if ego_exp_geom.intersects(q_buf):
+                        hit_map["ego_expanded"] = ego_exp_geom
+                    inserted_exp = True
         if not inserted_exp and ego_exp_geom.intersects(q_buf):
             hit_map["ego_expanded"] = ego_exp_geom
         if len(hit_map) <= 1 or agent_token not in hit_map:
@@ -179,19 +207,51 @@ class IDMAgentManager:
         exact_mode: bool,
         keep_ego_expanded: bool,
         ego_exp_geom: Any,
+        pre_cap: Any = None,
     ) -> None:
         """Single-agent C++20 corridor query + IDM propagation + lazy projected-footprint upsert."""
-        nearest_res = occ._fast_corridor_query_nearest_path(
-            agent_token=agent_token,
-            agent=agent,
-            q_half_w=agent._fast_half_w,
-            cpp_mod=cpp_mod,
-        )
+        fidx = occ._fast_index
+        cqn_exact = getattr(cpp_mod, "corridor_query_nearest_path_exact_c", None) if cpp_mod is not None else None
+        if fidx is not None and cqn_exact is not None:
+            fidx._sync_mode(2 if exact_mode else 1)
+            self_slot = fidx.id_to_slot.get(agent_token)
+            assert self_slot is not None, "Agent's baseline does not intersect the agent itself"
+            path = agent._path
+            q_hw_ag = agent._fast_half_w
+            if pre_cap is None:
+                pre_cap = getattr(path, "_fast_pre_segs_cap", None)
+                if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
+                    build_pre = getattr(cpp_mod, "build_precomputed_path_segments_c", None)
+                    if build_pre is not None:
+                        pre_cap = build_pre(path._xy_arr, q_hw_ag)
+                        path._fast_pre_segs_cap = pre_cap
+                        path._fast_pre_segs_hw = q_hw_ag
+            p = agent._state.progress
+            lo = agent._fast_path_start
+            hi = agent._fast_path_end
+            bp = lo if not (p > lo) else (hi if p > hi else p)
+            nearest_res = cqn_exact(
+                path._progress_arr,
+                path._xy_arr,
+                bp,
+                q_hw_ag,
+                len(fidx.ids),
+                self_slot,
+                fidx._cpp_state,
+                fidx.get_exact_cache_cap(cpp_mod),
+                pre_cap,
+            )
+        else:
+            nearest_res = occ._fast_corridor_query_nearest_path(
+                agent_token=agent_token,
+                agent=agent,
+                q_half_w=agent._fast_half_w,
+                cpp_mod=cpp_mod,
+            )
 
         if keep_ego_expanded:
             # Measure distance from this agent's current occupancy geometry to ego_expanded
             # without mutating occ or materializing any other agent's lazy slot.
-            fidx = occ._fast_index
             d_exp: Optional[float] = None
             skip_ego_exp = False
             exact_slot_dist = (
@@ -228,43 +288,21 @@ class IDMAgentManager:
                                     dy = ego_b[1] - sb3
                                 if dy < 0.0:
                                     dy = 0.0
-                                aabb_tol = (
-                                    1e-9 * max(1.0, abs(nr))
-                                    if exact_mode
-                                    else max(1e-4, abs(nr) * 1e-9)
-                                )
+                                aabb_tol = 1e-9 * max(1.0, abs(nr))
                                 if math.hypot(dx, dy) > nr + aabb_tol:
                                     skip_ego_exp = True
-                    if (
-                        not skip_ego_exp
-                        and exact_slot_dist is not None
-                        and (exact_mode or nearest_res is not None)
-                    ):
-                        if exact_mode:
-                            nr = nearest_res[2] if nearest_res is not None else math.inf
-                            best_ub = math.nextafter(nr, math.inf) if math.isfinite(nr) else math.inf
-                            d_cpp = exact_slot_dist(
-                                slot,
-                                fidx._cpp_state,
-                                fidx._exact_cache_cap,
-                                ego_exp_geom,
-                                best_ub,
-                            )
-                            if d_cpp is not None:
-                                d_exp = float(d_cpp)
-                        elif nearest_res is not None and math.isfinite(nearest_res[2]):
-                            nr = nearest_res[2]
-                            alg_tol = max(1e-4, abs(nr) * 1e-9)
-                            prune_ub = nr + alg_tol
-                            d_cpp = exact_slot_dist(
-                                slot,
-                                fidx._cpp_state,
-                                fidx._exact_cache_cap,
-                                ego_exp_geom,
-                                prune_ub,
-                            )
-                            if d_cpp is not None and float(d_cpp) >= prune_ub:
-                                skip_ego_exp = True
+                    if not skip_ego_exp and exact_slot_dist is not None:
+                        nr = nearest_res[2] if nearest_res is not None else math.inf
+                        best_ub = math.nextafter(nr, math.inf) if math.isfinite(nr) else math.inf
+                        d_cpp = exact_slot_dist(
+                            slot,
+                            fidx._cpp_state,
+                            fidx.get_exact_cache_cap(cpp_mod),
+                            ego_exp_geom,
+                            best_ub,
+                        )
+                        if d_cpp is not None:
+                            d_exp = float(d_cpp)
             if not skip_ego_exp:
                 if d_exp is None:
                     if fidx is not None:
@@ -526,23 +564,7 @@ class IDMAgentManager:
                         batch_fn(batch_items, self.agents, ego_spd, ego_ra_h, tspan, occ, cpp_mod)
                         batch_items.clear()
                     inactive_stop_line_tokens = self._insert_stop_lines_into_occupancy_map(stop_lines)
-                    if exact_mode:
-                        batch_fn([item], self.agents, ego_spd, ego_ra_h, tspan, occ, cpp_mod)
-                    else:
-                        self._propagate_single_corridor(
-                            agent_token=agent_token,
-                            agent=agent,
-                            agent_behavior=agent_behavior,
-                            ego_state=ego_state,
-                            ego_spd=ego_spd,
-                            ego_ra_h=ego_ra_h,
-                            tspan=tspan,
-                            occ=occ,
-                            cpp_mod=cpp_mod,
-                            exact_mode=exact_mode,
-                            keep_ego_expanded=False,
-                            ego_exp_geom=ego_exp_geom,
-                        )
+                    batch_fn([item], self.agents, ego_spd, ego_ra_h, tspan, occ, cpp_mod)
                     if inactive_stop_line_tokens:
                         self.agent_occupancy.remove(inactive_stop_line_tokens)
                     continue
@@ -565,6 +587,7 @@ class IDMAgentManager:
                     exact_mode=exact_mode,
                     keep_ego_expanded=keep_ego_exp,
                     ego_exp_geom=ego_exp_geom,
+                    pre_cap=pre_cap,
                 )
                 if inactive_stop_line_tokens:
                     self.agent_occupancy.remove(inactive_stop_line_tokens)

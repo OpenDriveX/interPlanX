@@ -1,8 +1,10 @@
 import logging
 import pathlib
-from typing import Dict, List
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hydra.utils import instantiate
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.hydra_fast import compile_instantiate_plan
 from nuplan.planning.metrics.abstract_metric import AbstractMetricBuilder
 from nuplan.planning.metrics.metric_engine import MetricsEngine
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
@@ -48,6 +50,10 @@ def build_metrics_engines(cfg: DictConfig, scenarios: List[AbstractScenario]) ->
     low_level_metrics: DictConfig = simulation_metrics.get('low_level', {})
     high_level_metrics: DictConfig = simulation_metrics.get('high_level', {})
 
+    fast_mode = is_fast_enabled()
+    low_plan_cache: Dict[int, Optional[Callable[..., Any]]] = {}
+    high_plan_cache: Dict[int, Tuple[Optional[Callable[..., Any]], Dict[str, str]]] = {}
+
     metric_engines = {}
     for scenario in scenarios:
         # If we already have the engine for the specific scenario type, we can skip it
@@ -58,20 +64,29 @@ def build_metrics_engines(cfg: DictConfig, scenarios: List[AbstractScenario]) ->
 
         scenario_type = scenario.scenario_type
         scenario_metrics: DictConfig = simulation_metrics.get(scenario_type, {})
-        metrics_in_scope = low_level_metrics.copy()
-        high_level_metric_in_scope = high_level_metrics.copy()
+        if fast_mode:
+            metrics_in_scope: Dict[str, Any] = {k: low_level_metrics[k] for k in low_level_metrics.keys()}
+            high_level_metric_in_scope: Dict[str, Any] = {k: high_level_metrics[k] for k in high_level_metrics.keys()}
+            for key in scenario_metrics.keys():
+                value = scenario_metrics[key]
+                if value.get("required_metrics", None):
+                    high_level_metric_in_scope[key] = value
+                else:
+                    metrics_in_scope[key] = value
+        else:
+            metrics_in_scope = low_level_metrics.copy()
+            high_level_metric_in_scope = high_level_metrics.copy()
 
-        # Add scenario metrics to high/low level metrics
-        OmegaConf.set_struct(metrics_in_scope, False)
-        OmegaConf.set_struct(high_level_metric_in_scope, False)
-        for key, value in scenario_metrics.items():
-            if value.get("required_metrics", None):
-                high_level_metric_in_scope.update({key:value})
-            else:
-                metrics_in_scope.update({key:value})
-        OmegaConf.set_struct(metrics_in_scope, True)
-        OmegaConf.set_struct(high_level_metric_in_scope, True)
-
+            # Add scenario metrics to high/low level metrics
+            OmegaConf.set_struct(metrics_in_scope, False)
+            OmegaConf.set_struct(high_level_metric_in_scope, False)
+            for key, value in scenario_metrics.items():
+                if value.get("required_metrics", None):
+                    high_level_metric_in_scope.update({key: value})
+                else:
+                    metrics_in_scope.update({key: value})
+            OmegaConf.set_struct(metrics_in_scope, True)
+            OmegaConf.set_struct(high_level_metric_in_scope, True)
 
         # We either pick the selected metrics if any is specified, or all metrics
         if selected_metrics is not None:
@@ -85,16 +100,43 @@ def build_metrics_engines(cfg: DictConfig, scenarios: List[AbstractScenario]) ->
                 for metric_name in selected_metrics
                 if metric_name in high_level_metric_in_scope
             }
-        base_metrics = {
-            metric_name: instantiate(metric_config) for metric_name, metric_config in metrics_in_scope.items()
-        }
+        if fast_mode:
+            base_metrics: Dict[str, AbstractMetricBuilder] = {}
+            for metric_name, metric_config in metrics_in_scope.items():
+                cid = id(metric_config)
+                if cid not in low_plan_cache:
+                    low_plan_cache[cid] = compile_instantiate_plan(metric_config)
+                plan = low_plan_cache[cid]
+                base_metrics[metric_name] = plan() if plan is not None else instantiate(metric_config)
+        else:
+            base_metrics = {
+                metric_name: instantiate(metric_config) for metric_name, metric_config in metrics_in_scope.items()
+            }
 
         for metric in base_metrics.values():
             metric_engine.add_metric(metric)
 
         # Add high level metrics
         for metric_name, metric in high_level_metric_in_scope.items():
-            high_level_metric = build_high_level_metric(cfg=metric, base_metrics=base_metrics)
+            if fast_mode:
+                cid = id(metric)
+                cached_hl = high_plan_cache.get(cid)
+                if cached_hl is None:
+                    req_raw = metric.get('required_metrics', None) if isinstance(metric, (dict, DictConfig)) else None
+                    req_dict: Dict[str, str] = (
+                        {str(k): str(req_raw[k]) for k in req_raw.keys()} if req_raw is not None else {}
+                    )
+                    hl_plan = compile_instantiate_plan(metric, exclude_keys=("required_metrics",))
+                    cached_hl = (hl_plan, req_dict)
+                    high_plan_cache[cid] = cached_hl
+                hl_plan, req_dict = cached_hl
+                if hl_plan is not None:
+                    metric_params = {mp: base_metrics[mn] for mp, mn in req_dict.items()}
+                    high_level_metric = hl_plan(**metric_params)
+                else:
+                    high_level_metric = build_high_level_metric(cfg=metric.copy(), base_metrics=base_metrics)
+            else:
+                high_level_metric = build_high_level_metric(cfg=metric, base_metrics=base_metrics)
             metric_engine.add_metric(high_level_metric)
 
             # Add the high-level metric to the base metrics, so that other high-level metrics can reuse it

@@ -10,6 +10,8 @@ import shapely
 from nuplan._fast.config import is_exact_math_mode, is_fast_cpp_enabled, is_fast_enabled
 from nuplan._fast.exact_math import (
     _angle_diff_exact,
+    algo_polyline_index_project,
+    build_algo_polyline_index,
     build_exact_polyline_index,
     exact_idm_solve,
     exact_polyline_index_project,
@@ -553,20 +555,30 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         return route_plan, path_found
 
     def _project_ego_path(self, px: float, py: float, fast_mode: bool, exact_mode: bool) -> float:
-        """Project (px, py) onto self._ego_path using cached C++20 ExactPolylineIndex (math_exact) or zero-alloc GEOS."""
+        """Project (px, py) onto self._ego_path using cached C++20 Exact/AlgoPolylineIndex or zero-alloc GEOS."""
         ego_path = self._ego_path
-        if fast_mode and exact_mode and ego_path is not None and getattr(ego_path, "_fast_enabled", False):
+        if fast_mode and ego_path is not None and getattr(ego_path, "_fast_enabled", False):
             xy = ego_path._xy_arr  # type: ignore[attr-defined]
+            if exact_mode:
+                if is_fast_cpp_enabled():
+                    cap = getattr(ego_path, "_fast_exact_poly_cap", None)
+                    if cap is None and xy.shape[0] >= 2:
+                        cap = build_exact_polyline_index(xy)
+                        ego_path._fast_exact_poly_cap = cap  # type: ignore[attr-defined]
+                    if cap is not None:
+                        res = exact_polyline_index_project(cap, px, py)
+                        if res is not None:
+                            return res
+                return exact_polyline_project_point(xy, px, py)
             if is_fast_cpp_enabled():
-                cap = getattr(ego_path, "_fast_exact_poly_cap", None)
+                cap = getattr(ego_path, "_fast_algo_poly_cap", None)
                 if cap is None and xy.shape[0] >= 2:
-                    cap = build_exact_polyline_index(xy)
-                    ego_path._fast_exact_poly_cap = cap  # type: ignore[attr-defined]
+                    cap = build_algo_polyline_index(xy)
+                    ego_path._fast_algo_poly_cap = cap  # type: ignore[attr-defined]
                 if cap is not None:
-                    res = exact_polyline_index_project(cap, px, py)
+                    res = algo_polyline_index_project(cap, px, py)
                     if res is not None:
                         return res
-            return exact_polyline_project_point(xy, px, py)
         if fast_mode and _SHAPELY_LINE_LOCATE_SCALAR is not None and _SHAPELY_POINTS is not None:
             buf = getattr(_PT_BUF_TLS, "buf", None)
             if buf is None:

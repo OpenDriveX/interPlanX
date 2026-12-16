@@ -98,7 +98,10 @@ def build_idm_agents_on_map_rails(
 
     agent: Agent
     for agent in tqdm(
-        detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE), desc=desc, leave=False
+        detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE),
+        desc=desc,
+        leave=False,
+        disable=is_fast_enabled(),
     ):
         # filter for only vehicles
         if agent.track_token not in unique_agents:
@@ -203,7 +206,9 @@ def build_idm_agents(
 
     agent: Agent
     for agent in tqdm(
-        detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE), leave=False
+        detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE),
+        leave=False,
+        disable=fast_mode,
     ):
         # filter for only vehicles
         if agent.track_token not in unique_agents:
