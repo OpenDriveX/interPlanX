@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import weakref
 from collections import OrderedDict
 from collections.abc import Generator
 from functools import cached_property
@@ -14,7 +15,7 @@ from nuplan.common.actor_state.agent_state import AgentState
 from nuplan.common.actor_state.ego_state import EgoState, StateSE2
 from nuplan.common.actor_state.oriented_box import OrientedBox
 from nuplan.common.actor_state.scene_object import SceneObjectMetadata
-from nuplan.common.actor_state.state_representation import Point2D
+from nuplan.common.actor_state.state_representation import Point2D, StateVector2D, TimePoint
 from nuplan.common.actor_state.state_representation import StateSE2 as _StateSE2
 from nuplan.common.actor_state.tracked_objects import TrackedObjects
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
@@ -59,8 +60,70 @@ from interplan.planning.simulation.planner.utils.breadth_first_search_lane_goal 
 )
 
 _SCENARIO_CACHE_MAX = 256
-_INIT_EGO_LANE_CACHE: OrderedDict[Any, Tuple[EgoState, Any]] = OrderedDict()
-_EXPERT_ROUTE_PLAN_CACHE: OrderedDict[Any, Tuple[Tuple[str, ...], Tuple[Any, ...]]] = OrderedDict()
+# WeakKeyDictionary keyed by map_api (values store ONLY immutable scalars/strings/enums with zero
+# strong refs to map_api or mutable EgoState) -> prevents GC address reuse & prevents leaking maps.
+_INIT_EGO_LANE_CACHE: "weakref.WeakKeyDictionary[Any, OrderedDict[Any, Tuple[Tuple[Any, ...], Optional[Tuple[SemanticMapLayer, str]]]]]" = weakref.WeakKeyDictionary()
+_EXPERT_ROUTE_PLAN_CACHE: "weakref.WeakKeyDictionary[Any, OrderedDict[Any, Tuple[Tuple[str, ...], Tuple[Tuple[SemanticMapLayer, str], ...]]]]" = weakref.WeakKeyDictionary()
+
+
+def _snapshot_ego_state(ego: EgoState) -> Tuple[Any, ...]:
+    ra = ego.rear_axle
+    dcs = ego.dynamic_car_state
+    vel = dcs.rear_axle_velocity_2d
+    acc = dcs.rear_axle_acceleration_2d
+    return (
+        float(ra.x),
+        float(ra.y),
+        float(ra.heading),
+        float(vel.x),
+        float(vel.y),
+        float(acc.x),
+        float(acc.y),
+        float(ego.tire_steering_angle),
+        int(ego.time_point.time_us),
+        bool(ego.is_in_auto_mode),
+        float(dcs.angular_velocity),
+        float(dcs.angular_acceleration),
+        float(dcs.tire_steering_rate),
+    )
+
+
+def _restore_ego_state(snap: Tuple[Any, ...], vp: VehicleParameters) -> EgoState:
+    return EgoState.build_from_rear_axle(
+        rear_axle_pose=_StateSE2(snap[0], snap[1], snap[2]),
+        rear_axle_velocity_2d=StateVector2D(snap[3], snap[4]),
+        rear_axle_acceleration_2d=StateVector2D(snap[5], snap[6]),
+        tire_steering_angle=snap[7],
+        time_point=TimePoint(snap[8]),
+        vehicle_parameters=vp,
+        is_in_auto_mode=snap[9],
+        angular_vel=snap[10],
+        angular_accel=snap[11],
+        tire_steering_rate=snap[12],
+    )
+
+
+def _encode_edge_ref(edge: Any) -> Optional[Tuple[SemanticMapLayer, str]]:
+    if edge is None:
+        return None
+    if isinstance(edge, NuPlanLane):
+        return (SemanticMapLayer.LANE, str(edge.id))
+    return (SemanticMapLayer.LANE_CONNECTOR, str(edge.id))
+
+
+def _get_map_subcache(
+    root_cache: "weakref.WeakKeyDictionary[Any, OrderedDict[Any, Any]]",
+    map_api: Any,
+) -> Optional[OrderedDict[Any, Any]]:
+    try:
+        sub = root_cache.get(map_api)
+        if sub is None:
+            sub = OrderedDict()
+            root_cache[map_api] = sub
+        return sub
+    except TypeError:
+        # map_api does not support weak references -> skip caching safely.
+        return None
 
 
 def _db_file_sig(log_file: str) -> Optional[Tuple[int, int, int]]:
@@ -185,18 +248,34 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         ego_state_0: Optional[EgoState] = None
         if fast_mode:
             db_sig = _db_file_sig(self._log_file)
+            init_subcache = _get_map_subcache(_INIT_EGO_LANE_CACHE, self.map_api) if db_sig is not None else None
+            vp = self.ego_vehicle_parameters
             init_key = (
                 self._log_file,
                 db_sig,
                 self._lidarpc_tokens[0],
-                id(self.map_api),
+                vp.width,
+                vp.length,
+                vp.rear_axle_to_center,
                 is_exact_math_mode(),
             )
-            cached_init = _INIT_EGO_LANE_CACHE.get(init_key)
+            cached_init = init_subcache.get(init_key) if init_subcache is not None else None
+            hit_ok = False
             if cached_init is not None:
-                _INIT_EGO_LANE_CACHE.move_to_end(init_key)
-                ego_state_0, ego_lane = cached_init
-            else:
+                ego_snap, lane_ref = cached_init
+                if lane_ref is None:
+                    ego_lane = None
+                    hit_ok = True
+                else:
+                    resolved_lane = self.map_api.get_map_object(lane_ref[1], lane_ref[0])
+                    if resolved_lane is not None:
+                        ego_lane = resolved_lane
+                        hit_ok = True
+                if hit_ok:
+                    assert init_subcache is not None
+                    init_subcache.move_to_end(init_key)
+                    ego_state_0 = _restore_ego_state(ego_snap, vp)
+            if not hit_ok:
                 ego_state_0 = get_ego_state_for_lidarpc_token_from_db(
                     self._log_file, self._lidarpc_tokens[0]
                 )
@@ -204,10 +283,10 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                     iter(get_route(self.map_api, extract_ego_center([ego_state_0]))[0]),
                     None,
                 )
-                if db_sig is not None:
-                    _INIT_EGO_LANE_CACHE[init_key] = (ego_state_0, ego_lane)
-                    if len(_INIT_EGO_LANE_CACHE) > _SCENARIO_CACHE_MAX:
-                        _INIT_EGO_LANE_CACHE.popitem(last=False)
+                if init_subcache is not None:
+                    init_subcache[init_key] = (_snapshot_ego_state(ego_state_0), _encode_edge_ref(ego_lane))
+                    if len(init_subcache) > _SCENARIO_CACHE_MAX:
+                        init_subcache.popitem(last=False)
         else:
             ego_lane = next(iter(get_route(
                 self.map_api, extract_ego_center([super().get_ego_state_at_iteration(0)])
@@ -533,29 +612,45 @@ class ModifiedNuPlanScenario(NuPlanScenario):
 
     def _initialize_expert_route_plan(self) -> List[LaneGraphEdgeMapObject]:
         cache_key = None
+        route_subcache = None
         if is_fast_enabled():
             db_sig = _db_file_sig(self._log_file)
             if db_sig is not None:
+                route_subcache = _get_map_subcache(_EXPERT_ROUTE_PLAN_CACHE, self.map_api)
+            if route_subcache is not None:
                 goal_cmd = self.modification.get("goal")
                 goal_xy = (
                     (float(self.goal_location.x), float(self.goal_location.y))
                     if self.goal_location is not None
                     else None
                 )
+                toks = self._lidarpc_tokens
                 cache_key = (
-                    id(self.map_api),
                     self._log_file,
                     db_sig,
                     self._initial_lidar_token,
+                    toks[0] if toks else None,
+                    toks[-1] if toks else None,
+                    len(toks),
+                    self.database_interval,
                     self.duration_s.time_us,
                     goal_cmd,
                     goal_xy,
                     is_exact_math_mode(),
                 )
-                cached = _EXPERT_ROUTE_PLAN_CACHE.get(cache_key)
+                cached = route_subcache.get(cache_key)
                 if cached is not None:
-                    _EXPERT_ROUTE_PLAN_CACHE.move_to_end(cache_key)
-                    return list(cached[0]), list(cached[1])
+                    resolved_plan: List[Any] = []
+                    all_ok = True
+                    for elayer, eid in cached[1]:
+                        edge_obj = self.map_api.get_map_object(eid, elayer)
+                        if edge_obj is None:
+                            all_ok = False
+                            break
+                        resolved_plan.append(edge_obj)
+                    if all_ok:
+                        route_subcache.move_to_end(cache_key)
+                        return list(cached[0]), resolved_plan
 
         if "goal" in self.modification:
             assert (
@@ -583,10 +678,12 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             route_plan = [element[0] for element in get_route_simplified(expert_route)]
             rb_ids = super().get_route_roadblock_ids()
 
-        if cache_key is not None:
-            _EXPERT_ROUTE_PLAN_CACHE[cache_key] = (tuple(rb_ids), tuple(route_plan))
-            if len(_EXPERT_ROUTE_PLAN_CACHE) > _SCENARIO_CACHE_MAX:
-                _EXPERT_ROUTE_PLAN_CACHE.popitem(last=False)
+        if route_subcache is not None and cache_key is not None:
+            encoded_refs = tuple(ref for e in route_plan if (ref := _encode_edge_ref(e)) is not None)
+            if len(encoded_refs) == len(route_plan):
+                route_subcache[cache_key] = (tuple(rb_ids), encoded_refs)
+                if len(route_subcache) > _SCENARIO_CACHE_MAX:
+                    route_subcache.popitem(last=False)
         return rb_ids, route_plan
 
     @property

@@ -150,7 +150,13 @@ class IDMAgentManager:
                 qx0, qy0, qx1, qy1 = qb
                 bounds_arr = fidx.bounds
                 ids = fidx.ids
+                order_seq = fidx.order_seq
+                ordered_hits: List[Tuple[int, int, str, Any]] = []
+                ego_order: Optional[int] = None
                 for slot, gid in enumerate(ids):
+                    seq = int(order_seq[slot])
+                    if gid == "ego":
+                        ego_order = seq
                     if gid == agent_token or not (
                         bounds_arr[slot, 2] < qx0
                         or bounds_arr[slot, 0] > qx1
@@ -159,11 +165,14 @@ class IDMAgentManager:
                     ):
                         geom = fidx.materialize_slot(slot)
                         if geom is not None and geom.intersects(q_buf):
-                            hit_map[gid] = geom
-                    if gid == "ego":
-                        if ego_exp_geom.intersects(q_buf):
-                            hit_map["ego_expanded"] = ego_exp_geom
-                        inserted_exp = True
+                            ordered_hits.append((seq, 0, gid, geom))
+                if ego_order is not None:
+                    if ego_exp_geom.intersects(q_buf):
+                        ordered_hits.append((ego_order, 1, "ego_expanded", ego_exp_geom))
+                    inserted_exp = True
+                ordered_hits.sort(key=lambda item: (item[0], item[1]))
+                for _, _, gid, geom in ordered_hits:
+                    hit_map[gid] = geom
             else:
                 fidx.materialize_all()
                 for gid, geom in occ._geom_map.items():

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import pickle
+import sqlite3
+import weakref
 
 import numpy as np
 import pytest
@@ -14,13 +17,18 @@ from nuplan.common.actor_state.tracked_objects import TrackedObjects
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
 from nuplan.common.maps.maps_datatypes import TrafficLightStatusType
+from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import ScenarioExtractionInfo
+from nuplan.planning.simulation.occupancy_map.strtree_occupancy_map import STRTreeOccupancyMap
 from nuplan.planning.simulation.path.interpolated_path import InterpolatedPath
 from nuplan.planning.simulation.path.utils import convert_se2_path_to_progress_path
 from shapely.geometry import LineString, Point
+from shapely.geometry import box as shapely_box
 
 from interplan.planning.scenario_builder.nuplan_db.modified_nuplan_scenario import (
     _EXPERT_ROUTE_PLAN_CACHE,
     _INIT_EGO_LANE_CACHE,
+    ModifiedNuPlanScenario,
+    _get_map_subcache,
 )
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import (
     AgentBehavior,
@@ -28,6 +36,7 @@ from interplan.planning.scenario_builder.scenario_modifier.agents_modifier impor
     ModifiedAgent,
     ModifiedSceneObjectMetadata,
 )
+from interplan.planning.scenario_builder.scenario_utils import ModificationsSerializableDictionary
 from interplan.planning.simulation.observation.idm.idm_modified_agent_manager import IDMAgentManager
 from interplan.planning.simulation.observation.idm.idm_modified_agents_builder import build_idm_agents
 from interplan.planning.simulation.planner.idm_mobil_planner import IDMMobilPlanner
@@ -210,6 +219,220 @@ def test_idm_modified_agent_manager_cautious_and_stop_lines_parity(
         assert fast_out == fast_out2
 
 
-def test_modified_scenario_caches_exist_and_clearable() -> None:
-    assert isinstance(_INIT_EGO_LANE_CACHE, dict)
-    assert isinstance(_EXPERT_ROUTE_PLAN_CACHE, dict)
+def test_modified_scenario_caches_weakref_no_leak_and_no_nonweakref_crash(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert isinstance(_INIT_EGO_LANE_CACHE, weakref.WeakKeyDictionary)
+    assert isinstance(_EXPERT_ROUTE_PLAN_CACHE, weakref.WeakKeyDictionary)
+
+    # Non-weakrefable map_api must cleanly skip caching without TypeError
+    class _NoWeakrefMap:
+        __slots__ = ("val",)
+
+        def __init__(self) -> None:
+            self.val = 1
+
+    assert _get_map_subcache(_INIT_EGO_LANE_CACHE, _NoWeakrefMap()) is None
+
+    # Major-1 + Minor-1: verify map_api is NOT leaked in caches and EgoState is isolated across hits
+    vp = get_pacifica_parameters()
+    nmap, route_rb_ids, _, _, (x_origin, _y_origin, _lane_w, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=6, n_lanes=2, rb_len=40.0, conn_len=15.0
+    )
+    ego_states = [
+        make_ego(
+            x_origin + 5.0 + 1.5 * i,
+            y_curve(x_origin + 5.0 + 1.5 * i, 0),
+            0.0,
+            15.0,
+            i * 100_000,
+            vp,
+        )
+        for i in range(20)
+    ]
+    init_agents = make_modified_agents(n_agents=4, x_start=x_origin, y_curve=y_curve, n_lanes=2, t_us=0)
+    db_path = str(tmp_path / "weakref_cache.db")
+    tokens = build_synthetic_db(db_path, ego_states, init_agents)
+    # Add lidar & scene tables required by NuPlanScenario._lidarpc_tokens and get_route_roadblock_ids
+    conn = sqlite3.connect(db_path)
+    try:
+        lidar_tok = bytes([0xAA] * 16)
+        scene_tok = bytes([0xBB] * 16)
+        conn.executescript(
+            """
+            CREATE TABLE lidar (token BLOB PRIMARY KEY, channel TEXT);
+            CREATE TABLE scene (token BLOB PRIMARY KEY, roadblock_ids TEXT);
+            """
+        )
+        conn.execute("INSERT INTO lidar VALUES (?, 'MergedPointCloud')", (lidar_tok,))
+        conn.execute("INSERT INTO scene VALUES (?, ?)", (scene_tok, " ".join(route_rb_ids)))
+        conn.execute("UPDATE lidar_pc SET lidar_token = ?, scene_token = ?", (lidar_tok, scene_tok))
+        conn.commit()
+    finally:
+        conn.close()
+
+    map_holder = [nmap]
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    monkeypatch.setattr(
+        "nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario.get_maps_api",
+        lambda *a, **kw: map_holder[0],
+    )
+
+    _INIT_EGO_LANE_CACHE.clear()
+    _EXPERT_ROUTE_PLAN_CACHE.clear()
+
+    def _build_scen(offset: float = 0.0, subsample: float = 1.0, mod_str: str = "dl") -> ModifiedNuPlanScenario:
+        return ModifiedNuPlanScenario(
+            data_root=str(tmp_path),
+            log_file_load_path=db_path,
+            initial_lidar_token=tokens[0],
+            initial_lidar_timestamp=0,
+            scenario_type="test_type",
+            map_root=str(tmp_path),
+            map_version="v1",
+            map_name="synthetic",
+            scenario_extraction_info=ScenarioExtractionInfo(
+                scenario_name="s",
+                scenario_duration=1.5,
+                extraction_offset=offset,
+                subsample_ratio=subsample,
+            ),
+            ego_vehicle_parameters=vp,
+            modification=ModificationsSerializableDictionary({"density": "l"} if mod_str == "dl" else {}),
+        )
+
+    s1 = _build_scen(offset=0.0, subsample=1.0, mod_str="dl")
+    s2 = _build_scen(offset=0.0, subsample=1.0, mod_str="dl")
+    assert nmap in _INIT_EGO_LANE_CACHE
+    assert nmap in _EXPERT_ROUTE_PLAN_CACHE
+
+    # Minor-1: mutating s1's ego_state must not affect s2 or future cache hits
+    assert s1.agents_modifier is not None and s2.agents_modifier is not None
+    assert s1.agents_modifier.ego_state is not s2.agents_modifier.ego_state
+    orig_sa = s2.agents_modifier.ego_state._tire_steering_angle
+    s1.agents_modifier.ego_state._tire_steering_angle = 123.456
+    s3 = _build_scen(offset=0.0, subsample=1.0, mod_str="dl")
+    assert s3.agents_modifier is not None
+    assert s3.agents_modifier.ego_state._tire_steering_angle == orig_sa
+
+    # Major-2: different extraction_offset and subsample_ratio must produce distinct route cache entries
+    s_off = _build_scen(offset=0.5, subsample=1.0, mod_str="dl")
+    s_sub = _build_scen(offset=0.0, subsample=0.5, mod_str="dl")
+    assert s_off._lidarpc_tokens[0] != s1._lidarpc_tokens[0]
+    assert len(s_sub._lidarpc_tokens) < len(s1._lidarpc_tokens)
+    assert len(_EXPERT_ROUTE_PLAN_CACHE[nmap]) == 3
+
+    # Verify Major-1: caches hold ZERO strong refs to map_api, so GC reclaims nmap and purges both caches
+    ref_map = weakref.ref(nmap)
+    monkeypatch.undo()
+    del s1, s2, s3, s_off, s_sub
+    map_holder.clear()
+    del nmap
+    gc.collect()
+    assert ref_map() is None
+    assert len(_INIT_EGO_LANE_CACHE) == 0
+    assert len(_EXPERT_ROUTE_PLAN_CACHE) == 0
+
+
+def test_resolve_ego_expanded_tie_algo_preserves_order_seq_after_swap_pop() -> None:
+    """Major-3: swap-pop in FastOccupancyIndex.remove() must not alter STRTreeOccupancyMap tie-break order."""
+    # Construct occupancy map with insertion order: ego -> victim -> self -> tie_peer
+    ego_geom = shapely_box(0.0, -1.0, 4.0, 1.0)
+    ego_exp_geom = shapely_box(4.0, -1.0, 12.0, 1.0)
+    victim_geom = shapely_box(50.0, 50.0, 54.0, 52.0)
+    self_geom = shapely_box(6.0, -1.0, 10.0, 1.0)
+    # tie_peer ALSO overlaps self_geom (distance 0.0, exact tie with ego_expanded!)
+    tie_peer_geom = shapely_box(6.5, -1.0, 10.5, 1.0)
+
+    occ = STRTreeOccupancyMap(
+        {
+            "ego": ego_geom,
+            "victim": victim_geom,
+            "agent_self": self_geom,
+            "tie_peer": tie_peer_geom,
+        }
+    )
+    # Remove 'victim' -> swap-pops 'tie_peer' into slot 1 (BEFORE 'agent_self' in fidx.ids),
+    # while original insertion order has 'ego' (order 0) -> 'ego_expanded' BEFORE 'tie_peer' (order 3).
+    occ._get_fast_index()
+    occ.remove(["victim"])
+    assert occ._fast_index is not None
+    assert occ._fast_index.ids.index("tie_peer") < occ._fast_index.ids.index("agent_self")
+
+    class _StubAgent:
+        @staticmethod
+        def _fast_get_path_to_go_buffer():
+            return shapely_box(5.0, -2.0, 15.0, 2.0)
+
+    agent = _StubAgent()
+
+    # Reference vanilla order: ego, ego_expanded, agent_self, tie_peer
+    ref_occ = STRTreeOccupancyMap(
+        {
+            "ego": ego_geom,
+            "ego_expanded": ego_exp_geom,
+            "agent_self": self_geom,
+            "tie_peer": tie_peer_geom,
+        }
+    )
+    ref_tree, ref_idx = ref_occ._build_strtree("agent_self")
+    ref_nearest_geom = ref_tree.geometries.take(ref_tree.nearest(self_geom))
+    ref_id = ref_idx[id(ref_nearest_geom)]
+
+    got = IDMAgentManager._resolve_ego_expanded_tie_algo(occ, "agent_self", agent, ego_exp_geom)
+    assert got is not None
+    assert got[0] == ref_id == "ego_expanded"
+
+
+def test_idm_mobil_project_ego_path_nonfinite_and_degenerate_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Minor-3: NaN/Inf points and degenerate 1-point paths fall back cleanly to Shapely parity."""
+    se2 = [StateSE2(10.0 + i * 2.0, 0.0, 0.0) for i in range(5)]
+    path = InterpolatedPath(convert_se2_path_to_progress_path(se2))
+    ls = LineString([(s.x, s.y) for s in se2])
+
+    planner = IDMMobilPlanner.__new__(IDMMobilPlanner)
+    planner._ego_path = path
+    planner._ego_path_linestring = ls
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+
+    for mode in ("algo_exact", "math_exact"):
+        exact = mode == "math_exact"
+        with math_mode(mode):
+            for qx, qy in ((float("nan"), 0.0), (0.0, float("nan")), (float("inf"), 0.0), (float("-inf"), 0.0)):
+                try:
+                    ref = float(ls.project(Point(qx, qy)))
+                except Exception as ref_exc:
+                    with pytest.raises(type(ref_exc)):
+                        planner._project_ego_path(qx, qy, fast_mode=True, exact_mode=exact)
+                else:
+                    got = planner._project_ego_path(qx, qy, fast_mode=True, exact_mode=exact)
+                    if math.isnan(ref):
+                        assert math.isnan(got)
+                    else:
+                        assert got == ref
+
+            # Degenerate 1-point, 0-point, and non-finite _xy_arr fall back to GEOS parity
+            for bad_xy, bad_ls in (
+                (np.array([[10.0, 0.0]], dtype=np.float64), ls),
+                (np.empty((0, 2), dtype=np.float64), LineString()),
+                (np.array([[0.0, 0.0], [float("nan"), 0.0], [10.0, 0.0]], dtype=np.float64), LineString([(0.0, 0.0), (float("nan"), 0.0), (10.0, 0.0)])),
+                (np.array([[0.0, 0.0], [float("inf"), 0.0], [10.0, 0.0]], dtype=np.float64), LineString([(0.0, 0.0), (float("inf"), 0.0), (10.0, 0.0)])),
+            ):
+                bad_path = InterpolatedPath.__new__(InterpolatedPath)
+                bad_path._fast_enabled = True
+                bad_path._xy_arr = bad_xy
+                planner._ego_path = bad_path
+                planner._ego_path_linestring = bad_ls
+                try:
+                    ref_bad = float(bad_ls.project(Point(12.0, 0.0)))
+                except Exception as ref_exc:
+                    with pytest.raises(type(ref_exc)):
+                        planner._project_ego_path(12.0, 0.0, fast_mode=True, exact_mode=exact)
+                else:
+                    got_bad = planner._project_ego_path(12.0, 0.0, fast_mode=True, exact_mode=exact)
+                    if math.isnan(ref_bad):
+                        assert math.isnan(got_bad)
+                    else:
+                        assert math.isclose(got_bad, ref_bad, abs_tol=1e-12)
+            planner._ego_path = path
+            planner._ego_path_linestring = ls

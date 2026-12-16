@@ -50,7 +50,7 @@ Same-harness 3-repeat median `[min..max]` comparison against prior baseline (`in
 
 - **`algo_exact`**: aggregate union score `0.437911` (`benchmark_scenarios`: `0.441833`, `interplan10`: `0.308993`, `diff = -2.89e-14`), final pose med / p99 / max err `0.00e+00` / `6.99e-09` / `2.54e-08 m`, max non-`lane_changes_to_goal` metric diff `5.59e-11`, discrete agreement `338 / 338 (100.00%)`.
 - **`math_exact`**: aggregate union score `0.534262` (`benchmark_scenarios`: `0.539047`, `interplan10`: `0.204319`, `diff = 0.00e+00`), final pose max err `0.00e+00 m`, max non-`lane_changes_to_goal` metric diff `0.00e+00`, boolean discrete agreement `338 / 338 (100.00%)`.
-- **Repeat determinism (`PYTHONHASHSEED=1`, 3 runs)**: `0.00e+00` max pose and per-metric drift across all 338 scenarios in both `algo_exact` and `math_exact`. Upstream `lane_changes_to_goal` (`list(set(candidates))` over `NuPlanLaneConnector`) is kept unmodified to preserve upstream metric definitions.
+- **Repeat determinism (`PYTHONHASHSEED=1`, 3 runs)**: `0.00e+00` max pose and non-`lane_changes_to_goal` per-metric drift across all 338 scenarios in both `algo_exact` and `math_exact` (`agg_drift <= 5.55e-17` under `PYTHONHASHSEED=1`). Upstream `lane_changes_to_goal` (`list(set(candidates))` over `NuPlanLaneConnector`, which hashes by object address on 0.0-distance ties) is kept unmodified to preserve upstream metric definitions.
 
 ## Reproducing Locally
 
