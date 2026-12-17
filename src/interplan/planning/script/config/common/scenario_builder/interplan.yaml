@@ -11,7 +11,7 @@ map_version: nuplan-maps-v1.0
 
 include_cameras: false # Include camera data in the scenarios.
 
-max_workers: null
+max_workers: null  # Positive integer to pin manually; null or 'auto' uses hardware-adaptive conservative ceiling
 verbose: ${verbose}
 
 defaults:
