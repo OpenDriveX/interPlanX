@@ -103,7 +103,13 @@ def _eval_interplan_goal_progress(args: Tuple[str, int]) -> Tuple[bool, float]:
     ego = make_ego(ego_x, 3997200.15, 0.0, 8.0, idx * 100_000, vp)
     with math_mode(mode):
         reached = bool(sim.goal_reached(ego))
-        prog = float(next(iter(sim._cached_goal_progress.values())))
+        if sim._cached_goal_progress:
+            prog = float(next(iter(sim._cached_goal_progress.values())))
+        else:
+            from shapely.geometry import LineString, Point
+
+            expert_ls = LineString(sim._scenario.modified_expert_trajectory)
+            prog = float(expert_ls.line_locate_point(Point(*sim._scenario.get_mission_goal())))
     return reached, prog
 
 
