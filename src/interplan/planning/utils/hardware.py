@@ -54,6 +54,9 @@ __all__ = [
 ]
 
 
+_MISSING = object()
+
+
 def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
@@ -95,10 +98,15 @@ def resolve_worker_plan_from_cfg(
             profile=profile,
         )
 
-    raw_use_process_pool = _cfg_get(worker_cfg, "use_process_pool", None)
-    resolved_use_process_pool: Union[bool, str] = (
-        ("auto" if is_fast_enabled() else False) if raw_use_process_pool is None else raw_use_process_pool
-    )
+    raw_use_process_pool = _cfg_get(worker_cfg, "use_process_pool", _MISSING)
+    if raw_use_process_pool is _MISSING:
+        # Match Hydra instantiate() omitting the kwarg -> SingleMachineParallelExecutor(use_process_pool=False).
+        resolved_use_process_pool: Union[bool, str] = False
+    elif raw_use_process_pool is None:
+        # Explicit ``use_process_pool: null`` (as in single_machine_thread_pool.yaml).
+        resolved_use_process_pool = "auto" if is_fast_enabled() else False
+    else:
+        resolved_use_process_pool = raw_use_process_pool
 
     return recommend_worker_plan(
         max_workers=_cfg_get(worker_cfg, "max_workers", None),

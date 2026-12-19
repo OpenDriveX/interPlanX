@@ -19,6 +19,7 @@ from nuplan.planning.simulation.runner.runner_report import RunnerReport
 from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
 from nuplan.planning.utils.multithreading.worker_pool import Task
 from nuplan.planning.utils.multithreading.worker_sequential import Sequential
+from omegaconf import OmegaConf
 
 from interplan.planning.simulation.interplan_simulation import Simulation
 from interplan.planning.utils import hardware as interplan_hw
@@ -362,12 +363,13 @@ def test_interplan_zero_diff_numerical_parity_across_workers(mode: str) -> None:
         ppool.shutdown()
 
 
-def test_interplan_six_tier_matrix_and_omitted_use_process_pool_dual_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_interplan_six_tier_matrix_and_null_use_process_pool_dual_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify interPlanX inherits calibrated 6-tier ceilings, cap=32 bypass, and NUPLAN_FAST=0/1 defaults."""
     monkeypatch.delenv("NUPLAN_MAX_WORKERS", raising=False)
-    omitted_cfg = {
+    null_cfg = {
         "worker": {
             "_target_": "nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor",
+            "use_process_pool": None,
         }
     }
     tiers = [
@@ -386,15 +388,15 @@ def test_interplan_six_tier_matrix_and_omitted_use_process_pool_dual_mode(monkey
             available_ram_gib=avail_gib,
             host_total_ram_gib=total_gib,
         )
-        plan_fast = resolve_worker_plan_from_cfg(omitted_cfg, profile=prof)
+        plan_fast = resolve_worker_plan_from_cfg(null_cfg, profile=prof)
         assert plan_fast.max_workers == expected
         assert plan_fast.use_process_pool is True
         assert plan_fast.city_grouped is True
 
-    # Under NUPLAN_FAST=0, omitted use_process_pool defaults strictly to upstream ThreadPoolExecutor (False)
+    # Under NUPLAN_FAST=0, explicit use_process_pool=None defaults strictly to upstream ThreadPoolExecutor (False)
     monkeypatch.setenv("NUPLAN_FAST", "0")
     prof_16c = _make_profile(logical_cpus=32, physical_cpus=16, available_ram_gib=26.0, host_total_ram_gib=32.0)
-    plan_upstream = resolve_worker_plan_from_cfg(omitted_cfg, profile=prof_16c)
+    plan_upstream = resolve_worker_plan_from_cfg(null_cfg, profile=prof_16c)
     assert plan_upstream.max_workers == 12
     assert plan_upstream.use_process_pool is False
     assert plan_upstream.city_grouped is False
@@ -422,3 +424,48 @@ def test_interplan_six_tier_matrix_and_omitted_use_process_pool_dual_mode(monkey
         chunks = city_grouped_chunks(skewed_items, max_workers=w)
         assert all(1 <= len(ch) <= DEFAULT_MAX_CITY_CHUNK_SIZE for ch in chunks)
         assert all(len({extract_city_key(item) for _, item in ch}) == 1 for ch in chunks)
+
+
+@pytest.mark.parametrize("nuplan_fast", ["1", "0"])
+def test_resolve_worker_plan_use_process_pool_matches_single_machine_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    nuplan_fast: str,
+) -> None:
+    """resolve_worker_plan_from_cfg matches build_worker/SingleMachineParallelExecutor for omitted/None/True/False/'auto'."""
+    monkeypatch.delenv("NUPLAN_MAX_WORKERS", raising=False)
+    monkeypatch.setenv("NUPLAN_FAST", nuplan_fast)
+    laptop = _make_profile(logical_cpus=8, physical_cpus=4, available_ram_gib=8.0, host_total_ram_gib=8.0)
+    monkeypatch.setattr("nuplan._fast.hardware.detect_hardware_profile", lambda: laptop)
+
+    is_fast = nuplan_fast == "1"
+    cases: list[tuple[str, dict[str, Any], bool]] = [
+        ("omitted", {}, False),
+        ("explicit_none", {"use_process_pool": None}, is_fast),
+        ("explicit_true", {"use_process_pool": True}, True),
+        ("explicit_false", {"use_process_pool": False}, False),
+        ("explicit_auto", {"use_process_pool": "auto"}, True),
+    ]
+
+    for label, extra, expected_proc in cases:
+        raw_cfg = {
+            "worker": {
+                "_target_": "nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor",
+                "mp_start_method": "spawn",
+                **extra,
+            }
+        }
+        dc_cfg = OmegaConf.create(raw_cfg)
+        plan_dict = resolve_worker_plan_from_cfg(raw_cfg, profile=laptop)
+        plan_dc = resolve_worker_plan_from_cfg(dc_cfg, profile=laptop)
+        worker = build_worker(dc_cfg)
+        try:
+            assert isinstance(worker, SingleMachineParallelExecutor)
+            assert plan_dict.use_process_pool is expected_proc, (nuplan_fast, label)
+            assert plan_dc.use_process_pool is expected_proc, (nuplan_fast, label)
+            assert worker.use_process_pool is expected_proc, (nuplan_fast, label)
+            assert plan_dict.city_grouped is worker.city_grouped, (nuplan_fast, label)
+            assert plan_dc.city_grouped is worker.city_grouped, (nuplan_fast, label)
+            assert plan_dict.max_workers == worker.number_of_threads == 3, (nuplan_fast, label)
+            assert plan_dc.max_workers == worker.number_of_threads == 3, (nuplan_fast, label)
+        finally:
+            worker.shutdown()
