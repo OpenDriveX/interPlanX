@@ -7,10 +7,16 @@ worker plans while guaranteeing manual overrides always take precedence.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan._fast.hardware import (
     BLAS_SINGLE_THREAD_ENV,
+    DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB,
+    DEFAULT_MAX_AUTO_WORKERS,
+    DEFAULT_MAX_CITY_CHUNK_SIZE,
+    DEFAULT_MIN_RAM_HEADROOM_GIB,
+    DEFAULT_PROCESS_RAM_PER_WORKER_GIB,
     HardwareProfile,
     WorkerPlan,
     allocate_city_workers,
@@ -20,12 +26,18 @@ from nuplan._fast.hardware import (
     detect_hardware_profile,
     extract_city_key,
     group_by_city,
+    recommend_dataloader_workers,
     recommend_worker_plan,
     select_mp_start_method,
 )
 
 __all__ = [
     "BLAS_SINGLE_THREAD_ENV",
+    "DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB",
+    "DEFAULT_MAX_AUTO_WORKERS",
+    "DEFAULT_MAX_CITY_CHUNK_SIZE",
+    "DEFAULT_MIN_RAM_HEADROOM_GIB",
+    "DEFAULT_PROCESS_RAM_PER_WORKER_GIB",
     "HardwareProfile",
     "WorkerPlan",
     "allocate_city_workers",
@@ -35,6 +47,7 @@ __all__ = [
     "detect_hardware_profile",
     "extract_city_key",
     "group_by_city",
+    "recommend_dataloader_workers",
     "recommend_worker_plan",
     "resolve_worker_plan_from_cfg",
     "select_mp_start_method",
@@ -82,9 +95,14 @@ def resolve_worker_plan_from_cfg(
             profile=profile,
         )
 
+    raw_use_process_pool = _cfg_get(worker_cfg, "use_process_pool", None)
+    resolved_use_process_pool: Union[bool, str] = (
+        ("auto" if is_fast_enabled() else False) if raw_use_process_pool is None else raw_use_process_pool
+    )
+
     return recommend_worker_plan(
         max_workers=_cfg_get(worker_cfg, "max_workers", None),
-        use_process_pool=_cfg_get(worker_cfg, "use_process_pool", False),
+        use_process_pool=resolved_use_process_pool,
         workload="cpu",
         city_grouped=_cfg_get(worker_cfg, "city_grouped", None),
         mp_start_method=_cfg_get(worker_cfg, "mp_start_method", "auto"),

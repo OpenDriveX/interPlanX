@@ -24,6 +24,11 @@ from interplan.planning.simulation.interplan_simulation import Simulation
 from interplan.planning.utils import hardware as interplan_hw
 from interplan.planning.utils.hardware import (
     BLAS_SINGLE_THREAD_ENV,
+    DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB,
+    DEFAULT_MAX_AUTO_WORKERS,
+    DEFAULT_MAX_CITY_CHUNK_SIZE,
+    DEFAULT_MIN_RAM_HEADROOM_GIB,
+    DEFAULT_PROCESS_RAM_PER_WORKER_GIB,
     HardwareProfile,
     allocate_city_workers,
     apply_single_thread_blas_env,
@@ -32,6 +37,7 @@ from interplan.planning.utils.hardware import (
     detect_hardware_profile,
     extract_city_key,
     group_by_city,
+    recommend_dataloader_workers,
     recommend_worker_plan,
     resolve_worker_plan_from_cfg,
     select_mp_start_method,
@@ -157,6 +163,11 @@ class _InterplanDummyRunner(AbstractRunner):
 def test_interplan_reexports_nuplan_hardware_without_duplication() -> None:
     """interplan.planning.utils.hardware must directly re-export nuplan._fast.hardware."""
     assert BLAS_SINGLE_THREAD_ENV is nuplan_hw.BLAS_SINGLE_THREAD_ENV
+    assert DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB == nuplan_hw.DEFAULT_CITY_GROUPED_RAM_PER_WORKER_GIB == 1.0
+    assert DEFAULT_MAX_AUTO_WORKERS == nuplan_hw.DEFAULT_MAX_AUTO_WORKERS == 32
+    assert DEFAULT_MAX_CITY_CHUNK_SIZE == nuplan_hw.DEFAULT_MAX_CITY_CHUNK_SIZE
+    assert DEFAULT_MIN_RAM_HEADROOM_GIB == nuplan_hw.DEFAULT_MIN_RAM_HEADROOM_GIB == 2.0
+    assert DEFAULT_PROCESS_RAM_PER_WORKER_GIB == nuplan_hw.DEFAULT_PROCESS_RAM_PER_WORKER_GIB == 1.5
     assert HardwareProfile is nuplan_hw.HardwareProfile
     assert allocate_city_workers is nuplan_hw.allocate_city_workers
     assert apply_single_thread_blas_env is nuplan_hw.apply_single_thread_blas_env
@@ -165,6 +176,7 @@ def test_interplan_reexports_nuplan_hardware_without_duplication() -> None:
     assert detect_hardware_profile is nuplan_hw.detect_hardware_profile
     assert extract_city_key is nuplan_hw.extract_city_key
     assert group_by_city is nuplan_hw.group_by_city
+    assert recommend_dataloader_workers is nuplan_hw.recommend_dataloader_workers
     assert recommend_worker_plan is nuplan_hw.recommend_worker_plan
     assert select_mp_start_method is nuplan_hw.select_mp_start_method
     assert "resolve_worker_plan_from_cfg" in interplan_hw.__all__
@@ -202,10 +214,10 @@ def test_interplan_hydra_benchmark_worker_defaults_and_overrides(monkeypatch: py
         assert cfg_ray.worker.threads_per_node is None
         assert cfg_ray.scenario_builder.max_workers is None
         assert resolve_worker_plan_from_cfg(cfg_ray, profile=laptop).max_workers == 3
-        assert resolve_worker_plan_from_cfg(cfg_ray, profile=server).max_workers == 48
+        assert resolve_worker_plan_from_cfg(cfg_ray, profile=server).max_workers == 32
         assert resolve_worker_plan_from_cfg(cfg_ray, profile=cgroup_box).max_workers == 1
 
-        # 2. Manual Ray threads_per_node override always wins
+        # 2. Manual Ray threads_per_node override always wins (including > DEFAULT_MAX_AUTO_WORKERS)
         cfg_ray_manual = hydra.compose(
             config_name="default_simulation",
             overrides=[
@@ -213,13 +225,39 @@ def test_interplan_hydra_benchmark_worker_defaults_and_overrides(monkeypatch: py
                 "+simulation=default_interplan_benchmark",
                 "planner=idm_mobil_planner",
                 "scenario_filter=interplan10",
-                "worker.threads_per_node=16",
+                "worker.threads_per_node=48",
                 "scenario_builder.max_workers=6",
                 "experiment_name=test_hw_ray_manual",
             ],
         )
         assert cfg_ray_manual.scenario_builder.max_workers == 6
-        assert resolve_worker_plan_from_cfg(cfg_ray_manual, profile=laptop).max_workers == 16
+        assert resolve_worker_plan_from_cfg(cfg_ray_manual, profile=laptop).max_workers == 48
+
+        # 2b. Default single_machine_thread_pool honors NUPLAN_FAST=1 (adaptive process pool) vs NUPLAN_FAST=0 (upstream thread pool)
+        cfg_default_sm = hydra.compose(
+            config_name="default_simulation",
+            overrides=[
+                _INTERPLAN_SEARCHPATH,
+                "+simulation=default_interplan_benchmark",
+                "planner=idm_mobil_planner",
+                "scenario_filter=interplan10",
+                "worker=single_machine_thread_pool",
+                "worker.mp_start_method=spawn",
+                "experiment_name=test_hw_sm_default",
+            ],
+        )
+        monkeypatch.setenv("NUPLAN_FAST", "1")
+        plan_sm_fast = resolve_worker_plan_from_cfg(cfg_default_sm, profile=laptop)
+        assert plan_sm_fast.max_workers == 3
+        assert plan_sm_fast.use_process_pool is True
+        assert plan_sm_fast.city_grouped is True
+
+        monkeypatch.setenv("NUPLAN_FAST", "0")
+        plan_sm_upstream = resolve_worker_plan_from_cfg(cfg_default_sm, profile=laptop)
+        assert plan_sm_upstream.max_workers == 3
+        assert plan_sm_upstream.use_process_pool is False
+        assert plan_sm_upstream.city_grouped is False
+        monkeypatch.setenv("NUPLAN_FAST", "1")
 
         # 3. SingleMachineParallelExecutor auto backend + auto workers builds cleanly via build_worker
         cfg_auto = hydra.compose(
@@ -322,3 +360,65 @@ def test_interplan_zero_diff_numerical_parity_across_workers(mode: str) -> None:
     finally:
         tpool.shutdown()
         ppool.shutdown()
+
+
+def test_interplan_six_tier_matrix_and_omitted_use_process_pool_dual_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify interPlanX inherits calibrated 6-tier ceilings, cap=32 bypass, and NUPLAN_FAST=0/1 defaults."""
+    monkeypatch.delenv("NUPLAN_MAX_WORKERS", raising=False)
+    omitted_cfg = {
+        "worker": {
+            "_target_": "nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor",
+        }
+    }
+    tiers = [
+        (16, 8, 12.0, 16.0, 6),
+        (32, 16, 26.0, 32.0, 12),
+        (32, 16, 56.0, 64.0, 12),
+        (72, 36, 220.0, 256.0, 27),
+        (144, 72, 450.0, 512.0, 32),
+        (256, 128, 900.0, 1024.0, 32),
+    ]
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    for logical, physical, avail_gib, total_gib, expected in tiers:
+        prof = _make_profile(
+            logical_cpus=logical,
+            physical_cpus=physical,
+            available_ram_gib=avail_gib,
+            host_total_ram_gib=total_gib,
+        )
+        plan_fast = resolve_worker_plan_from_cfg(omitted_cfg, profile=prof)
+        assert plan_fast.max_workers == expected
+        assert plan_fast.use_process_pool is True
+        assert plan_fast.city_grouped is True
+
+    # Under NUPLAN_FAST=0, omitted use_process_pool defaults strictly to upstream ThreadPoolExecutor (False)
+    monkeypatch.setenv("NUPLAN_FAST", "0")
+    prof_16c = _make_profile(logical_cpus=32, physical_cpus=16, available_ram_gib=26.0, host_total_ram_gib=32.0)
+    plan_upstream = resolve_worker_plan_from_cfg(omitted_cfg, profile=prof_16c)
+    assert plan_upstream.max_workers == 12
+    assert plan_upstream.use_process_pool is False
+    assert plan_upstream.city_grouped is False
+
+    # Explicit manual use_process_pool=False always wins even under NUPLAN_FAST=1
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    explicit_false_cfg = {
+        "worker": {
+            "_target_": "nuplan.planning.utils.multithreading.worker_parallel.SingleMachineParallelExecutor",
+            "use_process_pool": False,
+        }
+    }
+    plan_explicit_false = resolve_worker_plan_from_cfg(explicit_false_cfg, profile=prof_16c)
+    assert plan_explicit_false.use_process_pool is False
+    assert plan_explicit_false.city_grouped is False
+
+    # Skewed city split inherited cleanly through interplan.planning.utils.hardware
+    skewed_items = (
+        [{"map_name": "us-nv-las-vegas-strip"}] * 186
+        + [{"map_name": "us-pa-pittsburgh-hazelwood"}] * 44
+        + [{"map_name": "sg-one-north"}] * 29
+        + [{"map_name": "us-ma-boston"}] * 13
+    )
+    for w in (4, 8):
+        chunks = city_grouped_chunks(skewed_items, max_workers=w)
+        assert all(1 <= len(ch) <= DEFAULT_MAX_CITY_CHUNK_SIZE for ch in chunks)
+        assert all(len({extract_city_key(item) for _, item in ch}) == 1 for ch in chunks)
