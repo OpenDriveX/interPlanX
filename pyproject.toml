@@ -30,7 +30,7 @@ classifiers = [
 ]
 dependencies = [
     "hydra-core>=1.3",
-    "nuplan-devkitx>=0.1.0",
+    "nuplan-devkitX>=0.1.0",
     "numpy>=1.26",
     "omegaconf>=2.3,<2.4",
     "pandas>=2.0",

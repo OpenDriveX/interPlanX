@@ -19,7 +19,7 @@
 
 ## interPlanX: Fast, Exact Benchmark for Interactive Closed-Loop Planning
 
-`interPlanX` is a drop-in fork of [`mh0797/interPlan`](https://github.com/mh0797/interPlan) built on `nuplan-devkitx` for closed-loop evaluation on modified long-tail nuPlan scenarios. Key features are:
+`interPlanX` is a drop-in fork of [`mh0797/interPlan`](https://github.com/mh0797/interPlan) built on `nuplan-devkitX` for closed-loop evaluation on modified long-tail nuPlan scenarios. Key features are:
 
 - **Fast**: [23-25x faster end-to-end](benchmarks/README.md) across all 338 interPlan scenarios, with 62-74x lower simulation and metric CPU time
 - **Interactive long-tail scenarios**: covers lane changes across traffic densities, jaywalkers, construction zones, parked vehicles, and accident sites
@@ -30,7 +30,7 @@ See [scripts/](scripts/) for baseline launch scripts or [benchmarks/README.md](b
 
 ## Execution modes
 
-`interPlanX` inherits dual-mode execution from `nuplan-devkitx` with automatic worker propagation and isolated per-mode caches:
+`interPlanX` inherits dual-mode execution from `nuplan-devkitX` with automatic worker propagation and isolated per-mode caches:
 
 - `algo_exact` (default): matches upstream algorithms and discrete outcomes across every scenario.
 - `math_exact`: replaces discrete approximations with continuous-time IDM ODE integration and exact polyline arc-length projection.
