@@ -1,0 +1,84 @@
+name: Conventional Commits
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions:
+  pull-requests: read
+  contents: read
+
+jobs:
+  conventional-commits:
+    name: Conventional Commits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR title (Conventional Commits)
+        uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          validateSingleCommit: true
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            test
+            build
+            ci
+            chore
+            style
+            revert
+
+      - name: Checkout repository for commit history check
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Validate all PR commit messages (Conventional Commits)
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess, sys
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          pattern = re.compile(
+              r"^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)"
+              r"(\([a-zA-Z0-9._/, -]+\))?!?: .+$"
+          )
+
+          out = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%H%x1f%s", f"{base_sha}..{head_sha}"],
+              text=True,
+          ).strip()
+          if not out:
+              print("No non-merge commits found in PR range.")
+              sys.exit(0)
+
+          failures = []
+          for line in out.splitlines():
+              sha, subject = line.split("\x1f", 1)
+              if not pattern.match(subject):
+                  failures.append((sha[:10], subject))
+
+          if failures:
+              print("ERROR: Commit message(s) do not follow Conventional Commits:")
+              print("  Expected: <type>[(<scope>)][!]: <description>")
+              print("  Allowed types: feat, fix, perf, refactor, docs, test, build, ci, chore, style, revert")
+              for sha, subj in failures:
+                  print(f"  - {sha}: {subj}")
+              sys.exit(1)
+
+          count = len(out.splitlines())
+          print(f"All {count} PR commit message(s) follow Conventional Commits.")
+          EOF

@@ -1,0 +1,74 @@
+name: Sync Upstream Dependency
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_version:
+        description: "New minimum version for nuplan-devkitX (e.g. 0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Bump nuplan-devkitX minimum version and refresh uv.lock
+        env:
+          NEW_VER: ${{ inputs.upstream_version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          ver = os.environ["NEW_VER"].lstrip("v")
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:[a-zA-Z0-9.+-]*)?", ver):
+              raise SystemExit(f"Invalid version: {ver!r}")
+          p = pathlib.Path("pyproject.toml")
+          txt = p.read_text(encoding="utf-8")
+          new, count = re.subn(
+              r'"nuplan-devkitX>=[^"]+"',
+              f'"nuplan-devkitX>={ver}"',
+              txt,
+          )
+          if count == 0:
+              raise SystemExit("Did not find nuplan-devkitX>=... in pyproject.toml")
+          p.write_text(new, encoding="utf-8")
+          PY
+          uv lock --upgrade-package nuplan-devkitx --refresh-package nuplan-devkitx
+          uv lock --check
+
+      - name: Open Conventional Commit PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          NEW_VER: ${{ inputs.upstream_version }}
+        run: |
+          VER="${NEW_VER#v}"
+          BRANCH="build/deps-nuplan-devkitx-${VER}"
+          if git diff --quiet pyproject.toml uv.lock; then
+            echo "Already synced to nuplan-devkitX>=${VER}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add pyproject.toml uv.lock
+          git commit -m "build(deps): require nuplan-devkitX>=${VER}"
+          git push --force-with-lease origin "$BRANCH"
+          if gh pr view "$BRANCH" >/dev/null 2>&1; then
+            echo "Updated existing PR for $BRANCH."
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "build(deps): require nuplan-devkitX>=${VER}" \
+              --body "Bump `nuplan-devkitX` minimum version to `>=${VER}` and refresh `uv.lock` after upstream PyPI release."
+          fi
