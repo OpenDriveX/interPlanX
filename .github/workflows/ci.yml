@@ -15,8 +15,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Check lockfile and ruff lint
         run: |
           uv lock --check
@@ -29,8 +29,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build pure-Python wheel and sdist
@@ -49,3 +49,37 @@ jobs:
           NUPLAN_MATH_MODE=algo_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
           NUPLAN_MATH_MODE=math_exact "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
           NUPLAN_FAST=0 "${{ github.workspace }}/.venv/bin/pytest" -q "${{ github.workspace }}/tests/"
+  test-cross-platform:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build and install wheel
+        shell: bash
+        run: |
+          uv build --wheel --out-dir dist
+          uv venv --clear .venv --python 3.13
+          PY=".venv/bin/python"
+          [ -f ".venv/Scripts/python.exe" ] && PY=".venv/Scripts/python.exe"
+          if ! uv pip install --python "$PY" dist/interplanx-*.whl pytest python-flint; then
+            uv pip install --python "$PY" "git+https://github.com/OpenDriveX/nuplan-devkitX.git"
+            uv pip install --python "$PY" dist/interplanx-*.whl pytest python-flint
+          fi
+      - name: Verify imports, py.typed, and cross-platform tests
+        shell: bash
+        run: |
+          PY="${GITHUB_WORKSPACE}/.venv/bin/python"
+          [ -f "${GITHUB_WORKSPACE}/.venv/Scripts/python.exe" ] && PY="${GITHUB_WORKSPACE}/.venv/Scripts/python.exe"
+          "$PY" -c "
+          import pathlib, interplan, nuplan
+          assert (pathlib.Path(interplan.__file__).parent / 'py.typed').is_file()
+          print(interplan.__file__)
+          "
+          NUPLAN_MATH_MODE=algo_exact "$PY" -m pytest -q "${GITHUB_WORKSPACE}/tests/"
