@@ -12,6 +12,7 @@ from nuplan._fast.exact_math import (
     exact_polyline_index_project,
     exact_polyline_project_point,
 )
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.callback.abstract_callback import AbstractCallback
@@ -108,6 +109,8 @@ class Simulation:
         self._cached_expert_xy: Optional[np.ndarray] = None
         self._cached_expert_exact_cap: Any = None
         self._cached_expert_algo_cap: Any = None
+        self._cached_exact_proj_fn: Any = None
+        self._cached_algo_proj_fn: Any = None
         self._cached_goal_progress: dict = {}
 
     def __reduce__(self) -> Tuple[Type[Simulation], Tuple[Any, ...]]:
@@ -338,12 +341,16 @@ class Simulation:
         p0 = raw_traj[0]
         pm = raw_traj[n_pts >> 1]
         pe = raw_traj[-1]
-        traj_sig = (
-            n_pts,
-            (float(p0.x), float(p0.y)) if hasattr(p0, "x") else (float(p0[0]), float(p0[1])),
-            (float(pm.x), float(pm.y)) if hasattr(pm, "x") else (float(pm[0]), float(pm[1])),
-            (float(pe.x), float(pe.y)) if hasattr(pe, "x") else (float(pe[0]), float(pe[1])),
-        )
+        if type(p0) is tuple:
+            traj_sig = (n_pts, p0, pm, pe)
+        else:
+            traj_sig = (
+                n_pts,
+                (float(p0.x), float(p0.y)) if hasattr(p0, "x") else (float(p0[0]), float(p0[1])),
+                (float(pm.x), float(pm.y)) if hasattr(pm, "x") else (float(pm[0]), float(pm[1])),
+                (float(pe.x), float(pe.y)) if hasattr(pe, "x") else (float(pe[0]), float(pe[1])),
+            )
+        expert_xy = getattr(self, "_cached_expert_xy", None)
         if not hasattr(self, "_cached_expert_xy"):
             self._cached_expert_traj_ref = None
             self._cached_expert_traj_sig = None
@@ -351,8 +358,9 @@ class Simulation:
             self._cached_expert_xy = None
             self._cached_expert_exact_cap = None
             self._cached_expert_algo_cap = None
+            self._cached_exact_proj_fn = None
+            self._cached_algo_proj_fn = None
             self._cached_goal_progress = {}
-        expert_xy = self._cached_expert_xy
         if (
             expert_xy is None
             or self._cached_expert_traj_ref is not raw_traj
@@ -364,6 +372,8 @@ class Simulation:
             self._cached_expert_linestring = None
             self._cached_expert_exact_cap = None
             self._cached_expert_algo_cap = None
+            self._cached_exact_proj_fn = None
+            self._cached_algo_proj_fn = None
             expert_xy = (
                 np.ascontiguousarray(coords_xy, dtype=np.float64)
                 if coords_xy
@@ -375,30 +385,48 @@ class Simulation:
         exact_mode = is_exact_math_mode()
         cpp_enabled = is_fast_cpp_enabled()
         cap = None
+        proj_fn = None
         if cpp_enabled:
             if exact_mode:
                 cap = self._cached_expert_exact_cap
+                proj_fn = getattr(self, "_cached_exact_proj_fn", None)
                 if cap is None and expert_xy.shape[0] >= 2:
                     cap = build_exact_polyline_index(expert_xy)
                     self._cached_expert_exact_cap = cap
+                    cpp = get_fast_sim_cpp() if cap is not None else None
+                    proj_fn = getattr(cpp, "exact_polyline_index_project_c", None) if cpp is not None else None
+                    self._cached_exact_proj_fn = proj_fn
             else:
                 cap = self._cached_expert_algo_cap
+                proj_fn = getattr(self, "_cached_algo_proj_fn", None)
                 if cap is None and expert_xy.shape[0] >= 2:
                     cap = build_algo_polyline_index(expert_xy)
                     self._cached_expert_algo_cap = cap
+                    cpp = get_fast_sim_cpp() if cap is not None else None
+                    proj_fn = getattr(cpp, "algo_polyline_index_project_c", None) if cpp is not None else None
+                    self._cached_algo_proj_fn = proj_fn
 
         goal = self._scenario.get_mission_goal()
-        gx = float(goal.x) if hasattr(goal, "x") else float(goal[0])
-        gy = float(goal.y) if hasattr(goal, "y") else float(goal[1])
+        if hasattr(goal, "x"):
+            gx = float(goal.x)
+            gy = float(goal.y)
+        else:
+            gx = float(goal[0])
+            gy = float(goal[1])
         goal_key = (exact_mode, cpp_enabled, gx, gy)
         goal_prog = self._cached_goal_progress.get(goal_key)
         if goal_prog is None:
-            goal_prog = self._project_expert_xy(gx, gy, exact_mode, cap, expert_xy)
+            if cap is not None and proj_fn is not None:
+                goal_prog = float(proj_fn(cap, gx, gy))
+            else:
+                goal_prog = self._project_expert_xy(gx, gy, exact_mode, cap, expert_xy)
             self._cached_goal_progress[goal_key] = goal_prog
 
-        ec = ego_state.center
+        ec = ego_state._car_footprint._center
         ex = float(ec.x)
         ey = float(ec.y)
+        if cap is not None and proj_fn is not None:
+            return float(proj_fn(cap, ex, ey)) > goal_prog - 0.1
         if cap is not None:
             ego_prog = (
                 exact_polyline_index_project(cap, ex, ey)

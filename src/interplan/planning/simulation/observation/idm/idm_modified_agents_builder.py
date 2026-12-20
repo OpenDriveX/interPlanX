@@ -1,10 +1,10 @@
 import logging
 import math
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
-from nuplan._fast.geometry_cpp import get_fast_sim_cpp
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp, get_fast_sim_cpp_geos
 from nuplan.common.actor_state.agent import Agent
 from nuplan.common.actor_state.oriented_box import OrientedBox
 from nuplan.common.actor_state.state_representation import StateSE2, StateVector2D
@@ -15,11 +15,13 @@ from nuplan.planning.metrics.utils.route_extractor import get_current_route_obje
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.observation.idm.idm_agent_manager import UniqueIDMAgents
 from nuplan.planning.simulation.observation.idm.idm_policy import IDMPolicy
+from nuplan.planning.simulation.observation.idm.utils import create_path_from_se2
 from nuplan.planning.simulation.occupancy_map.abstract_occupancy_map import OccupancyMap
 from nuplan.planning.simulation.occupancy_map.strtree_occupancy_map import (
     STRTreeOccupancyMap,
     STRTreeOccupancyMapFactory,
 )
+from nuplan.planning.simulation.path.interpolated_path import InterpolatedPath
 from tqdm import tqdm
 
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import AgentBehavior, ModifiedAgent
@@ -44,11 +46,77 @@ def _box_aabb_tuple(box: OrientedBox) -> Tuple[float, float, float, float, float
     return (cx, cy, h, w, length, cx - ex, cy - ey, cx + ex, cy + ey, box)
 
 
+class _BoxTrackHolder:
+    """Lightweight holder compatible with STRTreeOccupancyMap._fast_upsert_open_loop_boxes."""
+
+    __slots__ = ("_metadata", "_box")
+
+    def __init__(self, metadata: Any, box: OrientedBox) -> None:
+        self._metadata = metadata
+        self._box = box
+
+
+def _clone_interpolated_path_template(tmpl: InterpolatedPath) -> InterpolatedPath:
+    """Shallow-clone a read-only InterpolatedPath template (sharing immutable numpy arrays)."""
+    clone = object.__new__(InterpolatedPath)
+    clone._path_cache = tmpl._path_cache
+    clone._fast_enabled = tmpl._fast_enabled
+    clone._progress_list = tmpl._progress_list
+    clone._x_list = tmpl._x_list
+    clone._y_list = tmpl._y_list
+    clone._unwrapped_heading_list = tmpl._unwrapped_heading_list
+    clone._progress_arr = tmpl._progress_arr
+    clone._xy_arr = tmpl._xy_arr
+    clone._h_unwrapped_arr = tmpl._h_unwrapped_arr
+    clone._h_raw_list = tmpl._h_raw_list
+    clone._h_raw_arr = tmpl._h_raw_arr
+    clone._start_progress = tmpl._start_progress
+    clone._end_progress = tmpl._end_progress
+    clone._function_interp_linear = None
+    clone._angular_interpolator = None
+    return clone
+
+
+def _get_lane_cap_info(
+    seg: LaneGraphEdgeMapObject,
+    lane_cap_cache: Dict[str, Any],
+    exact_mode: bool,
+) -> Any:
+    cached = lane_cap_cache.get(seg.id)
+    if cached is not None:
+        return cached
+    bl = seg.baseline_path
+    cap_info = None
+    if exact_mode:
+        if hasattr(bl, "_ensure_exact_cpp_cap"):
+            cpp_e, cap_e = bl._ensure_exact_cpp_cap()
+            if cpp_e is not None and cap_e is not None:
+                ne_fn = getattr(cpp_e, "exact_polyline_index_nearest_pose_c", None)
+                pe_fn = getattr(cpp_e, "exact_polyline_index_project_c", None)
+                if ne_fn is not None and pe_fn is not None:
+                    cap_info = (cap_e, ne_fn, pe_fn, float(bl._distance_for_heading_estimation))
+    else:
+        if hasattr(bl, "_ensure_algo_cpp_cap"):
+            cpp_a, cap_a = bl._ensure_algo_cpp_cap()
+            if cpp_a is not None and cap_a is not None:
+                na_fn = getattr(cpp_a, "algo_polyline_index_nearest_pose_c", None)
+                pa_fn = getattr(cpp_a, "algo_polyline_index_project_c", None)
+                if na_fn is not None and pa_fn is not None:
+                    cap_info = (cap_a, na_fn, pa_fn, float(bl._distance_for_heading_estimation))
+    entry = (bl, cap_info)
+    lane_cap_cache[seg.id] = entry
+    return entry
+
+
 def _get_starting_segment_fast(
-    agent: Agent, map_api: AbstractMap, need_pose: bool = False
+    agent: Agent,
+    map_api: AbstractMap,
+    need_pose: bool = False,
+    lane_cap_cache: Optional[Dict[str, Any]] = None,
+    exact_mode: bool = False,
 ) -> Tuple[Optional[LaneGraphEdgeMapObject], Optional[float], Optional[StateSE2]]:
     """Fast single-query starting segment lookup returning optional snapped pose to avoid double projection."""
-    center = agent.center
+    center = agent._box._center
     segments: List[LaneGraphEdgeMapObject] = map_api.get_all_map_objects(center, SemanticMapLayer.LANE)
     if not segments:
         if not map_api.is_in_layer(center, SemanticMapLayer.INTERSECTION):
@@ -57,15 +125,61 @@ def _get_starting_segment_fast(
         if not segments:
             return None, None, None
 
+    cx = float(center.x)
+    cy = float(center.y)
     if len(segments) == 1:
         closest_segment = segments[0]
-        bl = closest_segment.baseline_path
+        if lane_cap_cache is not None:
+            bl, cap_info = _get_lane_cap_info(closest_segment, lane_cap_cache, exact_mode)
+            if cap_info is not None:
+                cap, n_fn, p_fn, dist_hdg = cap_info
+                progress = float(p_fn(cap, cx, cy))
+                if need_pose:
+                    px, py, ph = n_fn(cap, cx, cy, dist_hdg)
+                    return closest_segment, progress, StateSE2(px, py, ph)
+                return closest_segment, progress, None
+        else:
+            bl = closest_segment.baseline_path
         progress = bl.get_nearest_arc_length_from_position(center)
         nearest_pose = bl.get_nearest_pose_from_position(center.point) if need_pose else None
         return closest_segment, progress, nearest_pose
 
-    agent_h = center.heading
+    agent_h = float(center.heading)
     best_seg = segments[0]
+    best_pose_xyh: Optional[Tuple[float, float, float]] = None
+    best_pose_obj: Optional[StateSE2] = None
+    if lane_cap_cache is not None:
+        bl0, cap_info0 = _get_lane_cap_info(best_seg, lane_cap_cache, exact_mode)
+        if cap_info0 is not None:
+            best_pose_xyh = cap_info0[1](cap_info0[0], cx, cy, cap_info0[3])
+            best_diff = abs(best_pose_xyh[2] - agent_h)
+        else:
+            best_pose_obj = bl0.get_nearest_pose_from_position(center)
+            best_diff = abs(best_pose_obj.heading - agent_h)
+        for seg in segments[1:]:
+            bls, cap_s = _get_lane_cap_info(seg, lane_cap_cache, exact_mode)
+            if cap_s is not None:
+                px, py, ph = cap_s[1](cap_s[0], cx, cy, cap_s[3])
+                diff = abs(ph - agent_h)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_seg = seg
+                    best_pose_xyh = (px, py, ph)
+                    best_pose_obj = None
+            else:
+                pose = bls.get_nearest_pose_from_position(center)
+                diff = abs(pose.heading - agent_h)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_seg = seg
+                    best_pose_xyh = None
+                    best_pose_obj = pose
+        bl_b, cap_b = _get_lane_cap_info(best_seg, lane_cap_cache, exact_mode)
+        progress = float(cap_b[2](cap_b[0], cx, cy)) if cap_b is not None else bl_b.get_nearest_arc_length_from_position(center)
+        if best_pose_obj is None and best_pose_xyh is not None:
+            best_pose_obj = StateSE2(best_pose_xyh[0], best_pose_xyh[1], best_pose_xyh[2])
+        return best_seg, progress, best_pose_obj
+
     best_pose = best_seg.baseline_path.get_nearest_pose_from_position(center)
     best_diff = abs(best_pose.heading - agent_h)
     for seg in segments[1:]:
@@ -279,10 +393,15 @@ def build_idm_agents(
     if not fast_mode:
         vehicles_iter = tqdm(vehicles_iter, leave=False)
 
+    lane_cap_cache: Optional[Dict[str, Any]] = {} if fast_mode else None
+    lane_path_cache: Dict[str, Optional[InterpolatedPath]] = {}
+    lane_speed_cache: Dict[str, Optional[float]] = {}
+    accepted_box_holders: List[_BoxTrackHolder] = []
+
     agent: Agent
     for agent in vehicles_iter:
         # filter for only vehicles
-        tok = agent.track_token
+        tok = agent._metadata.track_token if fast_mode else agent.track_token
         if tok not in unique_agents:
             if not isinstance(agent, ModifiedAgent):
                 continue
@@ -290,7 +409,7 @@ def build_idm_agents(
             is_stopped = agent.behavior == AgentBehavior.STOPPED
             if fast_mode:
                 route, progress, state_on_path = _get_starting_segment_fast(
-                    agent, map_api, need_pose=not is_stopped
+                    agent, map_api, need_pose=not is_stopped, lane_cap_cache=lane_cap_cache, exact_mode=exact_mode
                 )
             else:
                 route, progress = get_starting_segment(agent, map_api)
@@ -309,11 +428,20 @@ def build_idm_agents(
             if not is_stopped:
                 if state_on_path is None:
                     state_on_path = route.baseline_path.get_nearest_pose_from_position(agent.center.point)
-                box_on_baseline = OrientedBox.from_new_pose(
-                    agent.box, StateSE2(state_on_path.x, state_on_path.y, state_on_path.heading)
-                )
+                if fast_mode:
+                    ab = agent._box
+                    box_on_baseline = OrientedBox(
+                        StateSE2(state_on_path.x, state_on_path.y, state_on_path.heading),
+                        ab._length,
+                        ab._width,
+                        ab._height,
+                    )
+                else:
+                    box_on_baseline = OrientedBox.from_new_pose(
+                        agent.box, StateSE2(state_on_path.x, state_on_path.y, state_on_path.heading)
+                    )
             else:
-                box_on_baseline = agent.box  # don't snap if agent is stopped
+                box_on_baseline = agent._box if fast_mode else agent.box  # don't snap if agent is stopped
 
             # Check for collision (stopped agents are never skipped for collisions)
             if use_fast_obb_occ:
@@ -338,7 +466,7 @@ def build_idm_agents(
                     if collided:
                         continue
                     non_stopped_obbs.append(b_tup)
-                occupancy_map._fast_upsert_box(tok, box_on_baseline)
+                accepted_box_holders.append(_BoxTrackHolder(agent._metadata, box_on_baseline))
             else:
                 assert init_agent_occupancy is not None
                 if not is_stopped:
@@ -368,20 +496,43 @@ def build_idm_agents(
                 velocity = StateVector2D(math.hypot(vx, vy), 0.0)
 
             initial_state = IDMInitialState(
-                metadata=agent.metadata,
-                tracked_object_type=agent.tracked_object_type,
+                metadata=agent._metadata if fast_mode else agent.metadata,
+                tracked_object_type=agent._tracked_object_type if fast_mode else agent.tracked_object_type,
                 box=box_on_baseline,
                 velocity=velocity,
                 path_progress=progress,
-                predictions=agent.predictions,
+                predictions=agent._predictions if fast_mode else agent.predictions,
             )
-            target_velocity = route.speed_limit_mps or target_velocity
+            if fast_mode:
+                rid = route.id
+                if rid in lane_speed_cache:
+                    seg_sl = lane_speed_cache[rid]
+                else:
+                    seg_sl = route.speed_limit_mps
+                    lane_speed_cache[rid] = seg_sl
+                target_velocity = seg_sl or target_velocity
+                if rid in lane_path_cache:
+                    tmpl = lane_path_cache[rid]
+                else:
+                    dpath = route.baseline_path.discrete_path
+                    tmpl = create_path_from_se2(dpath) if dpath else None
+                    if tmpl is not None and not getattr(tmpl, "_fast_enabled", False):
+                        tmpl = None
+                    lane_path_cache[rid] = tmpl
+                prebuilt = _clone_interpolated_path_template(tmpl) if tmpl is not None else None
+            else:
+                target_velocity = route.speed_limit_mps or target_velocity
+                prebuilt = None
             unique_agents[tok] = IDMAgent(
                 start_iteration=0,
                 initial_state=initial_state,
                 route=[route],
                 policy=IDMPolicy(target_velocity, min_gap_to_lead_agent, headway_time, accel_max, decel_max),
                 minimum_path_length=minimum_path_length,
+                _prebuilt_path=prebuilt,
             )
+
+    if accepted_box_holders:
+        occupancy_map._fast_upsert_open_loop_boxes(accepted_box_holders, get_fast_sim_cpp_geos())
 
     return unique_agents, occupancy_map

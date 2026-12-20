@@ -2,6 +2,7 @@ import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
 from nuplan.database.nuplan_db.nuplan_scenario_queries import get_scenarios_from_db
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
@@ -20,6 +21,7 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
 )
 from nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter
 from nuplan.planning.utils.multithreading.worker_utils import WorkerPool, worker_map
+from omegaconf import OmegaConf
 
 from interplan.planning.scenario_builder.nuplan_db.modified_nuplan_scenario import (
     ModifiedNuPlanScenario,
@@ -118,41 +120,49 @@ class NuPlanModifiedScenarioBuilder(NuPlanScenarioBuilder):
             else None
         )
 
-        assert len(scenario_filter.modifications["scenario_specifics"]) == len(
+        raw_modifications = scenario_filter.modifications
+        fast_mode = is_fast_enabled()
+        if fast_mode and OmegaConf.is_config(raw_modifications):
+            raw_modifications = OmegaConf.to_container(raw_modifications, resolve=True)
+
+        scenario_specifics_list = raw_modifications["scenario_specifics"]
+        assert len(scenario_specifics_list) == len(
             scenario_filter.scenario_tokens
         ), (
             "len(scenario_filter.scenario_tokens) == len(scenario_builder.modifications.scenario_specifics) "
             + "should be true if nuplan_modifications is being used as the Scenario Builder"
         )
 
+        full_details_dict = raw_modifications.get("modification_details_dictionary") if fast_mode else None
+        base_mod_items = [
+            (k, v)
+            for k, v in raw_modifications.items()
+            if k != "scenario_specifics" and (not fast_mode or k != "modification_details_dictionary")
+        ]
+
         scenarios_modifications_dict = {}
 
-        for idx in range(len(scenario_filter.modifications["scenario_specifics"])):
-            for scenario_specific_mod in scenario_filter.modifications[
-                "scenario_specifics"
-            ][idx]:
-
+        for idx, specifics in enumerate(scenario_specifics_list):
+            tok_key = f"{scenario_filter.scenario_tokens[idx]}"
+            pruned_details = (
+                {tok_key: full_details_dict[tok_key]}
+                if (fast_mode and isinstance(full_details_dict, dict) and tok_key in full_details_dict)
+                else ({} if (fast_mode and isinstance(full_details_dict, dict)) else None)
+            )
+            tok_list = scenarios_modifications_dict.get(tok_key)
+            if tok_list is None:
+                tok_list = []
+                scenarios_modifications_dict[tok_key] = tok_list
+            for scenario_specific_mod in specifics:
                 # Create a dictionary with the modifications of a single scenario
                 modifications_dict = ModDict({})
-                for modification_category in scenario_filter.modifications.keys():
-                    if modification_category != "scenario_specifics":
-                        modifications_dict.dictionary[
-                            modification_category
-                        ] = scenario_filter.modifications[modification_category]
-                    else:
-                        modifications_dict.add_scenario_specifics(scenario_specific_mod)
-
-                # Create and add info of the scenario into a dictionary with multiple scenarios
-                if (
-                    f"{scenario_filter.scenario_tokens[idx]}"
-                    not in scenarios_modifications_dict.keys()
-                ):
-                    scenarios_modifications_dict[
-                        f"{scenario_filter.scenario_tokens[idx]}"
-                    ] = []
-                scenarios_modifications_dict[
-                    f"{scenario_filter.scenario_tokens[idx]}"
-                ].append(modifications_dict)
+                d = modifications_dict.dictionary
+                for k, v in base_mod_items:
+                    d[k] = v
+                if pruned_details is not None:
+                    d["modification_details_dictionary"] = pruned_details
+                modifications_dict.add_scenario_specifics(scenario_specific_mod)
+                tok_list.append(modifications_dict)
 
         map_parameters = [
             GetScenariosFromDbFileParams(

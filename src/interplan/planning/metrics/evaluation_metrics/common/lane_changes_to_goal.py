@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, List, Optional, Tuple, Union
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.maps.abstract_map_objects import (
     GraphEdgeMapObject,
     LaneGraphEdgeMapObject,
@@ -75,10 +76,18 @@ class LaneChangesToGoalStatistics(MetricBase):
         """
 
         # Get the list of lane or lane_connectors associated to expert at each time instance
-        expert_centers = extract_ego_center(
-            scenario.get_ego_state_at_iteration(iteration)
-            for iteration in range(len(history.data))
-        )
+        if is_fast_enabled():
+            expert_centers = [
+                scenario.get_ego_state_at_iteration(iteration)._car_footprint._center
+                for iteration in range(len(history.data))
+            ]
+            ego_centers = [sample.ego_state._car_footprint._center for sample in history.data]
+        else:
+            expert_centers = extract_ego_center(
+                scenario.get_ego_state_at_iteration(iteration)
+                for iteration in range(len(history.data))
+            )
+            ego_centers = extract_ego_center(history.extract_ego_state)
         expert_route = get_route(history.map_api, expert_centers)
         expert_simplified_route = [
             element[0] for element in get_route_simplified(expert_route)
@@ -89,9 +98,7 @@ class LaneChangesToGoalStatistics(MetricBase):
         ]
 
         # Get the list of lane or lane_connectors associated to ego at each time instance
-        ego_route: list([NuPlanLane]) = get_route(
-            history.map_api, extract_ego_center(history.extract_ego_state)
-        )
+        ego_route: list([NuPlanLane]) = get_route(history.map_api, ego_centers)
         ego_simplified_route = [
             lane
             for element in get_route_simplified(ego_route)

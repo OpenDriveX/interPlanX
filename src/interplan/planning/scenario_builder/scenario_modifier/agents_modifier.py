@@ -8,7 +8,8 @@ from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import numpy as np
-from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp
 from nuplan._fast.sqlite import (
     fetch_raw_tracked_objects_store_from_db,
     get_allowed_categories_for_types,
@@ -300,16 +301,74 @@ class AgentsModifier:
             self._ext_occ_map = self.get_extended_occupancy_map()
         return self._ext_occ_map
 
-    def _get_or_build_ext_occ_entries(self) -> List[Tuple[str, float, float, float, float, Any]]:
+    @staticmethod
+    def _agent_flat_buffer_obb_and_aabb(
+        obj: Any,
+    ) -> Optional[Tuple[Tuple[float, float, float, float, float], float, float, float, float]]:
+        """Exact analytical OBB + AABB for forward-collinear 2s flat buffer (zero Shapely)."""
+        if not isinstance(obj, Agent):
+            return None
+        vel = obj._velocity
+        vy = float(vel._y)
+        vx = float(vel._x)
+        if vy != 0.0 or vx < 0.0:
+            return None
+        box = obj._box
+        w = float(box._width)
+        length = float(box._length)
+        if w <= 0.0 or length <= 0.0:
+            return None
+        center = box._center
+        cx = float(center.x)
+        cy = float(center.y)
+        h = float(center.heading)
+        hl = length * 0.5
+        s_max = hl + 2.0 * vx
+        rect_l = s_max + hl
+        if not (rect_l > 0.0 and math.isfinite(rect_l)):
+            return None
+        ch = math.cos(h)
+        sh = math.sin(h)
+        mid = 0.5 * (s_max - hl)
+        mcx = cx + mid * ch
+        mcy = cy + mid * sh
+        rhl = rect_l * 0.5
+        rhw = w * 0.5
+        ach = abs(ch)
+        ash = abs(sh)
+        ex = ach * rhl + ash * rhw + 1e-9
+        ey = ash * rhl + ach * rhw + 1e-9
+        return ((mcx, mcy, h, w, rect_l), mcx - ex, mcy - ey, mcx + ex, mcy + ey)
+
+    def _get_or_build_ext_occ_entries(self) -> List[List[Any]]:
         entries = getattr(self, "_ext_occ_entries", None)
         if entries is None:
             entries = []
             for obj in self.tracked_objects:
-                poly = self._agent_corridor_polygon(obj)
-                if poly is not None:
-                    b = poly.bounds
-                    if len(b) == 4:
-                        entries.append((obj.track_token, b[0], b[1], b[2], b[3], poly))
+                if isinstance(obj, Agent) and not isinstance(obj, ModifiedAgent):
+                    route, _ = get_starting_segment(obj, self.map_api)
+                    if not route:
+                        continue
+                    state_on_path = route.baseline_path.get_nearest_pose_from_position(
+                        obj.center.point
+                    )
+                    box_on_baseline = OrientedBox.from_new_pose(
+                        obj.box,
+                        StateSE2(
+                            state_on_path.x, state_on_path.y, state_on_path.heading
+                        ),
+                    )
+                    obj = ModifiedAgent.from_new_oriented_box(obj, box_on_baseline)
+                obb_info = self._agent_flat_buffer_obb_and_aabb(obj)
+                if obb_info is not None:
+                    obb, x0, y0, x1, y1 = obb_info
+                    entries.append([obj.track_token, x0, y0, x1, y1, obb, None, obj])
+                else:
+                    poly = self._agent_corridor_polygon(obj)
+                    if poly is not None:
+                        b = poly.bounds
+                        if len(b) == 4:
+                            entries.append([obj.track_token, b[0], b[1], b[2], b[3], None, poly, obj])
             self._ext_occ_entries = entries
         return entries
 
@@ -393,7 +452,11 @@ class AgentsModifier:
                 lanes_to_spawn.extend(roadblock.interior_edges)
 
         fast_mode = is_fast_enabled()
-        ego_pt = Point(*self.ego_state.center.serialize())
+        exact_mode = is_exact_math_mode() if fast_mode else False
+        ego_c = self.ego_state.center
+        ego_cx = float(ego_c.x)
+        ego_cy = float(ego_c.y)
+        ego_pt = Point(ego_cx, ego_cy) if not fast_mode else None
         ego_outgoing_len = len(self.ego_lane.parent.outgoing_edges)
         for lane in lanes_to_spawn:
             list_of_lanes = self.extend_current_lane(
@@ -404,8 +467,33 @@ class AgentsModifier:
                     [l_seg.baseline_path._polyline for l_seg in list_of_lanes]
                 )
             )
+            poly_cap = None
+            poly_proj_fn = None
+            poly_interp_fn = None
+            poly_near_fn = None
+            poly_dist_hdg = 0.0
             if fast_mode:
                 polyline = NuPlanPolylineMapObject(_PolylineSeriesShim(merged_ls, "7202"))
+                if exact_mode:
+                    if hasattr(polyline, "_ensure_exact_cpp_cap"):
+                        cpp_p, cap_p = polyline._ensure_exact_cpp_cap()
+                        if cpp_p is not None and cap_p is not None:
+                            poly_proj_fn = getattr(cpp_p, "exact_polyline_index_project_c", None)
+                            poly_interp_fn = getattr(cpp_p, "exact_polyline_index_interpolate_xy_c", None)
+                            poly_near_fn = getattr(cpp_p, "exact_polyline_index_nearest_pose_c", None)
+                            if poly_proj_fn is not None and poly_interp_fn is not None and poly_near_fn is not None:
+                                poly_cap = cap_p
+                                poly_dist_hdg = float(polyline._distance_for_heading_estimation)
+                else:
+                    if hasattr(polyline, "_ensure_algo_cpp_cap"):
+                        cpp_p, cap_p = polyline._ensure_algo_cpp_cap()
+                        if cpp_p is not None and cap_p is not None:
+                            poly_proj_fn = getattr(cpp_p, "algo_polyline_index_project_c", None)
+                            poly_interp_fn = getattr(cpp_p, "algo_polyline_index_interpolate_xy_c", None)
+                            poly_near_fn = getattr(cpp_p, "algo_polyline_index_nearest_pose_c", None)
+                            if poly_proj_fn is not None and poly_interp_fn is not None and poly_near_fn is not None:
+                                poly_cap = cap_p
+                                poly_dist_hdg = float(polyline._distance_for_heading_estimation)
             else:
                 polyline = NuPlanPolylineMapObject(
                     Series(
@@ -415,7 +503,12 @@ class AgentsModifier:
                         }
                     )
                 )
-            ego_progress = polyline._polyline.project(ego_pt)
+            if poly_cap is not None:
+                ego_progress = float(poly_proj_fn(poly_cap, ego_cx, ego_cy))
+            else:
+                if ego_pt is None:
+                    ego_pt = Point(ego_cx, ego_cy)
+                ego_progress = polyline._polyline.project(ego_pt)
 
             position = 0
             poly_len = polyline.length
@@ -473,12 +566,17 @@ class AgentsModifier:
                 if progress_along_line - ego_progress == 0:
                     self.modified_ego_speed = speed
                 else:
-                    position_at_progress = polyline._polyline.line_interpolate_point(
-                        progress_along_line
-                    )
-                    state_at_progress = polyline.get_nearest_pose_from_position(
-                        position_at_progress
-                    )
+                    if poly_cap is not None:
+                        ix, iy = poly_interp_fn(poly_cap, float(progress_along_line))
+                        nx, ny, nh = poly_near_fn(poly_cap, ix, iy, poly_dist_hdg)
+                        state_at_progress = StateSE2(nx, ny, nh)
+                    else:
+                        position_at_progress = polyline._polyline.line_interpolate_point(
+                            progress_along_line
+                        )
+                        state_at_progress = polyline.get_nearest_pose_from_position(
+                            position_at_progress
+                        )
                     locations_speed_to_spawn.append([state_at_progress, speed])
 
                 position += 1
@@ -510,9 +608,28 @@ class AgentsModifier:
 
     def extend_current_lane(self, lane) -> List[NuPlanLane]:
         """Returns a list of succesive lanes which expand 50 meters front and backward from ego position projection in the lane"""
-        ego_progress = lane.baseline_path.linestring.project(
-            Point(*self.ego_state.center.point.array)
-        )
+        if is_fast_enabled():
+            ec = self.ego_state.center
+            bl = lane.baseline_path
+            ego_progress = None
+            if is_exact_math_mode():
+                if hasattr(bl, "_ensure_exact_cpp_cap"):
+                    cpp_b, cap_b = bl._ensure_exact_cpp_cap()
+                    pfn = getattr(cpp_b, "exact_polyline_index_project_c", None) if cpp_b is not None else None
+                    if pfn is not None and cap_b is not None:
+                        ego_progress = float(pfn(cap_b, float(ec.x), float(ec.y)))
+            else:
+                if hasattr(bl, "_ensure_algo_cpp_cap"):
+                    cpp_b, cap_b = bl._ensure_algo_cpp_cap()
+                    pfn = getattr(cpp_b, "algo_polyline_index_project_c", None) if cpp_b is not None else None
+                    if pfn is not None and cap_b is not None:
+                        ego_progress = float(pfn(cap_b, float(ec.x), float(ec.y)))
+            if ego_progress is None:
+                ego_progress = float(bl.get_nearest_arc_length_from_position(ec))
+        else:
+            ego_progress = lane.baseline_path.linestring.project(
+                Point(*self.ego_state.center.point.array)
+            )
         return (
             self._extend_current_lane(lane, forward=False, ego_progress=ego_progress)
             + self._extend_current_lane(lane, ego_progress=ego_progress)[1:]
@@ -553,13 +670,17 @@ class AgentsModifier:
                 break
 
             # Select edge with the lowest curvature (prefer going straight)
-            curvatures = [
-                abs(edge.baseline_path.get_curvature_at_arc_length(0.0))
-                for edge in selected_candidate_edges
-            ]
-            new_segment: LaneGraphEdgeMapObject = selected_candidate_edges[
-                np.argmin(curvatures)
-            ]
+            if len(selected_candidate_edges) == 1:
+                new_segment = selected_candidate_edges[0]
+            else:
+                best_seg = selected_candidate_edges[0]
+                best_c = abs(best_seg.baseline_path.get_curvature_at_arc_length(0.0))
+                for edge in selected_candidate_edges[1:]:
+                    c_val = abs(edge.baseline_path.get_curvature_at_arc_length(0.0))
+                    if c_val < best_c:
+                        best_c = c_val
+                        best_seg = edge
+                new_segment = best_seg
 
             length_extended += new_segment.baseline_path.length
             extended_lanes.insert(len(extended_lanes) if forward else 0, new_segment)
@@ -573,59 +694,141 @@ class AgentsModifier:
         behavior: AgentBehavior = AgentBehavior.DEFAULT,
         type: Type_of_Vehicle = Type_of_Vehicle.DEFAULT,
     ) -> None:
-        # Prefer to spawn agents who where previously deleted
-        if self.deleted_agents:
-            if type == type.BUS:
-                oriented_box = OrientedBox(
-                    location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
-                )
-                agent = ModifiedAgent.from_new_oriented_box(
-                    self.deleted_agents[0], oriented_box
-                )
-            else:
-                agent = ModifiedAgent.from_new_pose(self.deleted_agents[0], location)
-            self.deleted_agents.pop(0)
-        else:
-            if type == type.BUS:
-                oriented_box = OrientedBox(
-                    location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
-                )
-                agent = ModifiedAgent.from_new_oriented_box(
-                    self.example_agent, oriented_box
-                )
-            else:
-                agent = ModifiedAgent.from_new_pose(self.example_agent, location)
-            # It's almost improbable that random returns a token which an agent already has
-            agent._metadata = SceneObjectMetadata(
-                timestamp_us=self.ego_state.scene_object_metadata.timestamp_us,
-                token=f"{random.randrange(16**16):=16x}",
-                track_id=self.max_track_id + 1,
-                track_token=f"{random.randrange(16**16):=16x}",
-                category_name="vehicle",
-            )
-            self.max_track_id += 1
-
-        agent._velocity = (
+        fast_mode = is_fast_enabled()
+        vel = (
             self.ego_state.dynamic_car_state.rear_axle_velocity_2d
             if speed
             else StateVector2D(speed, 0)
         )
-        agent.behavior = behavior
+        # Prefer to spawn agents who where previously deleted
+        if fast_mode:
+            if self.deleted_agents:
+                src = self.deleted_agents.pop(0)
+                if type == type.BUS:
+                    obox = OrientedBox(
+                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
+                    )
+                else:
+                    sb = src._box
+                    obox = OrientedBox(location, sb._length, sb._width, sb._height)
+                sm = src._metadata
+                md = ModifiedSceneObjectMetadata(
+                    sm.timestamp_us, sm.token, sm.track_id, sm.track_token, sm.category_name, behavior
+                )
+                agent = ModifiedAgent(
+                    src._tracked_object_type,
+                    obox,
+                    vel,
+                    md,
+                    src._angular_velocity,
+                    None,
+                    None,
+                    behavior=behavior,
+                )
+            else:
+                src = self.example_agent
+                if type == type.BUS:
+                    obox = OrientedBox(
+                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
+                    )
+                else:
+                    sb = src._box
+                    obox = OrientedBox(location, sb._length, sb._width, sb._height)
+                self.max_track_id += 1
+                md = ModifiedSceneObjectMetadata(
+                    timestamp_us=self.ego_state.scene_object_metadata.timestamp_us,
+                    token=f"{random.randrange(16**16):=16x}",
+                    track_id=self.max_track_id,
+                    track_token=f"{random.randrange(16**16):=16x}",
+                    category_name="vehicle",
+                    behavior=behavior,
+                )
+                agent = ModifiedAgent(
+                    src._tracked_object_type,
+                    obox,
+                    vel,
+                    md,
+                    src._angular_velocity,
+                    None,
+                    None,
+                    behavior=behavior,
+                )
+        else:
+            if self.deleted_agents:
+                if type == type.BUS:
+                    oriented_box = OrientedBox(
+                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
+                    )
+                    agent = ModifiedAgent.from_new_oriented_box(
+                        self.deleted_agents[0], oriented_box
+                    )
+                else:
+                    agent = ModifiedAgent.from_new_pose(self.deleted_agents[0], location)
+                self.deleted_agents.pop(0)
+            else:
+                if type == type.BUS:
+                    oriented_box = OrientedBox(
+                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
+                    )
+                    agent = ModifiedAgent.from_new_oriented_box(
+                        self.example_agent, oriented_box
+                    )
+                else:
+                    agent = ModifiedAgent.from_new_pose(self.example_agent, location)
+                # It's almost improbable that random returns a token which an agent already has
+                agent._metadata = SceneObjectMetadata(
+                    timestamp_us=self.ego_state.scene_object_metadata.timestamp_us,
+                    token=f"{random.randrange(16**16):=16x}",
+                    track_id=self.max_track_id + 1,
+                    track_token=f"{random.randrange(16**16):=16x}",
+                    category_name="vehicle",
+                )
+                self.max_track_id += 1
+
+            agent._velocity = vel
+            agent.behavior = behavior
         agent: ModifiedAgent
 
         # Check for agents that intersects THIS agent's path
-        agent_corridor = get_agent_constant_velocity_flat_buffer(agent, 2.0)
-        if is_fast_enabled():
+        if fast_mode:
             entries = self._get_or_build_ext_occ_entries()
-            cb = agent_corridor.bounds
+            obb_info = self._agent_flat_buffer_obb_and_aabb(agent)
+            agent_corridor = None
+            if obb_info is not None:
+                c_obb, cx0, cy0, cx1, cy1 = obb_info
+                has_bounds = True
+            else:
+                c_obb = None
+                agent_corridor = get_agent_constant_velocity_flat_buffer(agent, 2.0)
+                cb = agent_corridor.bounds
+                has_bounds = len(cb) == 4
+                if has_bounds:
+                    cx0, cy0, cx1, cy1 = cb
+                else:
+                    cx0 = cy0 = cx1 = cy1 = 0.0
+            cpp_mod = get_fast_sim_cpp() if c_obb is not None else None
+            obb_hit_c = getattr(cpp_mod, "obb_exact_intersects_c", None) if cpp_mod is not None else None
             intersecting_ids: Set[str] = set()
-            if len(cb) == 4 and entries:
-                cx0, cy0, cx1, cy1 = cb
-                for tok, ex0, ey0, ex1, ey1, poly in entries:
-                    if ex1 < cx0 or ex0 > cx1 or ey1 < cy0 or ey0 > cy1:
+            if has_bounds and entries:
+                for entry in entries:
+                    if entry[3] < cx0 or entry[1] > cx1 or entry[4] < cy0 or entry[2] > cy1:
                         continue
-                    if poly.intersects(agent_corridor):
-                        intersecting_ids.add(tok)
+                    e_obb = entry[5]
+                    if c_obb is not None and e_obb is not None and obb_hit_c is not None:
+                        if obb_hit_c(
+                            c_obb[0], c_obb[1], c_obb[2], c_obb[3], c_obb[4],
+                            e_obb[0], e_obb[1], e_obb[2], e_obb[3], e_obb[4],
+                        ):
+                            intersecting_ids.add(entry[0])
+                        continue
+                    if agent_corridor is None:
+                        agent_corridor = get_agent_constant_velocity_flat_buffer(agent, 2.0)
+                    poly = entry[6]
+                    if poly is None:
+                        poly = self._agent_corridor_polygon(entry[7])
+                        entry[6] = poly
+                    if poly is not None and poly.intersects(agent_corridor):
+                        intersecting_ids.add(entry[0])
             if intersecting_ids:
                 roadblock = self.map_api.get_one_map_object(location.point, SemanticMapLayer.ROADBLOCK) or \
                     self.map_api.get_all_map_objects(location.point, SemanticMapLayer.ROADBLOCK_CONNECTOR)[0]
@@ -649,12 +852,15 @@ class AgentsModifier:
                         if self._ext_occ_map is not None:
                             self._ext_occ_map.remove(list(removed_tokens))
             self.tracked_objects.tracked_objects.append(agent)
-            if len(cb) == 4:
-                entries.append((agent.track_token, cb[0], cb[1], cb[2], cb[3], agent_corridor))
+            if has_bounds:
+                entries.append([agent._metadata.track_token, cx0, cy0, cx1, cy1, c_obb, agent_corridor, agent])
             if self._ext_occ_map is not None:
-                self._ext_occ_map.set(agent.track_token, agent_corridor)
+                if agent_corridor is None:
+                    agent_corridor = get_agent_constant_velocity_flat_buffer(agent, 2.0)
+                self._ext_occ_map.set(agent._metadata.track_token, agent_corridor)
             return
 
+        agent_corridor = get_agent_constant_velocity_flat_buffer(agent, 2.0)
         ext_occ = self._get_or_build_extended_occupancy_map()
         intersecting_agents = ext_occ.intersects(agent_corridor)
 
@@ -908,9 +1114,10 @@ class ModifiedAgent(Agent):
         past_trajectory: PredictedTrajectory | None = None,
         behavior=AgentBehavior.DEFAULT,
     ):
-        metadata = ModifiedSceneObjectMetadata.from_scene_object_metadata(
-            metadata, behavior=behavior
-        )  # Add behavior to metadata
+        if not (type(metadata) is ModifiedSceneObjectMetadata and metadata.behavior == behavior):
+            metadata = ModifiedSceneObjectMetadata.from_scene_object_metadata(
+                metadata, behavior=behavior
+            )  # Add behavior to metadata
         super().__init__(
             tracked_object_type,
             oriented_box,

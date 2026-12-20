@@ -729,3 +729,279 @@ def test_idm_mobil_fast_construct_occupancy_map_boundary_parity(monkeypatch: pyt
             _, ref_u = fast_idm_construct_occupancy_map(ego, obs, rad)
             _, got_u = planner._fast_construct_occupancy_map(ego, obs, exact_mode=(mode == "math_exact"))
             assert list(got_u.keys()) == list(ref_u.keys())
+
+
+def test_idm_mobil_planner_false_vehicle_and_reversing_follower_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IDMMobilPlanner handles false_vehicle=True, lazy follower prev_state, and reversing/lateral followers."""
+    from typing import Tuple
+
+    from nuplan.common.actor_state.agent import Agent
+    from nuplan.common.actor_state.state_representation import TimePoint
+    from nuplan.planning.simulation.history.simulation_history_buffer import SimulationHistoryBuffer
+    from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
+    from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import SimulationIteration
+
+    nmap, rbs, _lanes, _lcs, (x0, _y0, _lw, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=6, n_lanes=4, rb_len=55.0, conn_len=18.0
+    )
+    vp = get_pacifica_parameters()
+    t0_us = 1_620_000_000_000_000
+    x_start = x0 + 55.0 + 18.0 + 12.0
+    ego0 = make_ego(x_start, y_curve(x_start, 1), 0.0, 8.0, t0_us, vp)
+    ego1 = make_ego(x_start + 0.8, y_curve(x_start + 0.8, 1), 0.0, 8.0, t0_us + 100_000, vp)
+    goal = StateSE2(x0 + 350.0, y_curve(x0 + 350.0, 2), 0.0)
+
+    # Follower directly behind ego (accelerating) + lateral follower in adjacent lane + reversing agent
+    f_prev = [
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start - 8.0, y_curve(x_start - 8.0, 1), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(7.0, 0.0),
+            SceneObjectMetadata(t0_us, "f0", 1, "tk_f0"),
+        ),
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start - 6.0, y_curve(x_start - 6.0, 2), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(6.0, 0.25),  # non-collinear (vy != 0)
+            SceneObjectMetadata(t0_us, "f1", 2, "tk_f1"),
+        ),
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 15.0, y_curve(x_start + 15.0, 1), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(-2.0, 0.0),  # reversing (vx < 0)
+            SceneObjectMetadata(t0_us, "f2", 3, "tk_f2"),
+        ),
+    ]
+    f_cur = [
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start - 7.2, y_curve(x_start - 7.2, 1), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(8.5, 0.0),
+            SceneObjectMetadata(t0_us + 100_000, "f0_1", 1, "tk_f0"),
+        ),
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start - 5.4, y_curve(x_start - 5.4, 2), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(6.5, 0.25),
+            SceneObjectMetadata(t0_us + 100_000, "f1_1", 2, "tk_f1"),
+        ),
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 14.8, y_curve(x_start + 14.8, 1), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(-2.0, 0.0),
+            SceneObjectMetadata(t0_us + 100_000, "f2_1", 3, "tk_f2"),
+        ),
+    ]
+
+    def _run(fast_flag: str, mode: str, set_false_vehicle: bool) -> Tuple[float, float, float]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        obs0 = DetectionsTracks(TrackedObjects([Agent(a.tracked_object_type, a.box, a.velocity, a.metadata) for a in f_prev]))
+        obs1 = DetectionsTracks(TrackedObjects([Agent(a.tracked_object_type, a.box, a.velocity, a.metadata) for a in f_cur]))
+        hb = SimulationHistoryBuffer.initialize_from_list(2, [ego0, ego1], [obs0, obs1], 0.1)
+        pin = PlannerInput(SimulationIteration(TimePoint(t0_us + 100_000), 1), hb, [])
+        with math_mode(mode):
+            p = IDMMobilPlanner(10.0, 1.0, 1.5, 1.0, 3.0, 8, 0.5, 40.0, 0.5, 0.2, True)
+            p.initialize(PlannerInitialization(rbs, goal, nmap))
+            p.false_vehicle = set_false_vehicle
+            tr = p.compute_planner_trajectory(pin)
+            s = tr.get_state_at_time(TimePoint(t0_us + 600_000))
+            return float(s.center.x), float(s.center.y), float(s.dynamic_car_state.speed)
+
+    for fv in (False, True):
+        ref = _run("0", "algo_exact", fv)
+        got_algo = _run("1", "algo_exact", fv)
+        assert math.hypot(got_algo[0] - ref[0], got_algo[1] - ref[1]) < 1e-6
+        assert abs(got_algo[2] - ref[2]) < 1e-6
+        got_math = _run("1", "math_exact", fv)
+        assert math.isfinite(got_math[0]) and math.isfinite(got_math[1]) and math.isfinite(got_math[2])
+
+
+def test_agents_modifier_obb_collision_and_stopped_overwrite_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Zero-Shapely OBB collision check in AgentsModifier.add_agent_in_location matches NUPLAN_FAST=0."""
+    import random
+    from typing import List, Tuple
+
+    nmap, _rbs, _lanes, _lcs, (x0, _y0, _lw, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=6, n_lanes=4, rb_len=55.0, conn_len=18.0
+    )
+    vp = get_pacifica_parameters()
+    t0_us = 1_620_000_000_000_000
+    x_start = x0 + 55.0 + 18.0 + 10.0
+    ego_states = [make_ego(x_start + k * 0.8, y_curve(x_start + k * 0.8, 1), 0.0, 8.0, t0_us + k * 100_000, vp) for k in range(5)]
+    init_agents = make_modified_agents(12, x_start - 5.0, y_curve, 4, t0_us, seed=7)
+    db_path = str(tmp_path / "am_obb.db")
+    lp_hexes = build_synthetic_db(db_path, ego_states, init_agents)
+    mod_details = {
+        "roadblock_locations_to_spawn_agents": [[x_start + 80.0, y_curve(x_start + 80.0, 1)]],
+        "spawn_in_intersection": False,
+        "special_scenario": {
+            "0": {
+                "type": "overtake_parked_vehicle",
+                "stopped_vehicle": [[x_start + 25.0, y_curve(x_start + 25.0, 1), 0.0]],
+            }
+        },
+    }
+
+    def _run(fast_flag: str) -> Tuple[int, float, List[Tuple[float, float, float, int]]]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        random.seed(99)
+        m = AgentsModifier(
+            {"decel_max": 2.0, "accel_max": 1.0, "density": "h", "special_scenario": "0"},
+            nmap,
+            db_path,
+            lp_hexes,
+            mod_details,
+        )
+        objs, ego_v = m.get_initial_tracked_objects_and_ego_speed()
+        poses = [
+            (float(o.center.x), float(o.center.y), float(o.center.heading), int(o.behavior.value))
+            for o in objs.tracked_objects
+        ]
+        return len(poses), float(ego_v), poses
+
+    n_ref, v_ref, p_ref = _run("0")
+    n_fast, v_fast, p_fast = _run("1")
+    assert n_fast == n_ref
+    assert v_fast == pytest.approx(v_ref, abs=1e-12)
+    for (x1, y1, h1, b1), (x2, y2, h2, b2) in zip(p_ref, p_fast):
+        assert b1 == b2
+        assert math.hypot(x1 - x2, y1 - y2) < 1e-9
+        assert abs(h1 - h2) < 1e-9
+
+
+def test_aggregator_lazy_dataframe_and_sparse_metrics_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Lazy aggregated_metric_dataframe, final_metric_score, and sparse new-scenario metrics match FAST=0."""
+    import pandas as pd
+    from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
+
+    from interplan.planning.metrics.aggregator.interplan_weighted_average_metric_aggregator import (
+        InterplanWeightedAverageMetricAggregator,
+    )
+
+    m1_path = tmp_path / "m1.parquet"
+    m2_path = tmp_path / "m2.parquet"
+    # Metric 2 introduces an extra scenario (sc_2) not present in metric 1
+    pd.DataFrame(
+        {
+            "scenario_name": ["sc_0", "sc_1"],
+            "log_name": ["log0", "log0"],
+            "scenario_type": ["overtake_parked_vehicle", "low_traffic_density"],
+            "planner_name": ["p0", "p0"],
+            "aggregator_type": ["weighted_average", "weighted_average"],
+            "metric_score": [0.8, 0.6],
+            "metric_score_unit": ["float", "float"],
+        }
+    ).to_parquet(m1_path)
+    pd.DataFrame(
+        {
+            "scenario_name": ["sc_0", "sc_1", "sc_2"],
+            "log_name": ["log0", "log0", "log1"],
+            "scenario_type": ["overtake_parked_vehicle", "low_traffic_density", "low_traffic_density"],
+            "planner_name": ["p0", "p0", "p0"],
+            "aggregator_type": ["weighted_average", "weighted_average", "weighted_average"],
+            "metric_score": [1.0, 0.5, 0.9],
+            "metric_score_unit": ["float", "float", "float"],
+        }
+    ).to_parquet(m2_path)
+    mdfs = {
+        "m1": MetricStatisticsDataFrame.load_parquet(m1_path),
+        "m2": MetricStatisticsDataFrame.load_parquet(m2_path),
+    }
+
+    def _run(fast_flag: str, fname: str):
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        agg = InterplanWeightedAverageMetricAggregator(
+            name="test_agg",
+            metric_weights={"m1": 2.0, "m2": 1.0, "default": 1.0},
+            file_name=fname,
+            aggregator_save_path=tmp_path,
+            multiple_metrics={"default": []},
+            scenario_type_weights={"overtake_parked_vehicle": 2.0, "low_traffic_density": 1.0},
+        )
+        agg(mdfs)
+        fscore = agg.final_metric_score
+        df = agg.aggregated_metric_dataframe
+        pq = pd.read_parquet(tmp_path / f"{fname}.parquet")
+        return fscore, df, pq
+
+    fs_ref, df_ref, pq_ref = _run("0", "sparse_ref")
+    fs_fast, df_fast, pq_fast = _run("1", "sparse_fast")
+    assert fs_fast == pytest.approx(fs_ref, abs=0.0)
+    assert df_ref.equals(df_fast)
+    assert pq_ref.equals(pq_fast)
+
+
+def test_modified_scenario_builder_prunes_mod_details_per_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NuPlanModifiedScenarioBuilder converts OmegaConf once and prunes modification_details_dictionary per token."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from interplan.planning.scenario_builder.nuplan_db.modified_nuplan_scenario_builder import (
+        NuPlanModifiedScenarioBuilder,
+    )
+
+    cfg_mods = OmegaConf.create(
+        {
+            "decel_max": 2.0,
+            "accel_max": 1.0,
+            "scenario_specifics": [["dh"], ["s0"]],
+            "modification_details_dictionary": {
+                "tok_a": {"spawn_in_intersection": False},
+                "tok_b": {"special_scenario": {"0": {"type": "overtake_parked_vehicle"}}},
+                "tok_unused": {"spawn_in_intersection": True},
+            },
+        }
+    )
+    scen_filter = SimpleNamespace(
+        log_names=None,
+        modifications=cfg_mods,
+        scenario_tokens=["tok_a", "tok_b"],
+        expand_scenarios=False,
+        scenario_types=None,
+        map_names=None,
+        remove_invalid_goals=False,
+        include_cameras=False,
+    )
+    builder = object.__new__(NuPlanModifiedScenarioBuilder)
+    builder._data_root = "/tmp"
+    builder._db_files = ["/tmp/fake_log.db"]
+    builder._map_root = "/tmp"
+    builder._map_version = "1.0"
+    builder._scenario_mapping = None
+    builder._vehicle_parameters = get_pacifica_parameters()
+    builder._sensor_root = "/tmp"
+    builder._include_cameras = False
+    builder._verbose = False
+
+    captured = {}
+
+    def _fake_worker_map(_worker, _fn, params):
+        captured["params"] = params
+        return [{}]
+
+    monkeypatch.setattr(
+        "interplan.planning.scenario_builder.nuplan_db.modified_nuplan_scenario_builder.worker_map",
+        _fake_worker_map,
+    )
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    builder._create_scenarios(scen_filter, worker=None)
+
+    mods_by_tok = captured["params"][0].modifications
+    assert set(mods_by_tok.keys()) == {"tok_a", "tok_b"}
+    d_a = mods_by_tok["tok_a"][0].dictionary
+    d_b = mods_by_tok["tok_b"][0].dictionary
+    assert type(d_a["modification_details_dictionary"]) is dict
+    assert list(d_a["modification_details_dictionary"].keys()) == ["tok_a"]
+    assert list(d_b["modification_details_dictionary"].keys()) == ["tok_b"]
+    assert d_a["density"] == "h"
+    assert d_b["special_scenario"] == "0"

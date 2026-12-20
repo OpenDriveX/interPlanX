@@ -28,6 +28,14 @@ logger = logging.getLogger(__name__)
 metric_aggregator_dict_column = Dict[str, Dict[str, Any]]
 
 
+def _col_to_list(arr: Any) -> List[Any]:
+    """Fast Arrow-direct column extraction bypassing pandas ArrowStringArray.tolist() dtype inference."""
+    pa_arr = getattr(arr, "_pa_array", None)
+    if pa_arr is not None:
+        return pa_arr.to_pylist()
+    return arr.tolist()
+
+
 class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
     """Metric aggregator by implementing weighted sum."""
 
@@ -43,6 +51,68 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
     ):
         super().__init__(name, metric_weights, file_name, aggregator_save_path, multiple_metrics, challenge_name)
         self.scenario_type_weights = scenario_type_weights
+        self._pending_agg_columns: Optional[Dict[str, List[Any]]] = None
+
+    @property
+    def aggregated_metric_dataframe(self) -> Optional[pandas.DataFrame]:
+        """Return the aggregated metric dataframe (materialized lazily in fast mode)."""
+        if self._aggregated_metric_dataframe is None and self._pending_agg_columns is not None:
+            self._aggregated_metric_dataframe = pandas.DataFrame(data=self._pending_agg_columns)
+        return self._aggregated_metric_dataframe
+
+    @property
+    def final_metric_score(self) -> Optional[float]:
+        """Return the final metric score."""
+        if self._aggregated_metric_dataframe is not None:
+            return self._aggregated_metric_dataframe.iloc[-1, -1]  # type: ignore
+        if self._pending_agg_columns is not None:
+            score_col = self._pending_agg_columns.get('score')
+            if score_col:
+                return score_col[-1]
+        return super().final_metric_score
+
+    def _group_scenario_type_metric(
+        self, scenario_metric_columns: metric_aggregator_dict_column
+    ) -> metric_aggregator_dict_column:
+        """Fast scenario-type metric grouping preserving exact numpy-sum mean semantics."""
+        if not is_fast_enabled():
+            return super()._group_scenario_type_metric(scenario_metric_columns=scenario_metric_columns)
+        by_type: Dict[str, Dict[str, List[Any]]] = {}
+        for columns in scenario_metric_columns.values():
+            stype = columns['scenario_type']
+            bucket = by_type.get(stype)
+            if bucket is None:
+                bucket = {k: [v] for k, v in columns.items()}
+                by_type[stype] = bucket
+            else:
+                for k, v in columns.items():
+                    bucket[k].append(v)
+
+        total_scenarios = len(scenario_metric_columns)
+        result: metric_aggregator_dict_column = {}
+        for stype, cols in by_type.items():
+            out_row: Dict[str, Any] = {}
+            for key, values in cols.items():
+                if key == 'scenario_type':
+                    out_row[key] = values[0]
+                elif key == 'log_name':
+                    out_row[key] = None
+                elif key == 'planner_name' or key == 'aggregator_type':
+                    out_row[key] = values[0]
+                elif key == 'num_scenarios':
+                    out_row[key] = len(values)
+                else:
+                    avail = [v for v in values if v is not None]
+                    if not avail:
+                        out_row[key] = None
+                    else:
+                        total_v = float(np.sum(np.asarray(avail, dtype=np.float64)))
+                        if key == 'score':
+                            out_row[key] = total_v / len(values) if total_scenarios else 0.0
+                        else:
+                            out_row[key] = total_v
+            result[stype] = out_row
+        return result
 
     def _group_final_score_metric(
         self,
@@ -125,25 +195,49 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
             n_rows = len(dataframe)
             if n_rows == 0:
                 continue
-            col_arrays = dict(zip(dataframe.columns, dataframe._iter_column_arrays()))
-            scen_arr = col_arrays.get('scenario_name')
-            scen_names = scen_arr.tolist() if scen_arr is not None else [None] * n_rows
-            scen_types = col_arrays['scenario_type'].tolist()
-            log_names = col_arrays['log_name'].tolist()
-            planner_col = col_arrays['planner_name'].tolist()
-            scores = col_arrays['metric_score'].tolist()
-            for scenario_name, scenario_type, log_name, p_name, score in zip(
-                scen_names, scen_types, log_names, planner_col, scores
-            ):
-                row_dict = scenario_metric_columns.get(scenario_name)
-                if row_dict is None:
-                    row_dict = template_copy()
-                    scenario_metric_columns[scenario_name] = row_dict
-                row_dict['log_name'] = log_name
-                row_dict['planner_name'] = p_name
-                row_dict['scenario_type'] = scenario_type
-                row_dict['aggregator_type'] = agg_type
-                row_dict[metric_name] = score
+            cols_idx = dataframe.columns
+            mgr = dataframe._mgr
+            get_vals = mgr.iget_values
+            scores = _col_to_list(get_vals(cols_idx.get_loc('metric_score')))
+            has_scen_name = 'scenario_name' in cols_idx
+            if has_scen_name:
+                scen_names = _col_to_list(get_vals(cols_idx.get_loc('scenario_name')))
+            else:
+                scen_names = [None] * n_rows
+            scen_types: Optional[List[Any]] = None
+            log_names: Optional[List[Any]] = None
+            planner_col: Optional[List[Any]] = None
+            if not scenario_metric_columns or not has_scen_name:
+                scen_types = _col_to_list(get_vals(cols_idx.get_loc('scenario_type')))
+                log_names = _col_to_list(get_vals(cols_idx.get_loc('log_name')))
+                planner_col = _col_to_list(get_vals(cols_idx.get_loc('planner_name')))
+                for scenario_name, scenario_type, log_name, p_name, score in zip(
+                    scen_names, scen_types, log_names, planner_col, scores
+                ):
+                    row_dict = scenario_metric_columns.get(scenario_name)
+                    if row_dict is None:
+                        row_dict = template_copy()
+                        scenario_metric_columns[scenario_name] = row_dict
+                    row_dict['log_name'] = log_name
+                    row_dict['planner_name'] = p_name
+                    row_dict['scenario_type'] = scenario_type
+                    row_dict['aggregator_type'] = agg_type
+                    row_dict[metric_name] = score
+            else:
+                for row_i, (scenario_name, score) in enumerate(zip(scen_names, scores)):
+                    row_dict = scenario_metric_columns.get(scenario_name)
+                    if row_dict is None:
+                        if scen_types is None:
+                            scen_types = _col_to_list(get_vals(cols_idx.get_loc('scenario_type')))
+                            log_names = _col_to_list(get_vals(cols_idx.get_loc('log_name')))
+                            planner_col = _col_to_list(get_vals(cols_idx.get_loc('planner_name')))
+                        row_dict = template_copy()
+                        row_dict['log_name'] = log_names[row_i]  # type: ignore[index]
+                        row_dict['planner_name'] = planner_col[row_i]  # type: ignore[index]
+                        row_dict['scenario_type'] = scen_types[row_i]
+                        row_dict['aggregator_type'] = agg_type
+                        scenario_metric_columns[scenario_name] = row_dict
+                    row_dict[metric_name] = score
         return scenario_metric_columns
 
     def _compute_scenario_score(self, scenario_metric_columns: metric_aggregator_dict_column) -> None:
@@ -249,10 +343,8 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
         for key, value in weighted_average_dataframe_columns.items():
             if None in value and any(x is not None for x in value) and key not in not_metric_keys_list:
                 weighted_average_dataframe_columns[key] = [x if x is not None else 0.5 for x in value]
-        # Convert to pandas dataframe
-        self._aggregated_metric_dataframe = pandas.DataFrame(data=weighted_average_dataframe_columns)
 
-        # Save to a parquet file
+        # Save to a parquet file (defer pandas.DataFrame construction lazily in fast mode)
         if (
             is_fast_enabled()
             and _pa is not None
@@ -262,7 +354,11 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
         ):
             try:
                 _pq.write_table(_pa.Table.from_pydict(weighted_average_dataframe_columns), self._parquet_file)
+                self._aggregated_metric_dataframe = None
+                self._pending_agg_columns = weighted_average_dataframe_columns
                 return
             except Exception:
                 pass
+        self._pending_agg_columns = None
+        self._aggregated_metric_dataframe = pandas.DataFrame(data=weighted_average_dataframe_columns)
         self._save_parquet(dataframe=self._aggregated_metric_dataframe, save_path=self._parquet_file)

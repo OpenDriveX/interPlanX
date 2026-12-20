@@ -1,4 +1,5 @@
-from typing import List, Optional, Tuple
+from collections import deque
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan.common.actor_state.agent import Agent, PredictedTrajectory
@@ -6,6 +7,7 @@ from nuplan.common.actor_state.oriented_box import OrientedBox
 from nuplan.common.actor_state.state_representation import StateSE2, TimePoint
 from nuplan.common.actor_state.waypoint import Waypoint
 from nuplan.common.maps.abstract_map_objects import LaneGraphEdgeMapObject
+from nuplan.common.maps.maps_datatypes import TrafficLightStatusType
 from nuplan.planning.simulation.observation.idm.idm_agent import (
     IDMAgent as NuPlanIDMAgent,
 )
@@ -13,6 +15,9 @@ from nuplan.planning.simulation.observation.idm.idm_agent import (
     IDMInitialState,
 )
 from nuplan.planning.simulation.observation.idm.idm_policy import IDMPolicy
+from nuplan.planning.simulation.observation.idm.idm_states import IDMAgentState
+from nuplan.planning.simulation.observation.idm.utils import create_path_from_se2
+from nuplan.planning.simulation.path.interpolated_path import InterpolatedPath
 
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import (
     AgentBehavior,
@@ -33,15 +38,60 @@ class IDMAgent(NuPlanIDMAgent):
         policy: IDMPolicy,
         minimum_path_length: float,
         max_route_len: int = 5,
+        _prebuilt_path: Optional[InterpolatedPath] = None,
     ):
-        super().__init__(
-            start_iteration=start_iteration,
-            initial_state=initial_state,
-            route=route,
-            policy=policy,
-            minimum_path_length=minimum_path_length,
-            max_route_len=max_route_len,
-        )
+        if _prebuilt_path is not None:
+            self._start_iteration = start_iteration
+            self._initial_state = initial_state
+            self._state = IDMAgentState(initial_state.path_progress, initial_state.velocity.x)
+            self._route = deque(route, maxlen=max_route_len)
+            self._path = _prebuilt_path
+            self._policy = policy
+            self._minimum_path_length = minimum_path_length
+            box = initial_state.box
+            bw = float(box._width)
+            bl = float(box._length)
+            bh = float(box._height)
+            self._size = (bw, bl, bh)
+            self._fast_width = bw
+            self._fast_length = bl
+            self._fast_height = bh
+            self._fast_half_w = bw * 0.5
+            self._fast_half_l = bl * 0.5
+            self._fast_initial_ts = TimePoint(initial_state.metadata.timestamp_us)
+            self._fast_static_tuple = (
+                self._fast_initial_ts,
+                initial_state.metadata,
+                initial_state.tracked_object_type,
+            )
+            self._fast_path_start = float(_prebuilt_path._start_progress)
+            self._fast_path_end = float(_prebuilt_path._end_progress)
+            self._requires_state_update = True
+            self._fast_state_exact = None
+            self._full_agent_state = None
+            bc = box._center
+            self._fast_pose_x = float(bc.x)
+            self._fast_pose_y = float(bc.y)
+            self._fast_pose_h = float(bc.heading)
+            self._fast_path_version = 0
+            self._fast_end_seg_out = None
+            self._fast_proj_fp_key = None
+            self._fast_proj_fp_val = None
+            self._fast_proj_spec_key = None
+            self._fast_proj_spec_val = None
+            self._fast_path_xy_key = None
+            self._fast_path_xy_val = None
+            self._fast_path_buf_key = None
+            self._fast_path_buf_val = None
+        else:
+            super().__init__(
+                start_iteration=start_iteration,
+                initial_state=initial_state,
+                route=route,
+                policy=policy,
+                minimum_path_length=minimum_path_length,
+                max_route_len=max_route_len,
+            )
         meta = initial_state.metadata
         self._agent_behavior: AgentBehavior = (
             meta.behavior if isinstance(meta, ModifiedSceneObjectMetadata) else AgentBehavior.DEFAULT
@@ -51,7 +101,7 @@ class IDMAgent(NuPlanIDMAgent):
         self._fast_path_bounds_val: Optional[Tuple[float, float, float, float]] = None
         self._fast_last_lane: Optional[LaneGraphEdgeMapObject] = route[0] if route else None
         self._fast_lazy_tag: Tuple[str, "IDMAgent"] = ("idm_agent", self)
-        self._fast_batch_cache: Optional[Tuple[int, object, object, Tuple[float, float, float, float], object, Tuple[object, ...], Optional[float]]] = None
+        self._fast_batch_cache: Optional[Tuple[Any, ...]] = None
         self._fast_plan_blocked: Optional[Tuple[object, bool, Tuple[str, ...], Tuple[str, ...]]] = None
 
     def _fast_can_skip_plan_route(
@@ -82,21 +132,126 @@ class IDMAgent(NuPlanIDMAgent):
                     return False
         return True
 
-    def _fast_record_plan_blocked(self) -> None:
+    def _fast_record_plan_blocked(
+        self,
+        seg_out_cache: Optional[Dict[str, Tuple[Tuple[Any, str, bool], ...]]] = None,
+    ) -> None:
         """Record outgoing-edge metadata after a no-op plan_route so subsequent steps skip it in O(1)."""
         end_seg = self._route[-1]
-        cached_out = getattr(self, "_fast_end_seg_out", None)
-        if cached_out is not None and cached_out[0] is end_seg:
-            out_meta = cached_out[1]
+        if seg_out_cache is not None:
+            out_meta = seg_out_cache.get(end_seg.id)
+            if out_meta is None:
+                out_meta = tuple((e, e.id, e.has_traffic_lights()) for e in end_seg.outgoing_edges)
+                seg_out_cache[end_seg.id] = out_meta
         else:
-            out_meta = tuple((e, e.id, e.has_traffic_lights()) for e in end_seg.outgoing_edges)
-            self._fast_end_seg_out = (end_seg, out_meta)
+            cached_out = getattr(self, "_fast_end_seg_out", None)
+            if cached_out is not None and cached_out[0] is end_seg:
+                out_meta = cached_out[1]
+            else:
+                out_meta = tuple((e, e.id, e.has_traffic_lights()) for e in end_seg.outgoing_edges)
+                self._fast_end_seg_out = (end_seg, out_meta)
         if not out_meta:
             self._fast_plan_blocked = (end_seg, False, (), ())
             return
         tl_ids = tuple(eid for _, eid, has_tl in out_meta if has_tl)
         non_tl_ids = tuple(eid for _, eid, has_tl in out_meta if not has_tl)
         self._fast_plan_blocked = (end_seg, True, tl_ids, non_tl_ids)
+
+    def plan_route(
+        self,
+        traffic_light_status: Dict[TrafficLightStatusType, List[str]],
+        green_lc_set: Optional[Set[str]] = None,
+        red_lc_set: Optional[Set[str]] = None,
+        seg_out_cache: Optional[Dict[str, Tuple[Tuple[Any, str, bool], ...]]] = None,
+        seg_curv_cache: Optional[Dict[str, float]] = None,
+    ) -> None:
+        """Fast plan_route sharing map outgoing-edge & curvature caches across all agents."""
+        if not is_fast_enabled():
+            super().plan_route(traffic_light_status, green_lc_set=green_lc_set, red_lc_set=red_lc_set)
+            return
+        if (
+            self._path is not None
+            and getattr(self._path, "_fast_enabled", False)
+            and (self._fast_path_end - self._state.progress)
+            >= self._minimum_path_length + self._policy._target_velocity * self._policy._headway_time
+        ):
+            return
+        green_lookup: Any = green_lc_set
+        red_lookup: Any = red_lc_set
+        while (
+            (self._fast_path_end - self._state.progress)
+            if (self._path is not None and getattr(self._path, "_fast_enabled", False))
+            else self.get_progress_to_go()
+        ) < self._minimum_path_length + self._policy._target_velocity * self._policy._headway_time:
+            end_seg = self._route[-1]
+            if seg_out_cache is not None:
+                out_meta = seg_out_cache.get(end_seg.id)
+                if out_meta is None:
+                    out_meta = tuple((e, e.id, e.has_traffic_lights()) for e in end_seg.outgoing_edges)
+                    seg_out_cache[end_seg.id] = out_meta
+            else:
+                cached_out = getattr(self, "_fast_end_seg_out", None)
+                if cached_out is not None and cached_out[0] is end_seg:
+                    out_meta = cached_out[1]
+                else:
+                    out_meta = tuple((e, e.id, e.has_traffic_lights()) for e in end_seg.outgoing_edges)
+                    self._fast_end_seg_out = (end_seg, out_meta)
+            if not out_meta:
+                break
+            selected_outgoing_edges = []
+            for edge, edge_id, has_tl in out_meta:
+                if has_tl:
+                    if green_lookup is None:
+                        green_lookup = traffic_light_status[TrafficLightStatusType.GREEN]
+                    if edge_id in green_lookup:
+                        selected_outgoing_edges.append(edge)
+                else:
+                    if red_lookup is None:
+                        red_lookup = traffic_light_status[TrafficLightStatusType.RED]
+                    if edge_id not in red_lookup:
+                        selected_outgoing_edges.append(edge)
+            if not selected_outgoing_edges:
+                break
+            if len(selected_outgoing_edges) == 1:
+                new_segment = selected_outgoing_edges[0]
+            else:
+                best_seg = selected_outgoing_edges[0]
+                if seg_curv_cache is not None:
+                    best_c = seg_curv_cache.get(best_seg.id)
+                    if best_c is None:
+                        best_c = abs(best_seg.baseline_path.get_curvature_at_arc_length(0.0))
+                        seg_curv_cache[best_seg.id] = best_c
+                    for cand in selected_outgoing_edges[1:]:
+                        c_val = seg_curv_cache.get(cand.id)
+                        if c_val is None:
+                            c_val = abs(cand.baseline_path.get_curvature_at_arc_length(0.0))
+                            seg_curv_cache[cand.id] = c_val
+                        if c_val < best_c:
+                            best_c = c_val
+                            best_seg = cand
+                else:
+                    best_c = abs(best_seg.baseline_path.get_curvature_at_arc_length(0.0))
+                    for cand in selected_outgoing_edges[1:]:
+                        c_val = abs(cand.baseline_path.get_curvature_at_arc_length(0.0))
+                        if c_val < best_c:
+                            best_c = c_val
+                            best_seg = cand
+                new_segment = best_seg
+
+            self._route.append(new_segment)
+            self._path = create_path_from_se2(self.get_path_to_go() + new_segment.baseline_path.discrete_path)
+            self._state.progress = 0
+            self._fast_path_start = float(self._path.get_start_progress())
+            self._fast_path_end = float(self._path.get_end_progress())
+            self._fast_path_version += 1
+            self._fast_proj_fp_key = None
+            self._fast_proj_fp_val = None
+            self._fast_proj_spec_key = None
+            self._fast_proj_spec_val = None
+            self._fast_path_xy_key = None
+            self._fast_path_xy_val = None
+            self._fast_path_buf_key = None
+            self._fast_path_buf_val = None
 
     def _fast_get_path_bounds(self) -> Optional[Tuple[float, float, float, float]]:
         """Cached path XY bounding box inflated by half-width for O(1) ego_expanded AABB rejection."""

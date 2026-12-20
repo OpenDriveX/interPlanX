@@ -4,6 +4,8 @@ from typing import List, Optional
 import numpy as np
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.exact_math import (
+    algo_polyline_index_project,
+    build_algo_polyline_index,
     build_exact_polyline_index,
     exact_polyline_index_project,
     exact_polyline_project_point,
@@ -68,11 +70,14 @@ class EgoSortsObstacleStatistics(MetricBase):
         """
         # Get Ego Expert trajectory
         expert_states = scenario.get_expert_ego_trajectory()
-        exact_mode = is_exact_math_mode()
+        fast_mode = is_fast_enabled()
+        exact_mode = is_exact_math_mode() if fast_mode else False
         exact_cap = None
+        algo_cap = None
         if exact_mode:
             expert_xy = np.ascontiguousarray(
-                [(float(state.center.x), float(state.center.y)) for state in expert_states], dtype=np.float64
+                [(float(state._car_footprint._center.x), float(state._car_footprint._center.y)) for state in expert_states],
+                dtype=np.float64,
             )
             if expert_xy.ndim == 2 and expert_xy.shape[0] >= 2:
                 exact_cap = build_exact_polyline_index(expert_xy)
@@ -86,12 +91,23 @@ class EgoSortsObstacleStatistics(MetricBase):
                     for i in range(len(expert_xy) - 1)
                 )
             ego_expert_linestring = None
+        elif fast_mode:
+            expert_xy = np.ascontiguousarray(
+                [(float(state._car_footprint._center.x), float(state._car_footprint._center.y)) for state in expert_states],
+                dtype=np.float64,
+            )
+            if expert_xy.ndim == 2 and expert_xy.shape[0] >= 2:
+                algo_cap = build_algo_polyline_index(expert_xy)
+            if algo_cap is not None:
+                diffs = np.diff(expert_xy, axis=0)
+                expert_len = float(np.hypot(diffs[:, 0], diffs[:, 1]).sum())
+                ego_expert_linestring = None
+            else:
+                ego_expert_linestring = LineString([(state.center.x, state.center.y) for state in expert_states])
+                expert_len = ego_expert_linestring.length
         else:
             expert_xy = None
-            if is_fast_enabled():
-                ego_expert_linestring = LineString([(state.center.x, state.center.y) for state in expert_states])
-            else:
-                ego_expert_linestring = path_to_linestring([state.waypoint for state in expert_states])
+            ego_expert_linestring = path_to_linestring([state.waypoint for state in expert_states])
             expert_len = ego_expert_linestring.length
 
         # Get Obstacles
@@ -117,6 +133,14 @@ class EgoSortsObstacleStatistics(MetricBase):
 
             max_obstacle_progress = (
                 max(_proj_obs(float(obstacle.center.x), float(obstacle.center.y)) for obstacle in obstacles)
+                / expert_len
+            )
+        elif algo_cap is not None:
+            max_obstacle_progress = (
+                max(
+                    float(algo_polyline_index_project(algo_cap, float(obstacle.center.x), float(obstacle.center.y)))
+                    for obstacle in obstacles
+                )
                 / expert_len
             )
         else:
