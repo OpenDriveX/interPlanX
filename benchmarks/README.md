@@ -2,7 +2,22 @@
 
 Full-scale closed-loop validation speed and accuracy comparison between unmodified upstream [`mh0797/interPlan`](https://github.com/mh0797/interPlan) (running on unmodified `nuplan-devkit`) and `interPlanX` (running on `nuplan-devkitX`) across `algo_exact` and `math_exact`.
 
-## Setup
+## Full-Split Speed & Parity: Hardware-Adaptive Auto Defaults vs. Upstream Default
+
+Comparison between unmodified upstream `interPlan` under its 100% default Hydra configuration (`worker=ray_distributed`, `threads_per_node=null` seeing all 144 host logical CPUs, no thread/affinity overrides) and `interPlanX` (`algo_exact`) under its default hardware-adaptive `SingleMachineParallelExecutor` (48 physical cores pinned, auto-resolved `32` forked city-grouped workers, `OMP_NUM_THREADS=1`, zero manual overrides) on dual Intel Xeon Platinum 8352V (72c/144t) servers with RAM-backed local storage.
+
+| Benchmark Split | Scenarios | Upstream Default Outer Wall | `interPlanX` Outer / Inner Wall | Speedup (Outer / Inner) | Upstream Score | `interPlanX` Score |
+|---|---:|---:|---:|---:|---:|---:|
+| **`interplan10`** | 80 | 128.87 s | **9.51 s** / **8.51 s** | **13.55×** / **15.15×** | 0.3131 | 0.3131 |
+| **`benchmark_scenarios`** | 335 | 348.96 s | **17.49 s** / **16.26 s** | **19.95×** / **21.46×** | 0.4445 | 0.4428 |
+| **Union (`interplan10 ∪ benchmark335`)** | 338 | 354.13 s | **16.91 s** / **15.71 s** | **20.95×** / **22.54×** | 0.4408 | 0.4405 |
+
+- Against the archived 96-worker upstream Union baseline (`427.41 s`), the 32-worker auto configuration reaches **27.21×** on inner wall time (`15.71 s`).
+- Small score differences (`<= 1.7e-3`) on `benchmark_scenarios` come solely from upstream `lane_changes_to_goal` (`list(set(candidates))` tie ordering on `NuPlanLaneConnector`), which is kept unmodified to preserve upstream metric definitions.
+
+## Dual-Mode Breakdown & 96-Worker Historical Comparison
+
+### Setup
 
 - Hardware: dual Intel Xeon Platinum 8352V (144 logical CPUs), 96 persistent city-grouped workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`)
 - Dataset: full **interPlan** union of 338 unique scenarios (`interplan10`: 80 scenarios; `benchmark_scenarios`: 335 scenarios), lazy map loading

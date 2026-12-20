@@ -19,12 +19,12 @@
 
 ## interPlanX: Fast, Exact Benchmark for Interactive Closed-Loop Planning
 
-`interPlanX` is a drop-in fork of [`mh0797/interPlan`](https://github.com/mh0797/interPlan) built on `nuplan-devkitX` for closed-loop evaluation on modified long-tail nuPlan scenarios. Key features are:
+`interPlanX` is a drop-in fork of [`mh0797/interPlan`](https://github.com/mh0797/interPlan) built on `nuplan-devkitX` for closed-loop evaluation on modified long-tail nuPlan scenarios.
 
-- **Fast**: [23-25x faster end-to-end](benchmarks/README.md) across all 338 interPlan scenarios, with 62-74x lower simulation and metric CPU time
+- **Fast**: [up to 21x faster end-to-end](benchmarks/README.md) closed-loop evaluation
 - **Interactive long-tail scenarios**: covers lane changes across traffic densities, jaywalkers, construction zones, parked vehicles, and accident sites
 - **Drop-in compatible**: keeps `import interplan`, Hydra configs, `interplan-sim`, and existing nuPlan and tuPlan planners unchanged
-- **Dual numerical modes**: reproduces upstream discrete metric decisions across all 338 scenarios in `algo_exact` (median final pose difference `1.33e-6 m`), or switches to continuous-time solvers in `math_exact`
+- **Dual numerical modes**: reproduces upstream discrete metric decisions in `algo_exact` (median final pose difference `1.33e-6 m`), or switches to continuous-time solvers in `math_exact`
 
 See [scripts/](scripts/) for baseline launch scripts or [benchmarks/README.md](benchmarks/README.md) for per-split timing and parity numbers.
 
@@ -32,7 +32,7 @@ See [scripts/](scripts/) for baseline launch scripts or [benchmarks/README.md](b
 
 `interPlanX` inherits dual-mode execution from `nuplan-devkitX` with automatic worker propagation and isolated per-mode caches:
 
-- `algo_exact` (default): matches upstream algorithms and discrete outcomes across every scenario.
+- `algo_exact`: matches upstream algorithms and discrete outcomes across every scenario.
 - `math_exact`: replaces discrete approximations with continuous-time IDM ODE integration and exact polyline arc-length projection.
 
 Switch modes via Hydra (`math_mode=math_exact`), environment variable (`NUPLAN_MATH_MODE=math_exact`), or Python context manager:
@@ -48,13 +48,13 @@ with math_mode("math_exact"):
 
 ```bash
 # With uv
-uv pip install interplanx
+uv pip install interPlanX
 
 # Or pip
-pip install interplanx
+pip install interPlanX
 
 # With optional ML extras
-pip install "interplanx[ml]"
+pip install "interPlanX[ml]"
 ```
 
 Configure the nuPlan dataset paths (`NUPLAN_DATA_ROOT`, `NUPLAN_MAPS_ROOT`, and `NUPLAN_EXP_ROOT`) before running simulations.
