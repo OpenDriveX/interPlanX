@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "interPlanX"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, drop-in fork of interPlan for closed-loop driving evaluation."
 readme = "README.md"
 license = "Apache-2.0"
@@ -30,7 +30,7 @@ classifiers = [
 ]
 dependencies = [
     "hydra-core>=1.3",
-    "nuplan-devkitX>=0.1.0",
+    "nuplan-devkitX>=0.2.0",
     "numpy>=1.26",
     "omegaconf>=2.3,<2.4",
     "pandas>=2.0",

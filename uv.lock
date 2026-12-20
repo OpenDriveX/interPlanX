@@ -452,7 +452,7 @@ wheels = [
 
 [[package]]
 name = "interplanx"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "hydra-core" },
@@ -484,7 +484,7 @@ requires-dist = [
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "hydra-core", specifier = ">=1.3" },
     { name = "numpy", specifier = ">=1.26" },
-    { name = "nuplan-devkitx", specifier = ">=0.1.0" },
+    { name = "nuplan-devkitx", specifier = ">=0.2.0" },
     { name = "omegaconf", specifier = ">=2.3,<2.4" },
     { name = "pandas", specifier = ">=2.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
@@ -1009,7 +1009,7 @@ wheels = [
 
 [[package]]
 name = "nuplan-devkitx"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bokeh" },
@@ -1035,16 +1035,16 @@ dependencies = [
     { name = "tornado" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ff/ad/2904cdabc0cb1f6d77face7f9811d18b8c08cbd97a909105e4ad21802853/nuplan_devkitx-0.1.0.tar.gz", hash = "sha256:d1c6f49de8790042602c26c07951a5df782d579a63a57e0e316646d5ae9e8dc1", size = 5313622, upload-time = "2026-12-15T14:20:14.691Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/8c/4aef09531f64e3d6016f1b0630607804a652bc6bc2957fcb0da1de3e2fe0/nuplan_devkitx-0.2.0.tar.gz", hash = "sha256:a42173ac147af178b665c9830e85d5d34e0b11fe44073a9af0761c1b1afd8b87", size = 5297151, upload-time = "2026-12-20T04:49:39.849Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/80/bd/4dde7d66bd9f8e7bfc8ce771880f89f909c9a8fd825703cb86104b420eab/nuplan_devkitx-0.1.0-cp312-cp312-macosx_13_0_arm64.whl", hash = "sha256:6b1b7e353e574739c0c6ddfd8fb6743cca3746d568a179d89d24a2147cde404b", size = 2771724, upload-time = "2026-12-15T14:20:02.407Z" },
-    { url = "https://files.pythonhosted.org/packages/30/8c/6becb6baa01c74162c086e801757e7736a4c6641279f5d8947941e5308b3/nuplan_devkitx-0.1.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:b6517e6f2505db93f5c48949f5108faf948dcdc1955a50f5f73fa1fbd8ef9e62", size = 3046007, upload-time = "2026-12-15T14:20:04.273Z" },
-    { url = "https://files.pythonhosted.org/packages/64/45/fac969dc56cfdeb40e236439032e922977e795b8c0a56b28b97b361e5a6a/nuplan_devkitx-0.1.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:ac6b99089b73691647b6b53c776be0e786d60f8b0af1b95f8b78d1a885c5b171", size = 3146636, upload-time = "2026-12-15T14:20:05.844Z" },
-    { url = "https://files.pythonhosted.org/packages/76/73/666a5145deb966d5dbb7846fd67498a6ca81cabfd1662ba3174cb233c2ea/nuplan_devkitx-0.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:7f25a1542880f7469f49acb8468f86f4a0545c6494e5619f98e3bf890359b4d2", size = 2947860, upload-time = "2026-12-15T14:20:07.497Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/9a/2eec2c0b25f04d06993168b953ecc5c9a37b19cb3d8bb6a821a9fafb3993/nuplan_devkitx-0.1.0-cp313-cp313-macosx_13_0_arm64.whl", hash = "sha256:751018629da93b8efebe713c3bd9a7ccb1944e56fe47d1c75ad5452275da4f9a", size = 2771751, upload-time = "2026-12-15T14:20:09.125Z" },
-    { url = "https://files.pythonhosted.org/packages/e4/5a/bb0b7602d721aa3890ae7e70cafe41f2a3f8339fc72a0d64ef63af480383/nuplan_devkitx-0.1.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:321ba2c46c8e76afb06e94aa01180339c14a9f1afc4893af3803b786a710de30", size = 3045934, upload-time = "2026-12-15T14:20:10.574Z" },
-    { url = "https://files.pythonhosted.org/packages/1d/12/2cee2a82355484196e6bc404760d8bfe173af67b37924a847cc11986fcce/nuplan_devkitx-0.1.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:b9af64fa0b67bfdcc9b4814822f273314fc9f803e81daf47eb6b3493447c1406", size = 3146478, upload-time = "2026-12-15T14:20:11.893Z" },
-    { url = "https://files.pythonhosted.org/packages/e3/4a/cbe47c94e99d267b71f7224bdf0379cb07a1dc32cbf08a7781140dac9b4d/nuplan_devkitx-0.1.0-cp313-cp313-win_amd64.whl", hash = "sha256:388370a8ee71d82a8d30bd1ed30948d626c12a82773bca9931e8731473293d4f", size = 2947760, upload-time = "2026-12-15T14:20:13.252Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/44/2c12bf049d03368771f865e3eca85ab3cd18377198c35fc1e8400691da75/nuplan_devkitx-0.2.0-cp312-cp312-macosx_13_0_arm64.whl", hash = "sha256:e72e69f749d9ef87438e506783aee9c8b99e9a1cbf3826b95fe1fcc3c102ca6b", size = 2879389, upload-time = "2026-12-20T04:49:26.14Z" },
+    { url = "https://files.pythonhosted.org/packages/34/9f/eae66bcc0c354f1486c627b9c8b54a2f85fae9a7ecf459dab211f3c07ed7/nuplan_devkitx-0.2.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:200754c014008e51129d2866b96ad1e05e4de6bcac8c81da29f152387aa726e7", size = 3155725, upload-time = "2026-12-20T04:49:28.02Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/b4/6ebd7bc4631d97aadc3d74fad095749cfb279634e0a71e95ec9cf3f9056d/nuplan_devkitx-0.2.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:5f0535a80fe7e07ef97a9eb1fc6ee39c5761384b56c16be67d59d2ce454897f1", size = 3265830, upload-time = "2026-12-20T04:49:29.825Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/0f/d456640c7898cd9ec13ae1da807378ac2db513f18e9ed7cb4e24603a1440/nuplan_devkitx-0.2.0-cp312-cp312-win_amd64.whl", hash = "sha256:89922623381631a5f530dd3bf2e3b5aad1a65a75c929c058217a11abaeab29eb", size = 3039456, upload-time = "2026-12-20T04:49:31.407Z" },
+    { url = "https://files.pythonhosted.org/packages/61/b3/b892b0a42db686f3cdc74f32a5e36bd74942c000a432d1a07be58696a31d/nuplan_devkitx-0.2.0-cp313-cp313-macosx_13_0_arm64.whl", hash = "sha256:05bba26fa188f652e15ca98698336f548c70703ceec9aa2d4d4889faa70cb4b5", size = 2879422, upload-time = "2026-12-20T04:49:32.899Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/90/8686ec890eab85ac74614193c4caf136d229e1ff3eaabc1e6a0d08fbc2ab/nuplan_devkitx-0.2.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:0a14ded8aefb832a1b0729cc6cb8b84a7360fdeaf31540572c0a8e269e39a892", size = 3155560, upload-time = "2026-12-20T04:49:34.738Z" },
+    { url = "https://files.pythonhosted.org/packages/95/1c/d5392b60a77dffd0a9044afb60d632554ae5b4eaba167f3f858d3455747f/nuplan_devkitx-0.2.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:1d090ba5701ef3757115154f106aef0e1aa799a130b731e1d9548af68c1de462", size = 3265766, upload-time = "2026-12-20T04:49:36.265Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/b6/09a691425730a2d69009bab9c1d93c8aa5a20fdb74129054bf2e10e4d454/nuplan_devkitx-0.2.0-cp313-cp313-win_amd64.whl", hash = "sha256:5b15d271ed0be075b101e04c7f06d9417a2e0f12a190535c0eb23506cd6feb7d", size = 3039456, upload-time = "2026-12-20T04:49:38.085Z" },
 ]
 
 [[package]]
