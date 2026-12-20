@@ -32,21 +32,31 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
-      prs_created: ${{ steps.release.outputs.prs_created }}
+      prs_created: ${{ steps.pr.outputs.prs_created }}
     steps:
-      - name: Run release-please
+      - name: Create GitHub Release as github-actions[bot]
         id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
+
+      - name: Create or update Release PR (triggers PR CI)
+        id: pr
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-release: true
 
       - name: Resolve release PR head branch
         id: pr_meta
-        if: steps.release.outputs.prs_created == 'true'
+        if: steps.pr.outputs.prs_created == 'true'
         env:
-          PR_JSON: ${{ steps.release.outputs.pr }}
+          PR_JSON: ${{ steps.pr.outputs.pr }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -64,7 +74,7 @@ jobs:
           PY
 
       - name: Ensure uv.lock stays synced on release PR
-        if: steps.release.outputs.prs_created == 'true'
+        if: steps.pr.outputs.prs_created == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.pr_meta.outputs.branch }}
@@ -72,11 +82,11 @@ jobs:
           fetch-depth: 0
 
       - name: Setup uv for lockfile verification
-        if: steps.release.outputs.prs_created == 'true'
+        if: steps.pr.outputs.prs_created == 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Verify or refresh uv.lock on release PR branch
-        if: steps.release.outputs.prs_created == 'true'
+        if: steps.pr.outputs.prs_created == 'true'
         env:
           PR_BRANCH: ${{ steps.pr_meta.outputs.branch }}
         run: |
