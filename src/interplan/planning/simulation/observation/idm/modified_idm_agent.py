@@ -50,6 +50,53 @@ class IDMAgent(NuPlanIDMAgent):
         self._fast_path_bounds_ver: int = -1
         self._fast_path_bounds_val: Optional[Tuple[float, float, float, float]] = None
         self._fast_last_lane: Optional[LaneGraphEdgeMapObject] = route[0] if route else None
+        self._fast_lazy_tag: Tuple[str, "IDMAgent"] = ("idm_agent", self)
+        self._fast_batch_cache: Optional[Tuple[int, object, object, Tuple[float, float, float, float], object, Tuple[object, ...], Optional[float]]] = None
+        self._fast_plan_blocked: Optional[Tuple[object, bool, Tuple[str, ...], Tuple[str, ...]]] = None
+
+    def _fast_can_skip_plan_route(
+        self,
+        green_lc_set: Optional[set],
+        red_lc_set: Optional[set],
+    ) -> bool:
+        """Return True iff plan_route is guaranteed to be a no-op under current traffic lights."""
+        blk = self._fast_plan_blocked
+        if blk is None or self._route[-1] is not blk[0]:
+            return False
+        if not blk[1]:
+            return True
+        tl_ids = blk[2]
+        if tl_ids:
+            if green_lc_set is None:
+                return False
+            if green_lc_set:
+                for eid in tl_ids:
+                    if eid in green_lc_set:
+                        return False
+        non_tl_ids = blk[3]
+        if non_tl_ids:
+            if red_lc_set is None or not red_lc_set:
+                return False
+            for eid in non_tl_ids:
+                if eid not in red_lc_set:
+                    return False
+        return True
+
+    def _fast_record_plan_blocked(self) -> None:
+        """Record outgoing-edge metadata after a no-op plan_route so subsequent steps skip it in O(1)."""
+        end_seg = self._route[-1]
+        cached_out = getattr(self, "_fast_end_seg_out", None)
+        if cached_out is not None and cached_out[0] is end_seg:
+            out_meta = cached_out[1]
+        else:
+            out_meta = tuple((e, e.id, e.has_traffic_lights()) for e in end_seg.outgoing_edges)
+            self._fast_end_seg_out = (end_seg, out_meta)
+        if not out_meta:
+            self._fast_plan_blocked = (end_seg, False, (), ())
+            return
+        tl_ids = tuple(eid for _, eid, has_tl in out_meta if has_tl)
+        non_tl_ids = tuple(eid for _, eid, has_tl in out_meta if not has_tl)
+        self._fast_plan_blocked = (end_seg, True, tl_ids, non_tl_ids)
 
     def _fast_get_path_bounds(self) -> Optional[Tuple[float, float, float, float]]:
         """Cached path XY bounding box inflated by half-width for O(1) ego_expanded AABB rejection."""

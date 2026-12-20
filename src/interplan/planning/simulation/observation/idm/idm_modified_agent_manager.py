@@ -7,7 +7,7 @@ import numpy as np
 import numpy.typing as npt
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.exact_math import _angle_diff_exact, _dd_add, _dd_gt, _dd_mul, _dd_two_prod, _dd_two_sum
-from nuplan._fast.geometry_cpp import get_fast_sim_cpp
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp, get_fast_sim_cpp_geos
 from nuplan._fast.occupancy import (
     fast_propagate_idm_agents_batch_algo,
     fast_propagate_idm_agents_batch_exact,
@@ -20,6 +20,7 @@ from nuplan.common.geometry.transform import rotate_angle
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.abstract_map_objects import StopLine
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer, TrafficLightStatusType
+from nuplan.common.maps.nuplan_map.lane import NuPlanLane
 from nuplan.planning.metrics.utils.expert_comparisons import principal_value
 from nuplan.planning.simulation.observation.idm.idm_agents_builder import get_starting_segment
 from nuplan.planning.simulation.observation.idm.idm_policy import IDMPolicy
@@ -76,6 +77,7 @@ class IDMAgentManager:
         else:
             self.IDM_agents_behavior = IDMAgentsBehavior.__members__[IDM_agents_behavior.upper()]
         self._stop_lines_cache: Dict[str, List[StopLine]] = {}
+        self._last_ego_lane: Optional[Any] = None
 
     def _should_remove_ego_expanded(
         self,
@@ -129,6 +131,10 @@ class IDMAgentManager:
             agent._fast_path_buf_val = None
             if hasattr(agent, "_fast_path_bounds_ver"):
                 agent._fast_path_bounds_ver = -1
+            if hasattr(agent, "_fast_batch_cache"):
+                agent._fast_batch_cache = None
+            if hasattr(agent, "_fast_plan_blocked"):
+                agent._fast_plan_blocked = None
             return upgraded
         return path
 
@@ -391,23 +397,63 @@ class IDMAgentManager:
         cpp_mod = get_fast_sim_cpp() if fast_mode else None
         use_cpp_corridor = (cpp_mod is not None or exact_mode) and isinstance(self.agent_occupancy, STRTreeOccupancyMap)
 
-        ego_exp_geom = get_agent_constant_velocity_geometry(ego_state.agent)
+        ego_exp_geom: Any = None
+        ego_fp = ego_state.car_footprint
         if use_cpp_corridor:
             occ: STRTreeOccupancyMap = self.agent_occupancy  # type: ignore[assignment]
-            occ._fast_upsert_box("ego", ego_state.car_footprint.oriented_box)
+            occ._fast_upsert_box("ego", ego_fp.oriented_box)
             # Keep ego_expanded outside occ during C++20 corridor batch queries to avoid
             # per-agent remove/reinsert cycles that would trigger materialize_all().
             if occ.contains("ego_expanded"):
                 occ.remove(["ego_expanded"])
-            track_ids = occ._fast_upsert_open_loop_boxes(open_loop_detections, cpp_mod)
+            track_ids = (
+                occ._fast_upsert_open_loop_boxes(open_loop_detections, cpp_mod)
+                if open_loop_detections
+                else []
+            )
             ego_vel = ego_state._dynamic_car_state._rear_axle_velocity_2d
             evx = float(ego_vel._x)
             evy = float(ego_vel._y)
             ego_spd = abs(evx) if evy == 0.0 else math.hypot(evx, evy)
             ego_ra_h = float(ego_state.rear_axle.heading)
-            exp_x0, exp_y0, exp_x1, exp_y1 = ego_exp_geom.bounds
+            # Compute tight conservative ego_expanded AABB directly from ego_fp + ego_vel
+            # (zero EgoState.agent allocation!) and materialize ego_exp_geom lazily on overlap.
+            ec = ego_fp._center
+            ecx = float(ec.x)
+            ecy = float(ec.y)
+            ech = float(ec.heading)
+            ecos = math.cos(ech)
+            esin = math.sin(ech)
+            ego_w = float(ego_fp._width)
+            ego_l = float(ego_fp._length)
+            ego_hl = ego_l * 0.5
+            ego_hw = ego_w * 0.5
+            ebx = ecx - ego_hl * ecos
+            eby = ecy - ego_hl * esin
+            efx0 = ecx + ego_hl * ecos
+            efy0 = ecy + ego_hl * esin
+            efx1 = efx0 + 3.0 * (ecos * evx - esin * evy)
+            efy1 = efy0 + 3.0 * (esin * evx + ecos * evy)
+            epad = ego_hw * 1.4142135623730951 + 1e-9
+            exp_x0 = (ebx if ebx < efx0 else efx0)
+            if efx1 < exp_x0:
+                exp_x0 = efx1
+            exp_x1 = (ebx if ebx > efx0 else efx0)
+            if efx1 > exp_x1:
+                exp_x1 = efx1
+            exp_y0 = (eby if eby < efy0 else efy0)
+            if efy1 < exp_y0:
+                exp_y0 = efy1
+            exp_y1 = (eby if eby > efy0 else efy0)
+            if efy1 > exp_y1:
+                exp_y1 = efy1
+            exp_x0 -= epad
+            exp_y0 -= epad
+            exp_x1 += epad
+            exp_y1 += epad
         else:
-            self.agent_occupancy.set("ego", ego_state.car_footprint.geometry)
+            ego_exp_geom = get_agent_constant_velocity_geometry(ego_state.agent)
+            self.agent_occupancy.set("ego", ego_fp.geometry)
             self.agent_occupancy.set("ego_expanded", ego_exp_geom)
             track_ids = []
             for track in open_loop_detections:
@@ -415,9 +461,10 @@ class IDMAgentManager:
                 self.agent_occupancy.insert(track.track_token, track.box.geometry)
             ego_spd = 0.0
             ego_ra_h = 0.0
+            evx = evy = ecx = ecy = ech = ecos = esin = ego_w = ego_l = ego_hl = ego_hw = 0.0
             exp_x0 = exp_y0 = exp_x1 = exp_y1 = 0.0
 
-        self._filter_agents_out_of_range(ego_state, radius)
+        self._filter_agents_out_of_range(ego_state, radius, fast_mode=fast_mode, exact_mode=exact_mode)
 
         ego_lane_resolved = False
         ego_roadblock_id: Optional[str] = None
@@ -431,6 +478,8 @@ class IDMAgentManager:
         green_raw = traffic_light_status.get(TrafficLightStatusType.GREEN) if fast_mode else None
         red_lc_set: Optional[Set[str]] = set(red_raw) if red_raw is not None else None
         green_lc_set: Optional[Set[str]] = set(green_raw) if green_raw is not None else None
+        no_red_lights = red_lc_set is not None and not red_lc_set
+        no_green_lights = green_lc_set is not None and not green_lc_set
 
         batch_fn = fast_propagate_idm_agents_batch_exact if exact_mode else fast_propagate_idm_agents_batch_algo
         batch_cpp_name = "idm_propagate_agents_batch_exact_c" if exact_mode else "idm_propagate_agents_batch_algo_c"
@@ -442,6 +491,9 @@ class IDMAgentManager:
         batch_items: List[Tuple[Any, ...]] = []
         build_pre = getattr(cpp_mod, "build_precomputed_path_segments_c", None) if cpp_mod is not None else None
         corr_hit_c = getattr(cpp_mod, "corridor_path_intersects_geom_c", None) if cpp_mod is not None else None
+        _IDMAgent = IDMAgent
+        _IDMPolicy = IDMPolicy
+        _CAUTIOUS = AgentBehavior.CAUTIOUS
 
         for agent_token, agent in self.agents.items():
             if fast_mode:
@@ -450,17 +502,48 @@ class IDMAgentManager:
                 if agent._is_stopped:
                     continue
                 agent_behavior = agent._agent_behavior
-                path = self._ensure_fast_path(agent)
-                if (
-                    not getattr(path, "_fast_enabled", False)
-                    or (agent._fast_path_end - agent._state.progress)
-                    < agent._minimum_path_length + agent._policy._target_velocity * agent._policy._headway_time
-                ):
-                    agent.plan_route(traffic_light_status, green_lc_set=green_lc_set, red_lc_set=red_lc_set)
+                is_std_agent = type(agent) is _IDMAgent
+                path = agent._path
+                end_seg = agent._route[-1]
+                pol = agent._policy
+                if is_std_agent:
+                    bc = agent._fast_batch_cache
+                    path_fast = (bc is not None and bc[1] is path) or getattr(path, "_fast_enabled", False)
+                else:
+                    bc = None
+                    path_fast = getattr(path, "_fast_enabled", False)
+                if not path_fast:
                     path = self._ensure_fast_path(agent)
+                    path_fast = getattr(path, "_fast_enabled", False)
+                    bc = None
+                if (
+                    not path_fast
+                    or (agent._fast_path_end - agent._state.progress)
+                    < agent._minimum_path_length + pol._target_velocity * pol._headway_time
+                ):
+                    skip_plan = False
+                    if is_std_agent:
+                        blk = agent._fast_plan_blocked
+                        if blk is not None and end_seg is blk[0]:
+                            if not blk[1] or (no_green_lights and not blk[3]):
+                                skip_plan = True
+                            else:
+                                skip_plan = agent._fast_can_skip_plan_route(green_lc_set, red_lc_set)
+                    if not skip_plan:
+                        prev_ver = agent._fast_path_version
+                        agent.plan_route(traffic_light_status, green_lc_set=green_lc_set, red_lc_set=red_lc_set)
+                        if agent._fast_path_version == prev_ver and is_std_agent:
+                            agent._fast_record_plan_blocked()
+                        else:
+                            end_seg = agent._route[-1]
+                            path = agent._path
+                            bc = None
+                            if not getattr(path, "_fast_enabled", False):
+                                path = self._ensure_fast_path(agent)
+                            path_fast = getattr(path, "_fast_enabled", False)
                 stop_lines = (
                     []
-                    if (red_lc_set is not None and not red_lc_set)
+                    if no_red_lights
                     else self._get_relevant_stop_lines(agent, traffic_light_status, red_lc_set=red_lc_set)
                 )
             else:
@@ -476,10 +559,52 @@ class IDMAgentManager:
                 agent.plan_route(traffic_light_status)
                 stop_lines = self._get_relevant_stop_lines(agent, traffic_light_status, red_lc_set=red_lc_set)
                 path = agent._path
+                is_std_agent = False
+                end_seg = agent._route[-1]
+                bc = None
+                path_fast = getattr(path, "_fast_enabled", False)
 
-            if use_cpp_corridor and path._fast_enabled:
+            if use_cpp_corridor and path_fast:
+                if bc is not None and bc[0] == agent._fast_path_version and bc[1] is path and bc[2] is end_seg:
+                    p_bounds = bc[3]
+                    pre_cap = bc[4]
+                    cached_item = bc[5]
+                    end_speed_limit = bc[6]
+                else:
+                    p_bounds = agent._fast_get_path_bounds()
+                    q_hw_ag = agent._fast_half_w
+                    pre_cap = getattr(path, "_fast_pre_segs_cap", None)
+                    if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
+                        if build_pre is not None:
+                            pre_cap = build_pre(path._xy_arr, q_hw_ag)
+                            path._fast_pre_segs_cap = pre_cap
+                            path._fast_pre_segs_hw = q_hw_ag
+                    lazy_tag = agent._fast_lazy_tag if is_std_agent else getattr(agent, "_fast_lazy_tag", None)
+                    if lazy_tag is None:
+                        lazy_tag = ("idm_agent", agent)
+                        agent._fast_lazy_tag = lazy_tag
+                    cached_item = (
+                        agent_token,
+                        agent,
+                        path._progress_arr,
+                        path._xy_arr,
+                        getattr(path, "_h_raw_arr", path._h_unwrapped_arr),
+                        pre_cap,
+                        lazy_tag,
+                    )
+                    end_speed_limit = end_seg.speed_limit_mps
+                    if is_std_agent and p_bounds is not None:
+                        agent._fast_batch_cache = (
+                            agent._fast_path_version,
+                            path,
+                            end_seg,
+                            p_bounds,
+                            pre_cap,
+                            cached_item,
+                            end_speed_limit,
+                        )
+
                 # Conservative AABB check against ego_expanded; 90%+ of agents never overlap it!
-                p_bounds = agent._fast_get_path_bounds()
                 overlaps_ego_exp_aabb = (
                     p_bounds is None
                     or not (
@@ -491,19 +616,23 @@ class IDMAgentManager:
                 )
 
                 keep_ego_exp = False
-                pre_cap = None
-                q_hw_ag = agent._fast_half_w
                 if overlaps_ego_exp_aabb:
+                    if ego_exp_geom is None:
+                        if evy == 0.0 and evx >= 0.0 and ego_w > 0.0 and ego_l > 0.0:
+                            cpp_geos = get_fast_sim_cpp_geos()
+                            box_poly = getattr(cpp_geos, "geos_box_polygon", None) if cpp_geos is not None else None
+                            if box_poly is not None:
+                                s_max = ego_hl + 3.0 * evx
+                                rect_l = s_max + ego_hl + ego_w
+                                if rect_l > 0.0 and math.isfinite(rect_l):
+                                    mid = 0.5 * (s_max - ego_hl)
+                                    ego_exp_geom = box_poly(ecx + mid * ecos, ecy + mid * esin, ech, ego_w, rect_l)
+                        if ego_exp_geom is None:
+                            ego_exp_geom = get_agent_constant_velocity_geometry(ego_state.agent)
                     # Verify true corridor intersection with ego_expanded via C++20 analytical prefilter
                     # before constructing Shapely buffer or evaluating behavior/random.
                     hit_ego_exp: Optional[bool] = None
                     if corr_hit_c is not None:
-                        pre_cap = getattr(path, "_fast_pre_segs_cap", None)
-                        if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
-                            if build_pre is not None:
-                                pre_cap = build_pre(path._xy_arr, q_hw_ag)
-                                path._fast_pre_segs_cap = pre_cap
-                                path._fast_pre_segs_hw = q_hw_ag
                         p_cur = agent._state.progress
                         lo_p = agent._fast_path_start
                         hi_p = agent._fast_path_end
@@ -513,7 +642,7 @@ class IDMAgentManager:
                             path._xy_arr,
                             bp,
                             hi_p,
-                            q_hw_ag,
+                            agent._fast_half_w,
                             pre_cap,
                             ego_exp_geom,
                             1 if exact_mode else 0,
@@ -527,8 +656,18 @@ class IDMAgentManager:
                         hit_ego_exp = bool(agent._fast_get_path_to_go_buffer().intersects(ego_exp_geom))
                     if hit_ego_exp:
                         if not ego_lane_resolved:
-                            ego_lane, _ = get_starting_segment(ego_state.agent, self._map_api)
-                            ego_roadblock_id = ego_lane.get_roadblock_id() if ego_lane else None
+                            last_el = self._last_ego_lane
+                            ego_pt = ego_state.center
+                            if (
+                                last_el is not None
+                                and isinstance(last_el, NuPlanLane)
+                                and last_el.contains_point(ego_pt)
+                            ):
+                                ego_roadblock_id = last_el.get_roadblock_id()
+                            else:
+                                ego_lane, _ = get_starting_segment(ego_state.agent, self._map_api)
+                                self._last_ego_lane = ego_lane
+                                ego_roadblock_id = ego_lane.get_roadblock_id() if ego_lane else None
                             ego_lane_resolved = True
                         keep_ego_exp = not self._should_remove_ego_expanded(
                             agent, ego_state, ego_roadblock_id, ego_exp_geom
@@ -536,44 +675,23 @@ class IDMAgentManager:
 
                 can_fast_prop = (
                     not keep_ego_exp
-                    and agent_behavior != AgentBehavior.CAUTIOUS
-                    and type(agent) is IDMAgent
+                    and agent_behavior != _CAUTIOUS
+                    and is_std_agent
                     and "propagate" not in agent.__dict__
-                    and type(agent._policy) is IDMPolicy
+                    and type(agent._policy) is _IDMPolicy
                     and "solve_forward_euler_idm_policy" not in agent._policy.__dict__
                 )
                 if use_cpp_batch and can_fast_prop:
-                    speed_limit = agent._route[-1].speed_limit_mps
-                    if speed_limit is not None and speed_limit > 0.0:
-                        agent._policy._target_velocity = speed_limit
-                    if pre_cap is None:
-                        pre_cap = getattr(path, "_fast_pre_segs_cap", None)
-                        if pre_cap is None or getattr(path, "_fast_pre_segs_hw", None) != q_hw_ag:
-                            if build_pre is not None:
-                                pre_cap = build_pre(path._xy_arr, q_hw_ag)
-                                path._fast_pre_segs_cap = pre_cap
-                                path._fast_pre_segs_hw = q_hw_ag
-                    lazy_tag = getattr(agent, "_fast_lazy_tag", None)
-                    if lazy_tag is None:
-                        lazy_tag = ("idm_agent", agent)
-                        agent._fast_lazy_tag = lazy_tag
-                    item = (
-                        agent_token,
-                        agent,
-                        path._progress_arr,
-                        path._xy_arr,
-                        getattr(path, "_h_raw_arr", path._h_unwrapped_arr),
-                        pre_cap,
-                        lazy_tag,
-                    )
+                    if end_speed_limit is not None and end_speed_limit > 0.0:
+                        agent._policy._target_velocity = end_speed_limit
                     if not stop_lines:
-                        batch_items.append(item)
+                        batch_items.append(cached_item)
                         continue
                     if batch_items:
                         batch_fn(batch_items, self.agents, ego_spd, ego_ra_h, tspan, occ, cpp_mod)
                         batch_items.clear()
                     inactive_stop_line_tokens = self._insert_stop_lines_into_occupancy_map(stop_lines)
-                    batch_fn([item], self.agents, ego_spd, ego_ra_h, tspan, occ, cpp_mod)
+                    batch_fn([cached_item], self.agents, ego_spd, ego_ra_h, tspan, occ, cpp_mod)
                     if inactive_stop_line_tokens:
                         self.agent_occupancy.remove(inactive_stop_line_tokens)
                     continue
@@ -607,6 +725,8 @@ class IDMAgentManager:
                 batch_items.clear()
 
             # Non-C++ / NUPLAN_FAST=0 exact fallback path
+            if ego_exp_geom is None:
+                ego_exp_geom = get_agent_constant_velocity_geometry(ego_state.agent)
             inactive_stop_line_tokens = self._insert_stop_lines_into_occupancy_map(stop_lines)
 
             agent_path = path_to_linestring(agent.get_path_to_go())
@@ -717,20 +837,29 @@ class IDMAgentManager:
             )
         )
 
-    def _filter_agents_out_of_range(self, ego_state: EgoState, radius: float = 100) -> None:
+    def _filter_agents_out_of_range(
+        self,
+        ego_state: EgoState,
+        radius: float = 100,
+        fast_mode: Optional[bool] = None,
+        exact_mode: Optional[bool] = None,
+    ) -> None:
         """
         Filter out agents that are out of range.
         :param ego_state: The ego state used as the center of the given radius
         :param radius: [m] The radius around the ego state
         """
-        if len(self.agents) == 0:
+        if not self.agents:
             return
 
-        if is_fast_enabled():
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if fast_mode:
             ec = ego_state.center
             ex = float(ec.x)
             ey = float(ec.y)
-            exact_mode = is_exact_math_mode()
+            if exact_mode is None:
+                exact_mode = is_exact_math_mode()
             r_tol = (
                 1e-12 * max(float(radius), abs(ex), abs(ey), 1.0)
                 if exact_mode
@@ -778,8 +907,9 @@ class IDMAgentManager:
                     remove_tokens.append(tok)
             if remove_tokens:
                 self.agent_occupancy.remove(remove_tokens)
+                pop_agent = self.agents.pop
                 for tok in remove_tokens:
-                    self.agents.pop(tok)
+                    pop_agent(tok)
             return
 
         agents_list = []

@@ -16,6 +16,7 @@ from nuplan._fast.exact_math import (
     exact_idm_solve,
     exact_polyline_index_project,
     exact_polyline_project_point,
+    exact_within_radius,
 )
 from nuplan._fast.geometry_cpp import get_fast_sim_cpp, get_fast_sim_cpp_geos
 from nuplan._fast.occupancy import fast_square_buffer_linestring, fast_union_pair
@@ -82,10 +83,10 @@ from shapely.ops import unary_union
 
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import (
     AgentBehavior,
+    ModifiedAgent,
     ModifiedSceneObjectMetadata,
 )
 from interplan.planning.utils.agent_utils import (
-    get_agent_constant_velocity_aabb,
     get_agent_constant_velocity_geometry,
 )
 
@@ -208,8 +209,10 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         self, current_input: PlannerInput
     ) -> AbstractTrajectory:
         """Inherited, see superclass."""
+        fast_mode = is_fast_enabled()
+        exact_mode = is_exact_math_mode() if fast_mode else False
 
-        self.update_observations(current_input)
+        self.update_observations(current_input, fast_mode=fast_mode)
 
         # Ego current state
         ego_state, observations = current_input.history.current_state
@@ -219,19 +222,85 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             self._initialized = True
 
         # Create occupancy map
-        occupancy_map, unique_observations = self._construct_occupancy_map(
-            ego_state, observations
-        )
+        if fast_mode:
+            occupancy_map, unique_observations = self._fast_construct_occupancy_map(
+                ego_state, observations, exact_mode
+            )
+        else:
+            occupancy_map, unique_observations = self._construct_occupancy_map(
+                ego_state, observations
+            )
 
         # Traffic light handling
         traffic_light_data = current_input.traffic_light_data
-        self._annotate_occupancy_map(traffic_light_data, occupancy_map)
+        self._annotate_occupancy_map(traffic_light_data, occupancy_map, fast_mode=fast_mode)
 
         return self._get_planned_trajectory(
-            ego_state, occupancy_map, unique_observations
+            ego_state,
+            occupancy_map,
+            unique_observations,
+            fast_mode=fast_mode,
+            exact_mode=exact_mode,
         )
 
-    def update_observations(self, current_input):
+    def _fast_construct_occupancy_map(
+        self,
+        ego_state: EgoState,
+        observation: Any,
+        exact_mode: bool,
+    ) -> Tuple[STRTreeOccupancyMap, UniqueObjects]:
+        """Fast bit-exact radius filter + open-loop box upsert (sound AABB/hypot guard for math_exact)."""
+        ec = ego_state.center
+        ex = float(ec.x)
+        ey = float(ec.y)
+        rad = float(self._occupancy_map_radius)
+        unique_observations: UniqueObjects = {}
+        hypot = math.hypot
+        tracked_objs = observation.tracked_objects.tracked_objects
+        if exact_mode:
+            if rad > 0.0:
+                if math.isinf(rad):
+                    for det in tracked_objs:
+                        dc = det._box._center
+                        if math.isfinite(ex) and math.isfinite(ey) and math.isfinite(dc.x) and math.isfinite(dc.y):
+                            unique_observations[det._metadata.track_token] = det
+                else:
+                    r_scale = max(rad, abs(ex), abs(ey), 1.0)
+                    r_tol = 1e-12 * r_scale
+                    r_lo = rad - r_tol
+                    r_hi = rad + r_tol
+                    for det in tracked_objs:
+                        dc = det._box._center
+                        dx = ex - dc.x
+                        dy = ey - dc.y
+                        if dx > r_hi or dx < -r_hi or dy > r_hi or dy < -r_hi:
+                            continue
+                        d = hypot(dx, dy)
+                        if d < r_lo:
+                            unique_observations[det._metadata.track_token] = det
+                        elif d <= r_hi and exact_within_radius(ex, ey, float(dc.x), float(dc.y), rad):
+                            unique_observations[det._metadata.track_token] = det
+        else:
+            r_tol = 1e-12 * (rad if rad > 1.0 else 1.0)
+            r_hi = rad + r_tol
+            for det in tracked_objs:
+                dc = det._box._center
+                dx = ex - dc.x
+                dy = ey - dc.y
+                if dx > r_hi or dx < -r_hi or dy > r_hi or dy < -r_hi:
+                    continue
+                d = hypot(dx, dy)
+                if abs(d - rad) <= r_tol:
+                    d = float(np.linalg.norm(ego_state.center.array - det.center.array))
+                if d < rad:
+                    unique_observations[det._metadata.track_token] = det
+        occ = STRTreeOccupancyMap({})
+        kept = [det for det in unique_observations.values() if det._metadata.track_token is not None]
+        if kept:
+            occ._fast_upsert_open_loop_boxes(kept, get_fast_sim_cpp_geos())
+        return occ, unique_observations
+
+    def update_observations(self, current_input, fast_mode: Optional[bool] = None):
         """
         Takes the vehicles in the observation of current_input and change:
             * The metadata of the vehicles so that it has the current timestamp
@@ -247,12 +316,91 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         current_states = observations.tracked_objects.tracked_objects
         previous_states = previous_observations.tracked_objects.tracked_objects
 
-        prev_by_token: Dict[str, Any] = {}
-        for past in previous_states:
-            prev_by_token.setdefault(past.track_token, past)
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+
         ego_tp = TimePoint(ego_state.time_us)
         prev_ego_tp = TimePoint(previous_ego_state.time_us)
-        dynamic_types = (TrackedObjectType.VEHICLE, TrackedObjectType.PEDESTRIAN)
+        _VEH = TrackedObjectType.VEHICLE
+        _PED = TrackedObjectType.PEDESTRIAN
+
+        if fast_mode:
+            prev_by_token: Dict[str, Any] = {}
+            for past in previous_states:
+                ptok = past._metadata.track_token
+                if ptok not in prev_by_token:
+                    prev_by_token[ptok] = past
+
+            _new = object.__new__
+            _obj_setattr = object.__setattr__
+            _Meta = ModifiedSceneObjectMetadata
+            _WP = Waypoint
+            _PT = PredictedTrajectory
+            _Agent = Agent
+            _ModAgent = ModifiedAgent
+            _DEF_BEH = AgentBehavior.DEFAULT
+            _get_prev = prev_by_token.get
+
+            for current_state in current_states:
+                otype = current_state._tracked_object_type
+                if otype is not _VEH and otype is not _PED:
+                    continue
+                previous_state = _get_prev(current_state._metadata.track_token)
+                if previous_state is None:
+                    previous_state = current_state
+
+                t_cur = type(current_state)
+                t_prev = type(previous_state)
+                if (t_cur is _Agent or t_cur is _ModAgent or isinstance(current_state, _Agent)) and (
+                    t_prev is _Agent or t_prev is _ModAgent or isinstance(previous_state, _Agent)
+                ):
+                    prev_md = previous_state._metadata
+                    md = _new(_Meta)
+                    _obj_setattr(
+                        md,
+                        "__dict__",
+                        {
+                            "timestamp_us": ego_tp,
+                            "token": prev_md.token,
+                            "track_id": prev_md.track_id,
+                            "track_token": prev_md.track_token,
+                            "category_name": prev_md.category_name,
+                            "behavior": prev_md.behavior if type(prev_md) is _Meta else _DEF_BEH,
+                        },
+                    )
+                    wp0 = _new(_WP)
+                    wp0._time_point = prev_ego_tp
+                    wp0._oriented_box = previous_state._box
+                    wp0._velocity = previous_state._velocity
+                    wp1 = _new(_WP)
+                    wp1._time_point = current_state._initial_time_stamp
+                    wp1._oriented_box = current_state._box
+                    wp1._velocity = current_state._velocity
+                    pt = _new(_PT)
+                    pt.probability = 1
+                    pt.waypoints = [wp0, wp1]
+                    current_state._past_trajectory = pt
+                    current_state._metadata = md
+                    continue
+
+                metadata = _Meta.from_scene_object_metadata(
+                    previous_state.metadata, timestamp=ego_tp
+                )
+                past_trajectory = _PT(
+                    1,
+                    [
+                        _WP(prev_ego_tp, previous_state.box, previous_state.velocity),
+                        _WP(current_state._initial_time_stamp, current_state.box, current_state.velocity),
+                    ],
+                )
+                current_state.past_trajectory = past_trajectory
+                current_state._metadata = metadata
+            return
+
+        prev_by_token = {}
+        for past in previous_states:
+            prev_by_token.setdefault(past.track_token, past)
+        dynamic_types = (_VEH, _PED)
 
         for current_state in current_states:
             if current_state.tracked_object_type not in dynamic_types:
@@ -260,35 +408,6 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             previous_state = prev_by_token.get(current_state.track_token)
             if previous_state is None:
                 previous_state = current_state
-
-            if is_fast_enabled() and isinstance(current_state, Agent) and isinstance(previous_state, Agent):
-                prev_md = previous_state._metadata
-                md = object.__new__(ModifiedSceneObjectMetadata)
-                md_d = md.__dict__
-                md_d["timestamp_us"] = ego_tp
-                md_d["token"] = prev_md.token
-                md_d["track_id"] = prev_md.track_id
-                md_d["track_token"] = prev_md.track_token
-                md_d["category_name"] = prev_md.category_name
-                md_d["behavior"] = (
-                    prev_md.behavior
-                    if isinstance(prev_md, ModifiedSceneObjectMetadata)
-                    else AgentBehavior.DEFAULT
-                )
-                wp0 = object.__new__(Waypoint)
-                wp0._time_point = prev_ego_tp
-                wp0._oriented_box = previous_state._box
-                wp0._velocity = previous_state._velocity
-                wp1 = object.__new__(Waypoint)
-                wp1._time_point = current_state._initial_time_stamp
-                wp1._oriented_box = current_state._box
-                wp1._velocity = current_state._velocity
-                pt = object.__new__(PredictedTrajectory)
-                pt.probability = 1
-                pt.waypoints = [wp0, wp1]
-                current_state._past_trajectory = pt
-                current_state._metadata = md
-                continue
 
             metadata = ModifiedSceneObjectMetadata.from_scene_object_metadata(
                 previous_state.metadata, timestamp=ego_tp
@@ -460,7 +579,9 @@ class IDMMobilPlanner(AbstractIDMPlanner):
 
         return True
 
-    def _get_starting_edge(self, ego_state: EgoState) -> LaneGraphEdgeMapObject:
+    def _get_starting_edge(
+        self, ego_state: EgoState, fast_mode: Optional[bool] = None
+    ) -> LaneGraphEdgeMapObject:
         """
         Get the starting edge based on ego state. If a lane graph object does not contain the ego state then
         the closest one is taken instead.
@@ -478,7 +599,9 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         closest_distance = math.inf
         ego_center = ego_state.center
 
-        if is_fast_enabled():
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if fast_mode:
             last = self._last_starting_edge
             if last is not None and last.contains_point(ego_center):
                 return last
@@ -617,6 +740,8 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         ego_state: EgoState,
         occupancy_map: OccupancyMap,
         unique_observations: UniqueObjects,
+        fast_mode: Optional[bool] = None,
+        exact_mode: Optional[bool] = None,
     ) -> InterpolatedTrajectory:
         """
         Plan a trajectory w.r.t. the occupancy map.
@@ -629,9 +754,17 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             self._ego_path_linestring
         ), "_ego_path_linestring has not yet been initialized. Please call the initialize() function first!"
 
-        fast_mode = is_fast_enabled()
-        exact_mode = is_exact_math_mode() if fast_mode else False
-        self._ensure_ego_path_for_current_mode()
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if exact_mode is None:
+            exact_mode = is_exact_math_mode() if fast_mode else False
+        mkey = (fast_mode, exact_mode)
+        if self._ego_discrete_path is not None:
+            cached_ep = self._ego_path_by_mode.get(mkey)
+            if cached_ep is None:
+                cached_ep = create_path_from_se2(self._ego_discrete_path)
+                self._ego_path_by_mode[mkey] = cached_ep
+            self._ego_path = cached_ep
         self._step_follower_cache = None
 
         # Extract ego IDM state
@@ -651,7 +784,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         planned_trajectory: List[EgoState] = [projected_ego_state]
         lane_change_initialized = False
 
-        current_lane = self._get_starting_edge(ego_state)
+        current_lane = self._get_starting_edge(ego_state, fast_mode=fast_mode)
 
         if fast_mode:
             cur_parent_id, cur_interior_ids, cur_num_interior, adjacent_lanes, cur_lane_idx = self._get_lane_meta(
@@ -731,6 +864,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             assert adjacent_lanes[0] or adjacent_lanes[1], "Did not find starting edge"
 
         is_lane_change_happening_cached: Optional[bool] = None
+        incentive_criterion: Optional[List[float]] = None
         for right_bool, adjacent_lane in enumerate(
             adjacent_lanes
         ):  # Right bool: 0-> Left / 1-> Right
@@ -779,7 +913,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 and not is_lane_change_happening
                 and does_adjacent_lane_leads_to_route
             ):
-                if "incentive_criterion" not in locals():
+                if incentive_criterion is None:
                     # Initializations -------------------------------------------------------------
                     incentive_criterion = [
                         -1000,
@@ -794,6 +928,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                         leading_agent_cur,
                         self._planned_trajectory_sample_interval,
                         exact_mode=exact_mode,
+                        fast_mode=fast_mode,
                     )
                     ac = (
                         new_vel_ac - ego_idm_state.velocity
@@ -813,7 +948,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     leading_agent = copy(leading_agent_cur)
                     # Get follower agent of ego vehicle
                     follower_idm_state, follower_state = self._get_follower_agent(
-                        ego_state, occupancy_map, unique_observations
+                        ego_state, occupancy_map, unique_observations, fast_mode=fast_mode, exact_mode=exact_mode
                     )
 
                     if follower_state:
@@ -825,6 +960,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                             leading_agent,
                             self._planned_trajectory_sample_interval,
                             exact_mode=exact_mode,
+                            fast_mode=fast_mode,
                         )
 
                         ao_tilde = (
@@ -882,6 +1018,8 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     occupancy_map,
                     unique_observations,
                     adjacent_lane,
+                    fast_mode=fast_mode,
+                    exact_mode=exact_mode,
                 )
 
                 # If ego agent is coliding if it changes now, then automatically incentive criterion = 0
@@ -902,6 +1040,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                         leading_adjacent_agent,
                         self._planned_trajectory_sample_interval,
                         exact_mode=exact_mode,
+                        fast_mode=fast_mode,
                     )
 
                 ac_tilde[right_bool] = (
@@ -916,6 +1055,8 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     ego_state_in_adjacent[right_bool],
                     occupancy_map,
                     unique_observations,
+                    fast_mode=fast_mode,
+                    exact_mode=exact_mode,
                 )
                 if follower_idm_state:
                     # State of follower in left lane if ego vehicle change lanes
@@ -926,6 +1067,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                         ),
                         self._planned_trajectory_sample_interval,
                         exact_mode=exact_mode,
+                        fast_mode=fast_mode,
                     )
 
                     an_tilde[right_bool] = (
@@ -953,7 +1095,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             elif does_adjacent_lane_leads_to_route:
                 self.false_vehicle = False
 
-        if "incentive_criterion" in locals():
+        if incentive_criterion is not None:
             max_incentive_criterion = max(
                 enumerate(incentive_criterion), key=lambda x: x[1]
             )
@@ -1038,10 +1180,13 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         lead_agent: IDMLeadAgentState,
         dt: float,
         exact_mode: bool = False,
+        fast_mode: Optional[bool] = None,
     ) -> float:
         """Dual-mode single-step IDM velocity evaluation (exact ODE in math_exact, Euler in algo_exact)."""
         pol = self._policy
-        if is_fast_enabled() and type(pol) is IDMPolicy and "solve_forward_euler_idm_policy" not in pol.__dict__:
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if fast_mode and type(pol) is IDMPolicy and "solve_forward_euler_idm_policy" not in pol.__dict__:
             if exact_mode:
                 _dp, nv = exact_idm_solve(
                     0.0,
@@ -1159,7 +1304,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 centers,
                 pre_cap,
                 self._ego_token,
-                fidx._exact_cache_cap,
+                fidx.get_exact_cache_cap(cpp_mod),
             )
             return build_lazy_rollout_trajectory(
                 InterpolatedTrajectory,
@@ -1275,13 +1420,18 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         return desired_ego_state_in_adjacent
 
     def _get_ego_path_in_adjacent_lane(
-        self, lane: LaneGraphEdgeMapObject, ego_idm_state: IDMAgentState
+        self,
+        lane: LaneGraphEdgeMapObject,
+        ego_idm_state: IDMAgentState,
+        mkey: Optional[Tuple[bool, bool]] = None,
     ) -> InterpolatedPath:
         """
         Do a graph search to return an ego path beginning from adjacent lane (cached per lane.id and mode).
         :return: An interpolated path representing the ego's path.
         """
-        cache_key = (lane.id, *self._mode_key())
+        if mkey is None:
+            mkey = self._mode_key()
+        cache_key = (lane.id, mkey[0], mkey[1])
         cached = self._adj_lane_path_cache.get(cache_key)
         if cached is not None:
             adj_path, incoming_len = cached
@@ -1301,9 +1451,12 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         for lane_in_route in route_plan:
             discrete_adjacent_ego_path.extend(lane_in_route.baseline_path.discrete_path)
         incoming_len = float(incoming.baseline_path.length)
-        adj_path = InterpolatedPath(
-            convert_se2_path_to_progress_path(discrete_adjacent_ego_path)
-        )
+        if mkey[0]:
+            adj_path = create_path_from_se2(discrete_adjacent_ego_path)
+        else:
+            adj_path = InterpolatedPath(
+                convert_se2_path_to_progress_path(discrete_adjacent_ego_path)
+            )
         self._adj_lane_path_cache[cache_key] = (adj_path, incoming_len)
         # Adjacent ego path starts from previous lane so its length has to be added to ego idm state
         ego_idm_state.progress += incoming_len
@@ -1358,6 +1511,8 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         occupancy_map: OccupancyMap,
         unique_observations: UniqueObjects,
         lane: LaneGraphEdgeMapObject,
+        fast_mode: Optional[bool] = None,
+        exact_mode: Optional[bool] = None,
     ) -> IDMLeadAgentState:
         """
         Get the most suitable leading object based on the occupancy map.
@@ -1367,14 +1522,19 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         :param unique_observations: A mapping between the object token and the object itself.
         """
         ego_idm_state = copy(ego_idm_state)
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if exact_mode is None:
+            exact_mode = is_exact_math_mode() if fast_mode else False
 
-        adjacent_ego_path = self._get_ego_path_in_adjacent_lane(lane, ego_idm_state)
+        adjacent_ego_path = self._get_ego_path_in_adjacent_lane(
+            lane, ego_idm_state, mkey=(fast_mode, exact_mode)
+        )
         if (
-            is_fast_enabled()
+            fast_mode
             and isinstance(occupancy_map, STRTreeOccupancyMap)
             and getattr(adjacent_ego_path, "_fast_enabled", False)
         ):
-            exact_mode = is_exact_math_mode()
             cpp_mod = get_fast_sim_cpp() if exact_mode else get_fast_sim_cpp_geos()
             if cpp_mod is not None or exact_mode:
                 lo = adjacent_ego_path._start_progress  # type: ignore[attr-defined]
@@ -1463,33 +1623,93 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         ego_state: EgoState,
         occupancy_map: OccupancyMap,
         unique_observations: UniqueObjects,
+        fast_mode: Optional[bool] = None,
+        exact_mode: Optional[bool] = None,
     ) -> Tuple[IDMLeadAgentState, Agent]:
         """
         Get the nearest following agent whose constant-velocity swept corridor intersects ego's footprint.
         """
-        if is_fast_enabled():
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if fast_mode:
+            if exact_mode is None:
+                exact_mode = is_exact_math_mode()
             obs_key = id(unique_observations)
-            mkey = self._mode_key()
+            mkey = (fast_mode, exact_mode)
             cached = self._step_follower_cache
             if cached is None or cached[0] != obs_key or cached[1] != mkey:
                 entries: List[Tuple[str, Agent, float, float, float, float]] = []
+                _Agent = Agent
+                _ModAgent = ModifiedAgent
+                _cos = math.cos
+                _sin = math.sin
+                _sqrt2 = 1.4142135623730951
                 for obj_id, obs in unique_observations.items():
-                    if isinstance(obs, Agent) and obj_id != "false_vehicle":
-                        x0, y0, x1, y1 = get_agent_constant_velocity_aabb(obs)
-                        entries.append((obs.track_token, obs, x0, y0, x1, y1))
+                    if obj_id == "false_vehicle":
+                        continue
+                    t_obs = type(obs)
+                    if t_obs is _Agent or t_obs is _ModAgent or isinstance(obs, _Agent):
+                        box = obs._box
+                        center = box._center
+                        cx = float(center.x)
+                        cy = float(center.y)
+                        h = float(center.heading)
+                        hl = float(box._length) * 0.5
+                        ch = _cos(h)
+                        sh = _sin(h)
+                        bx = cx - hl * ch
+                        by = cy - hl * sh
+                        fx0 = cx + hl * ch
+                        fy0 = cy + hl * sh
+                        vel = obs._velocity
+                        vx = float(vel._x)
+                        vy = float(vel._y)
+                        fx1 = fx0 + 3.0 * (ch * vx - sh * vy)
+                        fy1 = fy0 + 3.0 * (sh * vx + ch * vy)
+                        pad = float(box._width) * 0.5 * _sqrt2 + 1e-9
+                        x0 = (bx if bx < fx0 else fx0)
+                        if fx1 < x0:
+                            x0 = fx1
+                        x1 = (bx if bx > fx0 else fx0)
+                        if fx1 > x1:
+                            x1 = fx1
+                        y0 = (by if by < fy0 else fy0)
+                        if fy1 < y0:
+                            y0 = fy1
+                        y1 = (by if by > fy0 else fy0)
+                        if fy1 > y1:
+                            y1 = fy1
+                        entries.append((obs._metadata.track_token, obs, x0 - pad, y0 - pad, x1 + pad, y1 + pad))
                 geom_cache: Dict[str, Polygon] = {}
                 self._step_follower_cache = (obs_key, mkey, entries, geom_cache)
             else:
                 entries, geom_cache = cached[2], cached[3]
 
-            exact_mode = mkey[1]
-            ego_geom = ego_state.car_footprint.geometry
-            ex0, ey0, ex1, ey1 = ego_geom.bounds
+            # Tight O(1) AABB of ego footprint without materializing Shapely Polygon unless overlapped
+            ego_fp = ego_state.car_footprint
+            ec = ego_fp._center
+            ecx = float(ec.x)
+            ecy = float(ec.y)
+            eh = float(ec.heading)
+            ech = abs(math.cos(eh))
+            esh = abs(math.sin(eh))
+            ehl = 0.5 * abs(float(ego_fp._length))
+            ehw = 0.5 * abs(float(ego_fp._width))
+            eex = ech * ehl + esh * ehw + 1e-9
+            eey = esh * ehl + ech * ehw + 1e-9
+            ex0 = ecx - eex
+            ey0 = ecy - eey
+            ex1 = ecx + eex
+            ey1 = ecy + eey
+
+            ego_geom: Optional[Polygon] = None
             nearest_id: Optional[str] = None
             nearest_dist = math.inf
             for tok, obs, x0, y0, x1, y1 in entries:
                 if x1 < ex0 or x0 > ex1 or y1 < ey0 or y0 > ey1:
                     continue
+                if ego_geom is None:
+                    ego_geom = ego_fp.geometry
                 cv_geom = geom_cache.get(tok)
                 if cv_geom is None:
                     cv_geom = get_agent_constant_velocity_geometry(obs)
@@ -1504,7 +1724,11 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             if nearest_id is not None:
                 return [
                     self._get_follower_idm_agent(
-                        ego_state, unique_observations[nearest_id], nearest_dist
+                        ego_state,
+                        unique_observations[nearest_id],
+                        nearest_dist,
+                        fast_mode=fast_mode,
+                        exact_mode=exact_mode,
                     ),
                     unique_observations[nearest_id],
                 ]
@@ -1553,7 +1777,12 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             return None, None
 
     def _get_follower_idm_agent(
-        self, ego_state: EgoState, agent: SceneObject, relative_distance: float
+        self,
+        ego_state: EgoState,
+        agent: SceneObject,
+        relative_distance: float,
+        fast_mode: Optional[bool] = None,
+        exact_mode: Optional[bool] = None,
     ) -> IDMLeadAgentState:
         """
         Returns a follower IDM agent state that represents another static and dynamic agent.
@@ -1562,10 +1791,14 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         :return: A IDM lead agents state
         """
         if isinstance(agent, Agent):
+            if fast_mode is None:
+                fast_mode = is_fast_enabled()
+            if exact_mode is None:
+                exact_mode = is_exact_math_mode() if fast_mode else False
             # Dynamic object
             longitudinal_velocity = agent.velocity.magnitude()
             # Wrap angle to [-pi, pi]
-            if is_exact_math_mode():
+            if exact_mode:
                 relative_heading = _angle_diff_exact(
                     float(agent.center.heading), float(ego_state.center.heading)
                 )
@@ -1573,7 +1806,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 relative_heading = principal_value(
                     agent.center.heading - ego_state.center.heading
                 )
-            if is_fast_enabled():
+            if fast_mode:
                 projected_velocity = float(math.cos(relative_heading) * longitudinal_velocity + 0.0)
             else:
                 projected_velocity = transform(
@@ -1730,6 +1963,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         self,
         traffic_light_data: List[TrafficLightStatusData],
         occupancy_map: OccupancyMap,
+        fast_mode: Optional[bool] = None,
     ) -> None:
         """
         Add red light lane connectors on the route plan to the occupancy map. Note: the function works inline, hence,
@@ -1745,7 +1979,9 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         ), "_candidate_lane_edge_ids has not yet been initialized. Please call the initialize() function first!"
         if not traffic_light_data:
             return
-        if is_fast_enabled():
+        if fast_mode is None:
+            fast_mode = is_fast_enabled()
+        if fast_mode:
             inserted_non_route: List[Tuple[str, Tuple[str, ...]]] = []
             inserted_any = False
             for data in traffic_light_data:

@@ -83,7 +83,7 @@ class LaneChangesToGoalStatistics(MetricBase):
         expert_simplified_route = [
             element[0] for element in get_route_simplified(expert_route)
         ]
-        expert_simplified_route_lane_ids = [lane.id for lane in expert_simplified_route]
+        expert_simplified_route_lane_ids = {lane.id for lane in expert_simplified_route}
         expert_simplified_route_roadblock_ids = [
             lane.get_roadblock_id() for lane in expert_simplified_route
         ]
@@ -112,10 +112,11 @@ class LaneChangesToGoalStatistics(MetricBase):
             ego_simplified_route_roadblock_ids[-1]
             != expert_simplified_route_roadblock_ids[-1]
         ):
+            ego_rb_id_set = set(ego_simplified_route_roadblock_ids)
             for index, id in list(enumerate(expert_simplified_route_roadblock_ids))[
                 ::-1
             ]:
-                if id in ego_simplified_route_roadblock_ids:
+                if id in ego_rb_id_set:
                     # Last_expert_lane in roadblock droven by ego
                     last_expert_lane = expert_simplified_route[index]
                     # Find last ego lane on route

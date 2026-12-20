@@ -296,6 +296,30 @@ class Simulation:
             )
         return self._history_buffer
 
+    def _project_expert_xy(
+        self,
+        px: float,
+        py: float,
+        exact_mode: bool,
+        cap: Any,
+        expert_xy: np.ndarray,
+    ) -> float:
+        if exact_mode:
+            if cap is not None:
+                res = exact_polyline_index_project(cap, px, py)
+                if res is not None:
+                    return res
+            return exact_polyline_project_point(expert_xy, px, py)
+        if cap is not None:
+            res = algo_polyline_index_project(cap, px, py)
+            if res is not None:
+                return res
+        ls = self._cached_expert_linestring
+        if ls is None:
+            ls = LineString(expert_xy)
+            self._cached_expert_linestring = ls
+        return float(ls.project(Point(px, py)))
+
     def goal_reached(self, ego_state: EgoState) -> bool:
         if not is_fast_enabled():
             expert_trajectory = LineString(self._scenario.modified_expert_trajectory)
@@ -311,11 +335,28 @@ class Simulation:
         # O(1) cache signature: modified_expert_trajectory is immutable per scenario in standard
         # ModifiedNuPlanScenario runs; sampling (len, first, mid, last) avoids O(N) per-step checks
         # while catching replacements, reversals, and length changes (reset() clears all caches).
-        traj_sig = (n_pts, _extract_xy(raw_traj[0]), _extract_xy(raw_traj[n_pts // 2]), _extract_xy(raw_traj[-1]))
+        p0 = raw_traj[0]
+        pm = raw_traj[n_pts >> 1]
+        pe = raw_traj[-1]
+        traj_sig = (
+            n_pts,
+            (float(p0.x), float(p0.y)) if hasattr(p0, "x") else (float(p0[0]), float(p0[1])),
+            (float(pm.x), float(pm.y)) if hasattr(pm, "x") else (float(pm[0]), float(pm[1])),
+            (float(pe.x), float(pe.y)) if hasattr(pe, "x") else (float(pe[0]), float(pe[1])),
+        )
+        if not hasattr(self, "_cached_expert_xy"):
+            self._cached_expert_traj_ref = None
+            self._cached_expert_traj_sig = None
+            self._cached_expert_linestring = None
+            self._cached_expert_xy = None
+            self._cached_expert_exact_cap = None
+            self._cached_expert_algo_cap = None
+            self._cached_goal_progress = {}
+        expert_xy = self._cached_expert_xy
         if (
-            getattr(self, "_cached_expert_xy", None) is None
-            or getattr(self, "_cached_expert_traj_ref", None) is not raw_traj
-            or getattr(self, "_cached_expert_traj_sig", None) != traj_sig
+            expert_xy is None
+            or self._cached_expert_traj_ref is not raw_traj
+            or self._cached_expert_traj_sig != traj_sig
         ):
             coords_xy = [_extract_xy(p) for p in raw_traj]
             self._cached_expert_traj_ref = raw_traj
@@ -323,54 +364,49 @@ class Simulation:
             self._cached_expert_linestring = None
             self._cached_expert_exact_cap = None
             self._cached_expert_algo_cap = None
-            self._cached_expert_xy = (
+            expert_xy = (
                 np.ascontiguousarray(coords_xy, dtype=np.float64)
                 if coords_xy
                 else np.empty((0, 2), dtype=np.float64)
             )
+            self._cached_expert_xy = expert_xy
             self._cached_goal_progress.clear()
 
         exact_mode = is_exact_math_mode()
         cpp_enabled = is_fast_cpp_enabled()
-        expert_xy = self._cached_expert_xy
         cap = None
         if cpp_enabled:
             if exact_mode:
-                cap = getattr(self, "_cached_expert_exact_cap", None)
+                cap = self._cached_expert_exact_cap
                 if cap is None and expert_xy.shape[0] >= 2:
                     cap = build_exact_polyline_index(expert_xy)
                     self._cached_expert_exact_cap = cap
             else:
-                cap = getattr(self, "_cached_expert_algo_cap", None)
+                cap = self._cached_expert_algo_cap
                 if cap is None and expert_xy.shape[0] >= 2:
                     cap = build_algo_polyline_index(expert_xy)
                     self._cached_expert_algo_cap = cap
 
-        def _project(px: float, py: float) -> float:
-            if exact_mode:
-                if cap is not None:
-                    res = exact_polyline_index_project(cap, px, py)
-                    if res is not None:
-                        return res
-                return exact_polyline_project_point(expert_xy, px, py)
-            if cap is not None:
-                res = algo_polyline_index_project(cap, px, py)
-                if res is not None:
-                    return res
-            ls = getattr(self, "_cached_expert_linestring", None)
-            if ls is None:
-                ls = LineString(expert_xy)
-                self._cached_expert_linestring = ls
-            return float(ls.project(Point(px, py)))
-
         goal = self._scenario.get_mission_goal()
-        gx, gy = _extract_xy(goal)
+        gx = float(goal.x) if hasattr(goal, "x") else float(goal[0])
+        gy = float(goal.y) if hasattr(goal, "y") else float(goal[1])
         goal_key = (exact_mode, cpp_enabled, gx, gy)
         goal_prog = self._cached_goal_progress.get(goal_key)
         if goal_prog is None:
-            goal_prog = _project(gx, gy)
+            goal_prog = self._project_expert_xy(gx, gy, exact_mode, cap, expert_xy)
             self._cached_goal_progress[goal_key] = goal_prog
 
         ec = ego_state.center
-        ego_prog = _project(float(ec.x), float(ec.y))
-        return bool(ego_prog > goal_prog - 0.1)
+        ex = float(ec.x)
+        ey = float(ec.y)
+        if cap is not None:
+            ego_prog = (
+                exact_polyline_index_project(cap, ex, ey)
+                if exact_mode
+                else algo_polyline_index_project(cap, ex, ey)
+            )
+            if ego_prog is None:
+                ego_prog = self._project_expert_xy(ex, ey, exact_mode, None, expert_xy)
+        else:
+            ego_prog = self._project_expert_xy(ex, ey, exact_mode, None, expert_xy)
+        return ego_prog > goal_prog - 0.1

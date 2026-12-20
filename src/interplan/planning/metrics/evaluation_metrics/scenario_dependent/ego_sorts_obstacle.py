@@ -2,7 +2,7 @@ import math
 from typing import List, Optional
 
 import numpy as np
-from nuplan._fast.config import is_exact_math_mode
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.exact_math import (
     build_exact_polyline_index,
     exact_polyline_index_project,
@@ -19,7 +19,7 @@ from nuplan.planning.metrics.metric_result import MetricStatistics, MetricStatis
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
 from nuplan.planning.simulation.history.simulation_history import SimulationHistory
 from nuplan.planning.simulation.observation.idm.utils import path_to_linestring
-from shapely import Point
+from shapely import LineString, Point
 
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import AgentBehavior, ModifiedAgent
 
@@ -88,7 +88,10 @@ class EgoSortsObstacleStatistics(MetricBase):
             ego_expert_linestring = None
         else:
             expert_xy = None
-            ego_expert_linestring = path_to_linestring([state.waypoint for state in expert_states])
+            if is_fast_enabled():
+                ego_expert_linestring = LineString([(state.center.x, state.center.y) for state in expert_states])
+            else:
+                ego_expert_linestring = path_to_linestring([state.waypoint for state in expert_states])
             expert_len = ego_expert_linestring.length
 
         # Get Obstacles

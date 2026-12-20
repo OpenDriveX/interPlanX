@@ -3,7 +3,8 @@ import warnings
 from typing import List, Tuple
 
 import numpy as np
-from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
+from nuplan._fast.geometry_cpp import get_fast_sim_cpp_geos
 from nuplan._fast.occupancy import (
     fast_flat_buffer_linestring,
     fast_square_buffer_linestring,
@@ -53,8 +54,13 @@ def _constant_velocity_endpoints(agent: Agent, seconds: float = 3.0) -> Tuple[fl
     rvy = sin_h * vx + cos_h * vy
 
     # Match np.arange(0, seconds + 0.1, 0.1)[-1]
-    n_steps = int(math.ceil((seconds + 0.1) / 0.1)) - 1
-    t_end = n_steps * 0.1 if n_steps > 0 else 0.0
+    if seconds == 3.0:
+        t_end = 3.0
+    elif seconds == 2.0:
+        t_end = 2.0
+    else:
+        n_steps = int(math.ceil((seconds + 0.1) / 0.1)) - 1
+        t_end = n_steps * 0.1 if n_steps > 0 else 0.0
     fx1 = fx0 + t_end * rvx
     fy1 = fy0 + t_end * rvy
     return bx, by, fx0, fy0, fx1, fy1
@@ -132,35 +138,78 @@ def get_agent_constant_velocity_path(agent: Agent, seconds: float = 3) -> List[P
     hl = float(box._length) * 0.5
     cos_h = math.cos(h)
     sin_h = math.sin(h)
+    hl_cos_h = hl * cos_h
+    hl_sin_h = hl * sin_h
     vel = agent._velocity
     vx = float(vel._x)
     vy = float(vel._y)
-    rvx = cos_h * vx - sin_h * vy
-    rvy = sin_h * vx + cos_h * vy
+    # Match upstream rotate_angle(StateSE2(vx, vy, h), -h)
+    cos_mh = math.cos(-h)
+    sin_mh = math.sin(-h)
+    rvx = vx * cos_mh + vy * sin_mh
+    rvy = vx * (-sin_mh) + vy * cos_mh
 
-    fx0 = cx + hl * cos_h
-    fy0 = cy + hl * sin_h
-    step_d = math.hypot(0.1 * rvx, 0.1 * rvy)
-    times = np.arange(0.0, seconds + 0.1, 0.1)
+    times = np.arange(0, seconds + 0.1, 0.1)
+    n_t = len(times)
+    xs = np.empty(n_t + 2, dtype=np.float64)
+    ys = np.empty(n_t + 2, dtype=np.float64)
+    xs[0] = cx + hl * math.cos(h + math.pi)
+    ys[0] = cy + hl * math.sin(h + math.pi)
+    xs[1] = cx
+    ys[1] = cy
+    xs[2:] = (cx + times * rvx) + hl_cos_h
+    ys[2:] = (cy + times * rvy) + hl_sin_h
 
-    res: List[ProgressStateSE2] = [
-        ProgressStateSE2(cx - hl * cos_h, cy - hl * sin_h, h, 0.0),
-        ProgressStateSE2(cx, cy, h, hl),
+    if is_exact_math_mode():
+        se2_path = [StateSE2(float(x), float(y), h) for x, y in zip(xs.tolist(), ys.tolist())]
+        return convert_se2_path_to_progress_path(se2_path)
+
+    dx = np.diff(xs)
+    dy = np.diff(ys)
+    seg_d = np.sqrt(dx * dx + dy * dy)
+    progs = np.empty(n_t + 2, dtype=np.float64)
+    progs[0] = 0.0
+    np.cumsum(seg_d, out=progs[1:])
+    return [
+        ProgressStateSE2(x, y, h, p)
+        for x, y, p in zip(xs.tolist(), ys.tolist(), progs.tolist())
     ]
-    prog = 2.0 * hl
-    for idx in range(len(times)):
-        t = float(times[idx])
-        if idx > 0:
-            prog += step_d
-        res.append(ProgressStateSE2(fx0 + t * rvx, fy0 + t * rvy, h, prog))
-    return res
 
 
 def get_agent_constant_velocity_flat_buffer(agent: Agent, seconds: float = 2.0) -> Polygon:
     """Fast flat-capped buffer of the agent's constant-velocity polyline (used by ``AgentsModifier``)."""
     if is_fast_enabled():
-        pts = get_agent_constant_velocity_vertices(agent, seconds)
-        return fast_flat_buffer_linestring(pts, float(agent._box._width) * 0.5)
+        vel = agent._velocity
+        vy = float(vel._y)
+        vx = float(vel._x)
+        if vy == 0.0 and vx >= 0.0:
+            box = agent._box
+            w = float(box._width)
+            length = float(box._length)
+            if w > 0.0 and length > 0.0:
+                cpp = get_fast_sim_cpp_geos()
+                box_poly = getattr(cpp, "geos_box_polygon", None) if cpp is not None else None
+                if box_poly is not None:
+                    center = box._center
+                    cx = float(center.x)
+                    cy = float(center.y)
+                    h = float(center.heading)
+                    hl = length * 0.5
+                    if seconds == 2.0:
+                        t_end = 2.0
+                    elif seconds == 3.0:
+                        t_end = 3.0
+                    else:
+                        n_steps = int(math.ceil((seconds + 0.1) / 0.1)) - 1
+                        t_end = n_steps * 0.1 if n_steps > 0 else 0.0
+                    s_max = hl + t_end * vx
+                    rect_l = s_max + hl
+                    if rect_l > 0.0 and math.isfinite(rect_l):
+                        mid = 0.5 * (s_max - hl)
+                        return box_poly(cx + mid * math.cos(h), cy + mid * math.sin(h), h, w, rect_l)
+        if vx >= 0.0:
+            pts = get_agent_constant_velocity_vertices(agent, seconds)
+            return fast_flat_buffer_linestring(pts, float(agent._box._width) * 0.5)
     return path_to_linestring(get_agent_constant_velocity_path(agent, seconds)).buffer(
         (agent.box.width / 2), cap_style=CAP_STYLE.flat
     )
@@ -172,9 +221,38 @@ def get_agent_constant_velocity_geometry(agent: Agent, seconds: float = 3.0) -> 
     :return: A polygon representing the agent's path.
     """
     if is_fast_enabled():
-        pts = get_agent_constant_velocity_vertices(agent, seconds)
-        expanded_path = fast_square_buffer_linestring(pts, float(agent._box._width) * 0.5)
-        return fast_union_pair(expanded_path, agent._box.geometry)
+        vel = agent._velocity
+        vy = float(vel._y)
+        vx = float(vel._x)
+        if vy == 0.0 and vx >= 0.0:
+            box = agent._box
+            w = float(box._width)
+            length = float(box._length)
+            if w > 0.0 and length > 0.0:
+                cpp = get_fast_sim_cpp_geos()
+                box_poly = getattr(cpp, "geos_box_polygon", None) if cpp is not None else None
+                if box_poly is not None:
+                    center = box._center
+                    cx = float(center.x)
+                    cy = float(center.y)
+                    h = float(center.heading)
+                    hl = length * 0.5
+                    if seconds == 3.0:
+                        t_end = 3.0
+                    elif seconds == 2.0:
+                        t_end = 2.0
+                    else:
+                        n_steps = int(math.ceil((seconds + 0.1) / 0.1)) - 1
+                        t_end = n_steps * 0.1 if n_steps > 0 else 0.0
+                    s_max = hl + t_end * vx
+                    rect_l = s_max + hl + w
+                    if rect_l > 0.0 and math.isfinite(rect_l):
+                        mid = 0.5 * (s_max - hl)
+                        return box_poly(cx + mid * math.cos(h), cy + mid * math.sin(h), h, w, rect_l)
+        if vx >= 0.0:
+            pts = get_agent_constant_velocity_vertices(agent, seconds)
+            expanded_path = fast_square_buffer_linestring(pts, float(agent._box._width) * 0.5)
+            return fast_union_pair(expanded_path, agent._box.geometry)
     path_to_go = get_agent_constant_velocity_path(agent, seconds)
     expanded_path = path_to_linestring(path_to_go).buffer((agent.box.width / 2), cap_style=CAP_STYLE.square)
     return unary_union([expanded_path, agent.box.geometry])

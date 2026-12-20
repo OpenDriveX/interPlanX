@@ -436,3 +436,231 @@ def test_idm_mobil_project_ego_path_nonfinite_and_degenerate_inputs(monkeypatch:
                         assert math.isclose(got_bad, ref_bad, abs_tol=1e-12)
             planner._ego_path = path
             planner._ego_path_linestring = ls
+
+
+def test_agent_utils_constant_velocity_path_zero_ulp_and_obb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fast constant-velocity path is 0-ULP bit-exact vs NUPLAN_FAST=0, and OBB fast paths match GEOS buffer."""
+    from nuplan.common.actor_state.agent import Agent
+
+    from interplan.planning.utils.agent_utils import (
+        get_agent_constant_velocity_flat_buffer,
+        get_agent_constant_velocity_geometry,
+        get_agent_constant_velocity_path,
+    )
+
+    for h in (0.0, 0.35, -1.2, 2.7, math.pi):
+        for vx, vy in ((0.0, 0.0), (4.5, 0.0), (12.0, 0.0), (-3.0, 0.0), (5.0, 1.2)):
+            ag = Agent(
+                TrackedObjectType.VEHICLE,
+                OrientedBox(StateSE2(664123.4, 3997211.7, h), 4.5, 2.0, 1.5),
+                StateVector2D(vx, vy),
+                SceneObjectMetadata(0, "t", 1, "tk"),
+            )
+            monkeypatch.setenv("NUPLAN_FAST", "0")
+            p_ref = get_agent_constant_velocity_path(ag, 3.0)
+            g_ref = get_agent_constant_velocity_geometry(ag, 3.0)
+            f_ref = get_agent_constant_velocity_flat_buffer(ag, 2.0)
+
+            monkeypatch.setenv("NUPLAN_FAST", "1")
+            with math_mode("algo_exact"):
+                p_fast = get_agent_constant_velocity_path(ag, 3.0)
+                g_fast = get_agent_constant_velocity_geometry(ag, 3.0)
+                f_fast = get_agent_constant_velocity_flat_buffer(ag, 2.0)
+
+            assert len(p_ref) == len(p_fast)
+            for a, b in zip(p_ref, p_fast):
+                assert a.x == b.x
+                assert a.y == b.y
+                assert a.heading == b.heading
+                assert a.progress == b.progress
+            assert g_ref.symmetric_difference(g_fast).area < 1e-7
+            assert f_ref.symmetric_difference(f_fast).area < 1e-7
+
+
+def test_idm_agent_plan_route_blocked_cache_unblocks_on_green(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No-op plan_route skip cache must immediately unblock and extend when an outgoing light turns green."""
+    nmap, route_rb_ids, _lanes_by_rb, lc_ids_by_conn, (x_origin, _y_origin, _lane_w, y_curve) = (
+        build_connected_nuplan_map(n_roadblocks=4, n_lanes=2, rb_len=25.0, conn_len=14.0)
+    )
+    vp = get_pacifica_parameters()
+    x_start = x_origin + 15.0
+    ego_states = [make_ego(x_start + k * 0.5, y_curve(x_start + k * 0.5, 0), 0.0, 5.0, k * 100_000, vp) for k in range(10)]
+    goal = StateSE2(x_origin + 120.0, y_curve(x_origin + 120.0, 0), 0.0)
+    ag_x = x_origin + 18.0
+    ag = ModifiedAgent(
+        TrackedObjectType.VEHICLE,
+        OrientedBox(StateSE2(ag_x, y_curve(ag_x, 1), 0.0), 4.5, 2.0, 1.5),
+        StateVector2D(6.0, 0.0),
+        ModifiedSceneObjectMetadata(0, "t0", 1, "trk_green", "vehicle", AgentBehavior.DEFAULT),
+        behavior=AgentBehavior.DEFAULT,
+    )
+    scen = SyntheticScenario(nmap, route_rb_ids, ego_states, TrackedObjects([ag]), goal)
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    with math_mode("algo_exact"):
+        u_ags, occ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.TRAFFIC_CONE])
+        mgr = IDMAgentManager(u_ags, occ, nmap, "DEFAULT")
+        idm_ag = mgr.agents["trk_green"]
+        assert len(idm_ag._route) == 1
+
+        # Step 0 & 1: no green lights -> route cannot extend, blocked cache engages
+        for step in (0, 1):
+            mgr.propagate_agents(
+                ego_states[step], 0.1, step, {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []}, [], 100.0
+            )
+        assert len(idm_ag._route) == 1
+        assert idm_ag._fast_plan_blocked is not None
+
+        # Step 2: outgoing lane connector turns GREEN -> blocked cache must unblock and extend route!
+        mgr.propagate_agents(
+            ego_states[2],
+            0.1,
+            2,
+            {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: [lc_ids_by_conn[0][1]]},
+            [],
+            100.0,
+        )
+        assert len(idm_ag._route) >= 2
+
+
+def test_build_idm_agents_fast_obb_collision_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fast OBB collision prefilter in build_idm_agents matches NUPLAN_FAST=0 on overlapping & stopped vehicles."""
+    nmap, route_rb_ids, _lanes, _lcs, (x_origin, _y_origin, _lane_w, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=6, n_lanes=3, rb_len=50.0, conn_len=16.0
+    )
+    vp = get_pacifica_parameters()
+    x_start = x_origin + 50.0 + 16.0 + 8.0
+    ego_states = [make_ego(x_start, y_curve(x_start, 1), 0.0, 8.0, 0, vp)]
+    goal = StateSE2(x_origin + 300.0, y_curve(x_origin + 300.0, 1), 0.0)
+    # Create normal, overlapping-with-ego, overlapping-with-each-other, and stopped vehicles
+    agents = [
+        ModifiedAgent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 1.0, y_curve(x_start + 1.0, 1), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(5.0, 0.0),
+            ModifiedSceneObjectMetadata(0, "t0", 1, "overlap_ego", "vehicle", AgentBehavior.DEFAULT),
+            behavior=AgentBehavior.DEFAULT,
+        ),
+        ModifiedAgent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 20.0, y_curve(x_start + 20.0, 0), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(6.0, 0.0),
+            ModifiedSceneObjectMetadata(0, "t1", 2, "veh_a", "vehicle", AgentBehavior.DEFAULT),
+            behavior=AgentBehavior.DEFAULT,
+        ),
+        ModifiedAgent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 21.5, y_curve(x_start + 21.5, 0), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(6.0, 0.0),
+            ModifiedSceneObjectMetadata(0, "t2", 3, "veh_a_collide", "vehicle", AgentBehavior.DEFAULT),
+            behavior=AgentBehavior.DEFAULT,
+        ),
+        ModifiedAgent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 21.0, y_curve(x_start + 21.0, 0), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(0.0, 0.0),
+            ModifiedSceneObjectMetadata(0, "t3", 4, "stopped_overlap", "vehicle", AgentBehavior.STOPPED),
+            behavior=AgentBehavior.STOPPED,
+        ),
+        ModifiedAgent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(x_start + 35.0, y_curve(x_start + 35.0, 2), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(7.0, 0.0),
+            ModifiedSceneObjectMetadata(0, "t4", 5, "veh_b", "vehicle", AgentBehavior.DEFAULT),
+            behavior=AgentBehavior.DEFAULT,
+        ),
+    ]
+    scen = SyntheticScenario(nmap, route_rb_ids, ego_states, TrackedObjects(agents), goal)
+
+    monkeypatch.setenv("NUPLAN_FAST", "0")
+    u_ref, _ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.TRAFFIC_CONE])
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    with math_mode("algo_exact"):
+        u_fast, _ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.TRAFFIC_CONE])
+
+    assert list(u_ref.keys()) == list(u_fast.keys()) == ["veh_a", "stopped_overlap", "veh_b"]
+
+
+def test_interplan_aggregator_fast_parquet_bit_exact(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fast block-direct aggregator + pyarrow Parquet write is bit-identical to NUPLAN_FAST=0."""
+    import pandas as pd
+    from nuplan.planning.metrics.metric_dataframe import MetricStatisticsDataFrame
+
+    from interplan.planning.metrics.aggregator.interplan_weighted_average_metric_aggregator import (
+        InterplanWeightedAverageMetricAggregator,
+    )
+
+    rng = np.random.default_rng(99)
+    scen_types = ["overtake_parked_vehicle", "high_traffic_density", "standard_modified_nuplan_scenario"]
+    n = 30
+    metric_dfs = {}
+    for mname in ("ego_progress_along_expert_route", "lane_changes_to_goal", "no_ego_at_fault_collisions", "ego_sorts_stopped_vehicle"):
+        p = tmp_path / f"{mname}.parquet"
+        vals = [None if (mname == "ego_sorts_stopped_vehicle" and i % 3 != 0) else float(v) for i, v in enumerate(rng.uniform(0.2, 1.0, size=n))]
+        pd.DataFrame({
+            "scenario": [f"sc_{i}" for i in range(n)],
+            "log_name": ["log0"] * n,
+            "scenario_type": [scen_types[i % 3] for i in range(n)],
+            "planner_name": ["idm_mobil"] * n,
+            "aggregator_type": ["weighted_average"] * n,
+            "metric_score": vals,
+            "metric_score_unit": ["boolean"] * n,
+        }).to_parquet(p)
+        metric_dfs[mname] = MetricStatisticsDataFrame.load_parquet(p)
+
+    def _run(fast_flag: str, fname: str):
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        agg = InterplanWeightedAverageMetricAggregator(
+            name="agg",
+            metric_weights={"ego_progress_along_expert_route": 5.0, "lane_changes_to_goal": 4.0, "default": 1.0},
+            file_name=fname,
+            aggregator_save_path=tmp_path,
+            multiple_metrics={
+                "default": ["no_ego_at_fault_collisions"],
+                "overtake_parked_vehicle": ["no_ego_at_fault_collisions", "ego_sorts_stopped_vehicle"],
+            },
+            scenario_type_weights={st: 1.0 for st in scen_types},
+        )
+        agg(metric_dfs)
+        return agg.aggregated_metric_dataframe, pd.read_parquet(tmp_path / f"{fname}.parquet")
+
+    df_ref, pq_ref = _run("0", "ref_out")
+    df_fast, pq_fast = _run("1", "fast_out")
+    assert df_ref.equals(df_fast)
+    assert pq_ref.equals(pq_fast)
+
+
+def test_idm_mobil_fast_construct_occupancy_map_boundary_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sound AABB/hypot guard in _fast_construct_occupancy_map matches exact_within_radius at boundary."""
+    from nuplan._fast.idm import fast_idm_construct_occupancy_map
+    from nuplan.common.actor_state.agent import Agent
+    from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+
+    vp = get_pacifica_parameters()
+    ex, ey = 664100.0, 3997200.0
+    ego = make_ego(ex, ey, 0.0, 5.0, 0, vp)
+    rad = 40.0
+    offsets = [
+        (0.0, 0.0),
+        (39.999999999999, 0.0),
+        (40.0, 0.0),
+        (40.000000000001, 0.0),
+        (28.2842712474619, 28.2842712474619),  # ~40.0 diagonal
+        (55.0, 0.0),
+    ]
+    objs = [
+        Agent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(ex + dx, ey + dy, 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(0.0, 0.0),
+            SceneObjectMetadata(0, f"t{i}", i, f"tk_{i}"),
+        )
+        for i, (dx, dy) in enumerate(offsets)
+    ]
+    obs = DetectionsTracks(TrackedObjects(objs))
+    planner = IDMMobilPlanner(10.0, 1.0, 1.5, 1.0, 3.0, 16, 0.5, rad, 0.5, 0.2, True)
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    for mode in ("algo_exact", "math_exact"):
+        with math_mode(mode):
+            _, ref_u = fast_idm_construct_occupancy_map(ego, obs, rad)
+            _, got_u = planner._fast_construct_occupancy_map(ego, obs, exact_mode=(mode == "math_exact"))
+            assert list(got_u.keys()) == list(ref_u.keys())

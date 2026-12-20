@@ -51,6 +51,7 @@ from shapely.ops import split
 from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import (
     AgentsModifier,
     ModifiedSceneObjectMetadata,
+    _PolylineSeriesShim,
 )
 from interplan.planning.scenario_builder.scenario_utils import (
     ModificationsSerializableDictionary as ModDict,
@@ -430,9 +431,12 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                     Point(*ego_pose_along_line).buffer(0.0001),
                 )
                 shortened_linestring = geometry_collection.geoms[-1]
-                edge = NuPlanPolylineMapObject(
-                    Series({"geometry": shortened_linestring, "fid": "7210"})
-                )
+                if is_fast_enabled():
+                    edge = NuPlanPolylineMapObject(_PolylineSeriesShim(shortened_linestring, "7210"))
+                else:
+                    edge = NuPlanPolylineMapObject(
+                        Series({"geometry": shortened_linestring, "fid": "7210"})
+                    )
                 modified_expert_trajectory.extend(edge.discrete_path)
                 continue
 
@@ -733,6 +737,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         fast_mode = is_fast_enabled()
         exact_mode = is_exact_math_mode() if fast_mode else False
         db_interval = self.database_interval
+        algo_cap_cache: Dict[int, Optional[Tuple[Any, Any, Any, float]]] = {}
         for sample_number in range(num_samples + 1):
             tracked_objects_list = []
             step_mult = db_interval * (23 - sample_number)
@@ -750,15 +755,21 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                             progress = lane.baseline_path.length + progress
                     # Get pose from progress
                     bl = lane.baseline_path
-                    if fast_mode and not exact_mode and hasattr(bl, "_ensure_algo_cpp_cap"):
-                        cpp, cap = bl._ensure_algo_cpp_cap()
-                        interp_fn = getattr(cpp, "algo_polyline_index_interpolate_xy_c", None) if cpp is not None else None
-                        nearest_fn = getattr(cpp, "algo_polyline_index_nearest_pose_c", None) if cpp is not None else None
-                        if cap is not None and interp_fn is not None and nearest_fn is not None:
+                    if fast_mode and not exact_mode:
+                        bl_id = id(bl)
+                        cap_info = algo_cap_cache.get(bl_id)
+                        if cap_info is None and bl_id not in algo_cap_cache:
+                            if hasattr(bl, "_ensure_algo_cpp_cap"):
+                                cpp, cap = bl._ensure_algo_cpp_cap()
+                                interp_fn = getattr(cpp, "algo_polyline_index_interpolate_xy_c", None) if cpp is not None else None
+                                nearest_fn = getattr(cpp, "algo_polyline_index_nearest_pose_c", None) if cpp is not None else None
+                                if cap is not None and interp_fn is not None and nearest_fn is not None:
+                                    cap_info = (cap, interp_fn, nearest_fn, float(bl._distance_for_heading_estimation))
+                            algo_cap_cache[bl_id] = cap_info
+                        if cap_info is not None:
+                            cap, interp_fn, nearest_fn, dist_hdg = cap_info
                             px, py = interp_fn(cap, float(progress))
-                            gx, gy, hdg = nearest_fn(
-                                cap, px, py, float(bl._distance_for_heading_estimation)
-                            )
+                            gx, gy, hdg = nearest_fn(cap, px, py, dist_hdg)
                             pose = _StateSE2(gx, gy, hdg)
                         else:
                             position = bl.linestring.interpolate(progress)
