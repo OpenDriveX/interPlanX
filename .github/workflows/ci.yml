@@ -68,9 +68,9 @@ jobs:
           uv venv --clear .venv --python 3.13
           PY=".venv/bin/python"
           [ -f ".venv/Scripts/python.exe" ] && PY=".venv/Scripts/python.exe"
-          if ! uv pip install --python "$PY" dist/interplanx-*.whl pytest; then
+          if ! uv pip install --python "$PY" dist/interplanx-*.whl pytest python-flint; then
             uv pip install --python "$PY" "git+https://github.com/OpenDriveX/nuplan-devkitX.git"
-            uv pip install --python "$PY" dist/interplanx-*.whl pytest
+            uv pip install --python "$PY" dist/interplanx-*.whl pytest python-flint
           fi
       - name: Verify imports, py.typed, and cross-platform tests
         shell: bash
