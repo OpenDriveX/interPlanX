@@ -579,6 +579,71 @@ def test_build_idm_agents_fast_obb_collision_parity(monkeypatch: pytest.MonkeyPa
 
     assert list(u_ref.keys()) == list(u_fast.keys()) == ["veh_a", "stopped_overlap", "veh_b"]
 
+    # Also verify parity when open_loop_detections_types includes VEHICLE with a stopped ModifiedAgent
+    monkeypatch.setenv("NUPLAN_FAST", "0")
+    u_ref_ol, _ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.VEHICLE])
+    monkeypatch.setenv("NUPLAN_FAST", "1")
+    with math_mode("algo_exact"):
+        u_fast_ol, _ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.VEHICLE])
+    assert list(u_ref_ol.keys()) == list(u_fast_ol.keys())
+
+
+def test_idm_agent_manager_turning_ego_angular_vel_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turning ego (non-zero angular_vel -> center_velocity_2d.y != 0) matches NUPLAN_FAST=0 ego_expanded."""
+    from nuplan.common.actor_state.ego_state import EgoState
+    from nuplan.common.actor_state.state_representation import TimePoint
+
+    nmap, route_rb_ids, _lanes, _lcs, (x_origin, _y_origin, _lane_w, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=6, n_lanes=3, rb_len=50.0, conn_len=16.0
+    )
+    vp = get_pacifica_parameters()
+    x_start = x_origin + 50.0 + 16.0 + 10.0
+    # Turning ego in lane 1 with rear_axle_vel=(8.0, 0.0) and angular_vel=0.5 -> angled center_velocity_2d into lane 0
+    ego_turning = EgoState.build_from_rear_axle(
+        rear_axle_pose=StateSE2(x_start, y_curve(x_start, 1), 0.0),
+        rear_axle_velocity_2d=StateVector2D(8.0, 0.0),
+        rear_axle_acceleration_2d=StateVector2D(0.0, 0.0),
+        tire_steering_angle=0.1,
+        time_point=TimePoint(0),
+        vehicle_parameters=vp,
+        angular_vel=0.5,
+    )
+    assert ego_turning.dynamic_car_state.center_velocity_2d.y > 0.5
+    goal = StateSE2(x_origin + 300.0, y_curve(x_origin + 300.0, 1), 0.0)
+
+    def _run(fast_flag: str) -> tuple[float, float]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
+        # Agent behind ego in adjacent lane 0; angled ego_expanded sweeps into lane 0 ahead of this agent
+        ag_x = x_start - 2.0
+        ag = ModifiedAgent(
+            TrackedObjectType.VEHICLE,
+            OrientedBox(StateSE2(ag_x, y_curve(ag_x, 0), 0.0), 4.5, 2.0, 1.5),
+            StateVector2D(9.0, 0.0),
+            ModifiedSceneObjectMetadata(0, "t0", 1, "adj_turn_ag", "vehicle", AgentBehavior.DEFAULT),
+            behavior=AgentBehavior.DEFAULT,
+        )
+        scen = SyntheticScenario(nmap, route_rb_ids, [ego_turning], TrackedObjects([ag]), goal)
+        u_ags, occ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.TRAFFIC_CONE])
+        mgr = IDMAgentManager(u_ags, occ, nmap, "CAUTIOUS")
+        mgr.propagate_agents(
+            ego_turning,
+            0.1,
+            0,
+            {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []},
+            [],
+            100.0,
+        )
+        out_ag = mgr.agents["adj_turn_ag"]
+        return float(out_ag.progress), float(out_ag.velocity)
+
+    ref_p, ref_v = _run("0")
+    fast_p, fast_v = _run("1")
+    # Verify agent actually reacted to the angled ego_expanded (braked below free-flow acceleration)
+    assert ref_v < 9.0
+    assert abs(ref_p - fast_p) < 1e-9
+    assert abs(ref_v - fast_v) < 1e-9
+
 
 def test_interplan_aggregator_fast_parquet_bit_exact(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fast block-direct aggregator + pyarrow Parquet write is bit-identical to NUPLAN_FAST=0."""

@@ -259,6 +259,8 @@ def build_idm_agents(
     if use_fast_obb_occ:
         init_agent_occupancy = None
         for ol_obj in open_loop_detections:
+            if isinstance(ol_obj, ModifiedAgent) and ol_obj.behavior == AgentBehavior.STOPPED:
+                continue
             non_stopped_obbs.append(_box_aabb_tuple(ol_obj.box))
         non_stopped_obbs.append(_box_aabb_tuple(ego_agent.box))
         stopped_vehicles_tokens = frozenset()

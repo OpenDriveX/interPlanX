@@ -411,12 +411,21 @@ class IDMAgentManager:
                 if open_loop_detections
                 else []
             )
-            ego_vel = ego_state._dynamic_car_state._rear_axle_velocity_2d
+            dyn = ego_state._dynamic_car_state
+            ego_vel = dyn._rear_axle_velocity_2d
             evx = float(ego_vel._x)
             evy = float(ego_vel._y)
             ego_spd = abs(evx) if evy == 0.0 else math.hypot(evx, evy)
             ego_ra_h = float(ego_state.rear_axle.heading)
-            # Compute tight conservative ego_expanded AABB directly from ego_fp + ego_vel
+            # EgoState.agent uses center_velocity_2d = rear_axle_velocity_2d + (0, r * angular_vel)
+            if hasattr(dyn, "_rear_axle_to_center_dist"):
+                cvx = evx
+                cvy = evy + float(dyn._rear_axle_to_center_dist) * float(dyn.angular_velocity)
+            else:
+                cvel = dyn.center_velocity_2d
+                cvx = float(cvel.x)
+                cvy = float(cvel.y)
+            # Compute tight conservative ego_expanded AABB directly from ego_fp + center_velocity_2d
             # (zero EgoState.agent allocation!) and materialize ego_exp_geom lazily on overlap.
             ec = ego_fp._center
             ecx = float(ec.x)
@@ -432,8 +441,8 @@ class IDMAgentManager:
             eby = ecy - ego_hl * esin
             efx0 = ecx + ego_hl * ecos
             efy0 = ecy + ego_hl * esin
-            efx1 = efx0 + 3.0 * (ecos * evx - esin * evy)
-            efy1 = efy0 + 3.0 * (esin * evx + ecos * evy)
+            efx1 = efx0 + 3.0 * (ecos * cvx - esin * cvy)
+            efy1 = efy0 + 3.0 * (esin * cvx + ecos * cvy)
             epad = ego_hw * 1.4142135623730951 + 1e-9
             exp_x0 = (ebx if ebx < efx0 else efx0)
             if efx1 < exp_x0:
@@ -461,7 +470,7 @@ class IDMAgentManager:
                 self.agent_occupancy.insert(track.track_token, track.box.geometry)
             ego_spd = 0.0
             ego_ra_h = 0.0
-            evx = evy = ecx = ecy = ech = ecos = esin = ego_w = ego_l = ego_hl = ego_hw = 0.0
+            cvx = cvy = ecx = ecy = ech = ecos = esin = ego_w = ego_l = ego_hl = ego_hw = 0.0
             exp_x0 = exp_y0 = exp_x1 = exp_y1 = 0.0
 
         self._filter_agents_out_of_range(ego_state, radius, fast_mode=fast_mode, exact_mode=exact_mode)
@@ -618,11 +627,11 @@ class IDMAgentManager:
                 keep_ego_exp = False
                 if overlaps_ego_exp_aabb:
                     if ego_exp_geom is None:
-                        if evy == 0.0 and evx >= 0.0 and ego_w > 0.0 and ego_l > 0.0:
+                        if cvy == 0.0 and cvx >= 0.0 and ego_w > 0.0 and ego_l > 0.0:
                             cpp_geos = get_fast_sim_cpp_geos()
                             box_poly = getattr(cpp_geos, "geos_box_polygon", None) if cpp_geos is not None else None
                             if box_poly is not None:
-                                s_max = ego_hl + 3.0 * evx
+                                s_max = ego_hl + 3.0 * cvx
                                 rect_l = s_max + ego_hl + ego_w
                                 if rect_l > 0.0 and math.isfinite(rect_l):
                                     mid = 0.5 * (s_max - ego_hl)
