@@ -667,7 +667,14 @@ class IDMAgentManager:
                 path_fast = getattr(path, "_fast_enabled", False)
 
             if use_cpp_corridor and path_fast:
-                if bc is not None and bc[0] == agent._fast_path_version and bc[1] is path and bc[2] is end_seg:
+                if (
+                    bc is not None
+                    and bc[0] == agent._fast_path_version
+                    and bc[1] is path
+                    and bc[2] is end_seg
+                    and len(bc) > 9
+                    and bc[9] == exact_mode
+                ):
                     p_bounds = bc[3]
                     pre_cap = bc[4]
                     cached_item = bc[5]
@@ -692,7 +699,11 @@ class IDMAgentManager:
                         agent,
                         path._progress_arr,
                         path._xy_arr,
-                        getattr(path, "_h_raw_arr", path._h_unwrapped_arr),
+                        (
+                            getattr(path, "_h_raw_arr", path._h_unwrapped_arr)
+                            if exact_mode
+                            else path._h_unwrapped_arr
+                        ),
                         pre_cap,
                         lazy_tag,
                     )
@@ -716,6 +727,7 @@ class IDMAgentManager:
                             end_speed_limit,
                             route_ids,
                             can_batch_base,
+                            exact_mode,
                         )
                 if no_red_lights:
                     stop_lines = []

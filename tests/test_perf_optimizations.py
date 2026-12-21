@@ -1005,3 +1005,346 @@ def test_modified_scenario_builder_prunes_mod_details_per_token(
     assert list(d_b["modification_details_dictionary"].keys()) == ["tok_b"]
     assert d_a["density"] == "h"
     assert d_b["special_scenario"] == "0"
+
+
+def _build_westbound_pi_wrap_map():
+    """Build a 3-roadblock westbound NuPlanMap whose lane headings repeatedly cross +/-pi."""
+    import geopandas as gpd
+    from nuplan.common.maps.maps_datatypes import StopLineType
+    from nuplan.common.maps.nuplan_map.nuplan_map import NuPlanMap
+    from shapely.geometry import Polygon
+
+    x_origin = 664500.0
+    y_origin = 3997200.0
+    lane_w = 3.7
+    rb_len = 60.0
+    conn_len = 16.0
+    n_rbs = 3
+    n_lanes = 2
+
+    def y_curve(x: float, lane_i: int) -> float:
+        # Heading oscillates across +/-pi while driving west (decreasing x)
+        return y_origin + lane_i * lane_w + 0.55 * math.sin((x_origin - x) * 0.08)
+
+    lane_rows, bl_rows, bnd_rows, rb_rows = [], [], [], []
+    lc_rows, lc_poly_rows, rbc_rows, inter_rows, stop_rows = [], [], [], [], []
+    rb_ids, rbc_ids = [], []
+    cur_x = x_origin
+    bl_c, bnd_c = 10000, 20000
+    for rb_i in range(n_rbs):
+        rb_fid = str(5000 + rb_i)
+        rb_ids.append(rb_fid)
+        x0, x1 = cur_x, cur_x - rb_len
+        xs = np.linspace(x0, x1, 25)
+        for li in range(n_lanes):
+            lfid = str(1000 + rb_i * 10 + li)
+            ys = np.array([y_curve(float(x), li) for x in xs])
+            ls = LineString(np.column_stack([xs, ys]))
+            poly = ls.buffer(lane_w / 2.0, cap_style=2)
+            lbnd, rbnd = str(bnd_c), str(bnd_c + 1)
+            bnd_c += 2
+            bnd_rows.append({"fid": lbnd, "boundary_fid": int(lbnd), "geometry": LineString(np.column_stack([xs, ys - lane_w / 2.0]))})
+            bnd_rows.append({"fid": rbnd, "boundary_fid": int(rbnd), "geometry": LineString(np.column_stack([xs, ys + lane_w / 2.0]))})
+            lane_rows.append(
+                {
+                    "fid": lfid,
+                    "lane_fid": int(lfid),
+                    "lane_group_fid": int(rb_fid),
+                    "lane_index": li + 1,
+                    "left_boundary_fid": int(lbnd),
+                    "right_boundary_fid": int(rbnd),
+                    "speed_limit_mps": 13.5,
+                    "geometry": poly,
+                }
+            )
+            bl_rows.append({"fid": str(bl_c), "lane_fid": float(int(lfid)), "lane_connector_fid": np.nan, "geometry": ls})
+            bl_c += 1
+        mid_ys = np.array([y_curve(float(x), 0.5) for x in xs])
+        rb_rows.append({"fid": rb_fid, "geometry": LineString(np.column_stack([xs, mid_ys])).buffer(n_lanes * lane_w / 2.0 + 0.5, cap_style=2)})
+        if rb_i < n_rbs - 1:
+            rbc_fid = str(6000 + rb_i)
+            rbc_ids.append(rbc_fid)
+            inter_fid = str(9000 + rb_i)
+            cx0, cx1 = x1, x1 - conn_len
+            cxs = np.linspace(cx0, cx1, 10)
+            mid_cys = np.array([y_curve(float(x), 0.5) for x in cxs])
+            c_poly = LineString(np.column_stack([cxs, mid_cys])).buffer(n_lanes * lane_w / 2.0 + 0.5, cap_style=2)
+            inter_rows.append({"fid": inter_fid, "geometry": c_poly})
+            rbc_rows.append({"fid": rbc_fid, "from_lane_group_fid": int(rb_fid), "to_lane_group_fid": 5000 + rb_i + 1, "intersection_fid": int(inter_fid), "geometry": c_poly})
+            stop_fid = str(8000 + rb_i)
+            y_lo = y_curve(cx0, 0) - lane_w / 2.0
+            y_hi = y_curve(cx0, n_lanes - 1) + lane_w / 2.0
+            stop_rows.append({"fid": stop_fid, "stop_polygon_type_fid": StopLineType.TRAFFIC_LIGHT.value, "geometry": Polygon([(cx0 - 0.5, y_lo), (cx0 + 1.5, y_lo), (cx0 + 1.5, y_hi), (cx0 - 0.5, y_hi)])})
+            for li in range(n_lanes):
+                lcfid = str(3000 + rb_i * 10 + li)
+                cys = np.array([y_curve(float(x), li) for x in cxs])
+                cls = LineString(np.column_stack([cxs, cys]))
+                lc_rows.append(
+                    {
+                        "fid": lcfid,
+                        "lane_connector_fid": int(lcfid),
+                        "lane_group_connector_fid": int(rbc_fid),
+                        "exit_lane_fid": 1000 + rb_i * 10 + li,
+                        "entry_lane_fid": 1000 + (rb_i + 1) * 10 + li,
+                        "traffic_light_stop_line_fids": stop_fid,
+                        "speed_limit_mps": 13.5,
+                        "geometry": cls,
+                    }
+                )
+                lc_poly_rows.append({"fid": lcfid, "lane_connector_fid": int(lcfid), "geometry": cls.buffer(lane_w / 2.0, cap_style=2)})
+                bl_rows.append({"fid": str(bl_c), "lane_fid": np.nan, "lane_connector_fid": float(int(lcfid)), "geometry": cls})
+                bl_c += 1
+            cur_x = cx1
+        else:
+            cur_x = x1
+
+    empty_gdf = gpd.GeoDataFrame({"fid": [], "geometry": []}, geometry="geometry")
+    layers = {
+        "lanes_polygons": gpd.GeoDataFrame(lane_rows, geometry="geometry").set_index("fid", drop=False),
+        "baseline_paths": gpd.GeoDataFrame(bl_rows, geometry="geometry").set_index("fid", drop=False),
+        "boundaries": gpd.GeoDataFrame(bnd_rows, geometry="geometry").set_index("fid", drop=False),
+        "lane_groups_polygons": gpd.GeoDataFrame(rb_rows, geometry="geometry").set_index("fid", drop=False),
+        "lane_connectors": gpd.GeoDataFrame(lc_rows, geometry="geometry").set_index("fid", drop=False),
+        "gen_lane_connectors_scaled_width_polygons": gpd.GeoDataFrame(lc_poly_rows, geometry="geometry").set_index("fid", drop=False),
+        "lane_group_connectors": gpd.GeoDataFrame(rbc_rows, geometry="geometry").set_index("fid", drop=False),
+        "intersections": gpd.GeoDataFrame(inter_rows, geometry="geometry").set_index("fid", drop=False),
+        "stop_polygons": gpd.GeoDataFrame(stop_rows, geometry="geometry").set_index("fid", drop=False),
+        "crosswalks": empty_gdf.copy(),
+        "walkways": empty_gdf.copy(),
+        "carpark_areas": empty_gdf.copy(),
+        "generic_drivable_areas": empty_gdf.copy(),
+        "road_segments": empty_gdf.copy(),
+    }
+
+    class _FakeMapsDB:
+        def load_vector_layer(self, _map_name: str, layer_name: str) -> gpd.GeoDataFrame:
+            return layers[layer_name]
+
+    nmap = NuPlanMap(_FakeMapsDB(), "westbound_pi_wrap_map")
+    route_rbs: list[str] = []
+    for i in range(n_rbs):
+        route_rbs.append(rb_ids[i])
+        if i < len(rbc_ids):
+            route_rbs.append(rbc_ids[i])
+    return nmap, route_rbs, x_origin, y_curve
+
+
+def test_westward_pi_wrap_parity_planner_and_idm_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Westward +/-pi heading wrap in algo_exact matches NUPLAN_FAST=0 for both planner and IDM agents."""
+    from nuplan.common.actor_state.state_representation import TimePoint
+    from nuplan.planning.simulation.history.simulation_history_buffer import SimulationHistoryBuffer
+    from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
+    from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import SimulationIteration
+
+    nmap, route_rbs, x_origin, y_curve = _build_westbound_pi_wrap_map()
+    vp = get_pacifica_parameters()
+    t0_us = 1_620_000_000_000_000
+
+    def _heading_at(x: float, li: int) -> float:
+        return math.atan2(y_curve(x - 0.5, li) - y_curve(x, li), -0.5)
+
+    x_start = x_origin - 10.0
+    ego0 = make_ego(x_start, y_curve(x_start, 0), _heading_at(x_start, 0), 8.0, t0_us, vp)
+    goal = StateSE2(x_origin - 180.0, y_curve(x_origin - 180.0, 0), _heading_at(x_origin - 180.0, 0))
+
+    def _make_west_agents() -> list[ModifiedAgent]:
+        ags = []
+        for idx, (dx, li, spd) in enumerate([(25.0, 0, 7.0), (42.0, 1, 8.5), (65.0, 0, 6.5)]):
+            ax = x_start - dx
+            ay = y_curve(ax, li)
+            ah = _heading_at(ax, li)
+            ags.append(
+                ModifiedAgent(
+                    tracked_object_type=TrackedObjectType.VEHICLE,
+                    oriented_box=OrientedBox(StateSE2(ax, ay, ah), length=4.5, width=2.0, height=1.5),
+                    velocity=StateVector2D(spd * math.cos(ah), spd * math.sin(ah)),
+                    metadata=ModifiedSceneObjectMetadata(
+                        t0_us, f"w_tok_{idx}", idx + 1, f"w_trk_{idx}", "vehicle", AgentBehavior.DEFAULT
+                    ),
+                    behavior=AgentBehavior.DEFAULT,
+                )
+            )
+        return ags
+
+    # (a1) IDMMobilPlanner westward +/-pi heading wrap parity in algo_exact
+    def _run_planner(fast_flag: str) -> list[tuple[float, float, float, float]]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
+        planner = IDMMobilPlanner(10.0, 1.0, 1.5, 1.0, 3.0, 16, 0.5, 40.0, 0.5, 0.2, True)
+        planner.initialize(PlannerInitialization(route_rbs, goal, nmap))
+        cur_ego = ego0
+        obs0 = DetectionsTracks(TrackedObjects(_make_west_agents()))
+        ego_buf, obs_buf = [ego0], [obs0]
+        out = []
+        for step in range(12):
+            ct = t0_us + step * 100_000
+            ego_buf.append(cur_ego)
+            obs_buf.append(obs0)
+            hb = SimulationHistoryBuffer.initialize_from_list(2, ego_buf[-2:], obs_buf[-2:], 0.1)
+            traj = planner.compute_planner_trajectory(PlannerInput(SimulationIteration(TimePoint(ct), step), hb, []))
+            cur_ego = traj.get_state_at_time(TimePoint(ct + 100_000))
+            out.append((cur_ego.center.x, cur_ego.center.y, cur_ego.center.heading, cur_ego.dynamic_car_state.speed))
+        return out
+
+    ref_p = _run_planner("0")
+    fast_p = _run_planner("1")
+    for k, (r, f) in enumerate(zip(ref_p, fast_p)):
+        assert math.hypot(r[0] - f[0], r[1] - f[1]) < 1e-6, f"planner step {k}: ref={r} fast={f}"
+        dh = math.atan2(math.sin(r[2] - f[2]), math.cos(r[2] - f[2]))
+        assert abs(dh) < 1e-6, f"planner step {k} heading wrap err={dh} (ref={r[2]}, fast={f[2]})"
+        assert abs(r[3] - f[3]) < 1e-6, f"planner step {k} vel err"
+
+    # (a2) IDMAgentManager westward +/-pi heading wrap parity + exact_mode cache invalidation
+    ego_states = [
+        make_ego(x_start - k * 0.8, y_curve(x_start - k * 0.8, 0), _heading_at(x_start - k * 0.8, 0), 8.0, t0_us + k * 100_000, vp)
+        for k in range(12)
+    ]
+
+    def _run_agents(fast_flag: str, warm_exact_first: bool = False) -> dict[str, tuple[float, float, float, float]]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        scen = SyntheticScenario(nmap, route_rbs, ego_states, TrackedObjects(_make_west_agents()), goal)
+        u_ags, occ = build_idm_agents(10.0, 1.0, 1.5, 1.0, 2.0, 20.0, scen, [TrackedObjectType.TRAFFIC_CONE])
+        mgr = IDMAgentManager(u_ags, occ, nmap, "DEFAULT")
+        if warm_exact_first:
+            # Prime _fast_batch_cache under math_exact first, then verify switching to algo_exact invalidates it
+            with math_mode("math_exact"):
+                mgr.propagate_agents(ego_states[0], 0.0, 0, {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []}, [], 100.0)
+        with math_mode("algo_exact"):
+            for it in range(10):
+                mgr.propagate_agents(
+                    ego_states[it], 0.1, it, {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []}, [], 100.0
+                )
+        return {
+            tok: (float(ag.to_se2().x), float(ag.to_se2().y), float(ag.to_se2().heading), float(ag.velocity))
+            for tok, ag in sorted(mgr.agents.items())
+        }
+
+    ref_a = _run_agents("0")
+    fast_a = _run_agents("1", warm_exact_first=True)
+    assert set(ref_a.keys()) == set(fast_a.keys())
+    for tok in ref_a:
+        rx, ry, rh, rv = ref_a[tok]
+        fx, fy, fh, fv = fast_a[tok]
+        assert math.hypot(rx - fx, ry - fy) < 1e-5, f"{tok}: ref={(rx, ry)} fast={(fx, fy)}"
+        dh = math.atan2(math.sin(rh - fh), math.cos(rh - fh))
+        assert abs(dh) < 1e-5, f"{tok}: heading wrap err={dh} (ref={rh}, fast={fh})"
+        assert abs(rv - fv) < 1e-5, f"{tok}: vel err"
+
+
+def test_idm_mobil_planner_algo_exact_red_light_stopping_with_pycapsule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """IDMMobilPlanner in algo_exact must stop for red-light PyCapsule entries identically to NUPLAN_FAST=0."""
+    from nuplan.common.actor_state.state_representation import TimePoint
+    from nuplan.common.maps.maps_datatypes import TrafficLightStatusData
+    from nuplan.planning.simulation.history.simulation_history_buffer import SimulationHistoryBuffer
+    from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
+    from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import SimulationIteration
+
+    nmap, rbs, _lanes, lcs_by_conn, (x0, _y0, _lw, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=4, n_lanes=2, rb_len=50.0, conn_len=16.0
+    )
+    vp = get_pacifica_parameters()
+    t0_us = 1_620_000_000_000_000
+    x_start = x0 + 22.0
+    ego0 = make_ego(x_start, y_curve(x_start, 0), 0.0, 9.0, t0_us, vp)
+    goal = StateSE2(x0 + 200.0, y_curve(x0 + 200.0, 0), 0.0)
+    red_tl = [TrafficLightStatusData(TrafficLightStatusType.RED, int(lcs_by_conn[0][0]), TimePoint(t0_us))]
+
+    def _run(fast_flag: str):
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
+        planner = IDMMobilPlanner(10.0, 1.0, 1.5, 1.0, 3.0, 16, 0.5, 40.0, 0.5, 0.2, True)
+        planner.initialize(PlannerInitialization(rbs, goal, nmap))
+        cur_ego = ego0
+        empty_obs = DetectionsTracks(TrackedObjects([]))
+        ego_buf, obs_buf = [ego0], [empty_obs]
+        poses = []
+        for step in range(40):
+            ct = t0_us + step * 100_000
+            ego_buf.append(cur_ego)
+            obs_buf.append(empty_obs)
+            hb = SimulationHistoryBuffer.initialize_from_list(2, ego_buf[-2:], obs_buf[-2:], 0.1)
+            traj = planner.compute_planner_trajectory(
+                PlannerInput(SimulationIteration(TimePoint(ct), step), hb, red_tl)
+            )
+            cur_ego = traj.get_state_at_time(TimePoint(ct + 100_000))
+            poses.append((cur_ego.center.x, cur_ego.center.y, cur_ego.dynamic_car_state.speed))
+        return poses, len(planner._red_hits_cache)
+
+    ref_poses, _ = _run("0")
+    fast_poses, n_cached_hits = _run("1")
+    assert n_cached_hits >= 1, "Expected PyCapsule red-light hits cache to be populated"
+    assert fast_poses[-1][2] < 2.0, f"Ego failed to brake for red light: final speed={fast_poses[-1][2]}"
+    for k, (r, f) in enumerate(zip(ref_poses, fast_poses)):
+        assert math.hypot(r[0] - f[0], r[1] - f[1]) < 1e-6, f"step {k}: ref={r} fast={f}"
+        assert abs(r[2] - f[2]) < 1e-6, f"step {k}: ref_v={r[2]} fast_v={f[2]}"
+
+
+def test_idm_mobil_planner_lane_change_initialized_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When MOBIL triggers lane_change_initialized=True, ego_idm_state.progress=0 is respected vs NUPLAN_FAST=0."""
+    from nuplan.common.actor_state.state_representation import TimePoint
+    from nuplan.planning.simulation.history.simulation_history_buffer import SimulationHistoryBuffer
+    from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization, PlannerInput
+    from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import SimulationIteration
+
+    nmap, rbs, _lanes, _lcs, (x0, _y0, _lw, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=6, n_lanes=2, rb_len=55.0, conn_len=16.0
+    )
+    vp = get_pacifica_parameters()
+    t0_us = 1_620_000_000_000_000
+    x_start = x0 + 55.0 + 16.0 + 10.0
+    ego0 = make_ego(x_start, y_curve(x_start, 0), 0.0, 9.0, t0_us, vp)
+    goal = StateSE2(x0 + 350.0, y_curve(x0 + 350.0, 1), 0.0)
+    # Stopped obstacle directly ahead in lane 0 to induce an immediate MOBIL lane change to lane 1
+    blocker = ModifiedAgent(
+        tracked_object_type=TrackedObjectType.VEHICLE,
+        oriented_box=OrientedBox(StateSE2(x_start + 18.0, y_curve(x_start + 18.0, 0), 0.0), 4.5, 2.0, 1.5),
+        velocity=StateVector2D(0.0, 0.0),
+        metadata=ModifiedSceneObjectMetadata(t0_us, "blk_tok", 99, "blk_trk", "vehicle", AgentBehavior.STOPPED),
+        behavior=AgentBehavior.STOPPED,
+    )
+
+    def _run(fast_flag: str, mode: str = "algo_exact"):
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        monkeypatch.setenv("NUPLAN_MATH_MODE", mode)
+        planner = IDMMobilPlanner(10.0, 1.0, 1.5, 1.0, 3.0, 16, 0.5, 40.0, 0.5, 0.2, True)
+        planner.initialize(PlannerInitialization(rbs, goal, nmap))
+        orig_init_lc = planner._initialize_lane_change
+        lc_triggered = [0]
+
+        def _spy_init_lc(*args, **kwargs):
+            ok = orig_init_lc(*args, **kwargs)
+            if ok:
+                lc_triggered[0] += 1
+            return ok
+
+        planner._initialize_lane_change = _spy_init_lc  # type: ignore[method-assign]
+        cur_ego = ego0
+        obs = DetectionsTracks(TrackedObjects([blocker]))
+        ego_buf, obs_buf = [ego0], [obs]
+        poses = []
+        for step in range(15):
+            ct = t0_us + step * 100_000
+            ego_buf.append(cur_ego)
+            obs_buf.append(obs)
+            hb = SimulationHistoryBuffer.initialize_from_list(2, ego_buf[-2:], obs_buf[-2:], 0.1)
+            traj = planner.compute_planner_trajectory(PlannerInput(SimulationIteration(TimePoint(ct), step), hb, []))
+            cur_ego = traj.get_state_at_time(TimePoint(ct + 100_000))
+            poses.append((cur_ego.center.x, cur_ego.center.y, cur_ego.center.heading, cur_ego.dynamic_car_state.speed))
+        return poses, lc_triggered[0]
+
+    ref_poses, ref_lc = _run("0", "algo_exact")
+    fast_poses, fast_lc = _run("1", "algo_exact")
+    assert ref_lc >= 1, "Expected test setup to trigger MOBIL lane change"
+    assert fast_lc == ref_lc
+    for k, (r, f) in enumerate(zip(ref_poses, fast_poses)):
+        assert math.hypot(r[0] - f[0], r[1] - f[1]) < 1e-6, f"step {k}: ref={r} fast={f}"
+        assert abs(r[3] - f[3]) < 1e-6, f"step {k}: ref_v={r[3]} fast_v={f[3]}"
+
+    # Also verify math_exact triggers lane change deterministically without error
+    exact_poses_1, exact_lc_1 = _run("1", "math_exact")
+    exact_poses_2, exact_lc_2 = _run("1", "math_exact")
+    assert exact_lc_1 >= 1 and exact_lc_1 == exact_lc_2
+    assert exact_poses_1 == exact_poses_2

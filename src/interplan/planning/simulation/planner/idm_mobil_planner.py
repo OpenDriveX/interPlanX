@@ -1009,7 +1009,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         exact_mode: bool,
     ) -> Optional[IDMLeadAgentState]:
         """Zero-GEOS C++20 analytical leading-object query along any InterpolatedPath."""
-        if not getattr(path, "_fast_enabled", False):
+        if not exact_mode or not getattr(path, "_fast_enabled", False):
             return None
         ctx = self._step_occ_ctx
         if ctx is not None and ctx[0] is occupancy_map:
@@ -1627,6 +1627,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 unique_observations=unique_observations,
                 exact_mode=exact_mode,
                 first_ego=ego_state if lane_change_initialized else None,
+                lane_change_initialized=lane_change_initialized,
             )
             if rollout_traj is not None:
                 return rollout_traj
@@ -1771,6 +1772,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         unique_observations: UniqueObjects,
         exact_mode: bool,
         first_ego: Optional[EgoState] = None,
+        lane_change_initialized: bool = False,
     ) -> Optional[InterpolatedTrajectory]:
         """Execute the 16-step IDM rollout in C++20 via nuplan-devkitX."""
         n_samples = self._planned_trajectory_samples
@@ -1784,9 +1786,9 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         ego_progress = float(ego_idm_state.progress)
         dt_us = int(self._planned_trajectory_sample_interval * 1e6)
 
-        # Zero-STRTree fused C++20 rollout for both math_exact and algo_exact (when no false_vehicle)
+        # Zero-STRTree fused C++20 rollout for both math_exact and algo_exact (when no false_vehicle or new lane change)
         plan_objs = self._step_kept_objs if self._step_kept_objs is not None else self._step_raw_tracked_objs
-        if not self.false_vehicle and plan_objs is not None:
+        if not self.false_vehicle and not lane_change_initialized and plan_objs is not None:
             cpp_sim = get_fast_sim_cpp()
             plan_fn = (
                 getattr(
@@ -1806,10 +1808,12 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                         pre_cap = build_pre(ego_path._xy_arr, q_hw_ego)  # type: ignore[attr-defined]
                         ego_path._fast_pre_segs_cap = pre_cap  # type: ignore[attr-defined]
                         ego_path._fast_pre_segs_hw = q_hw_ego  # type: ignore[attr-defined]
-                ls_cap = getattr(ego_path, "_fast_exact_poly_cap", None)
-                if ls_cap is None:
-                    ls_cap = build_exact_polyline_index(ego_path._xy_arr)  # type: ignore[attr-defined]
-                    ego_path._fast_exact_poly_cap = ls_cap  # type: ignore[attr-defined]
+                ls_cap = None
+                if exact_mode:
+                    ls_cap = getattr(ego_path, "_fast_exact_poly_cap", None)
+                    if ls_cap is None:
+                        ls_cap = build_exact_polyline_index(ego_path._xy_arr)  # type: ignore[attr-defined]
+                        ego_path._fast_exact_poly_cap = ls_cap  # type: ignore[attr-defined]
                 red_entries_arg: Any = None
                 if self._step_red_entries:
                     build_rh = getattr(cpp_sim, "build_red_light_path_hits_c", None)
@@ -1822,7 +1826,10 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                             if hc is None:
                                 hc = build_rh(rpoly, pre_cap)
                                 self._red_hits_cache[rk] = hc
-                            rh_list.append((rtok, hc if hc is not None else rpoly))
+                            if exact_mode or hc is None:
+                                rh_list.append((rtok, hc if hc is not None else rpoly))
+                            else:
+                                rh_list.append((rtok, rpoly, hc))
                         red_entries_arg = rh_list
                     else:
                         red_entries_arg = self._step_red_entries
@@ -1850,7 +1857,11 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     float(self._occupancy_map_radius),
                     ego_path._progress_arr,  # type: ignore[attr-defined]
                     ego_path._xy_arr,  # type: ignore[attr-defined]
-                    getattr(ego_path, "_h_raw_arr", ego_path._h_unwrapped_arr),  # type: ignore[attr-defined]
+                    (
+                        getattr(ego_path, "_h_raw_arr", ego_path._h_unwrapped_arr)
+                        if exact_mode
+                        else ego_path._h_unwrapped_arr
+                    ),  # type: ignore[attr-defined]
                     lo,
                     hi,
                     pre_cap,
@@ -1862,7 +1873,8 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     headings,
                     centers,
                     ego_path._xy_arr,  # type: ignore[attr-defined]
-                    ls_cap,
+                    ls_cap if exact_mode else None,
+                    None if exact_mode else self._ego_path_linestring,
                 )
                 if first_ego is not None:
                     needs_unwrap = self._override_rollout_first_ego(
