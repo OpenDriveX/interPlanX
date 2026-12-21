@@ -2118,12 +2118,9 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         for lane_in_route in route_plan:
             discrete_adjacent_ego_path.extend(lane_in_route.baseline_path.discrete_path)
         incoming_len = float(incoming.baseline_path.length)
-        if mkey[0]:
-            adj_path = create_path_from_se2(discrete_adjacent_ego_path)
-        else:
-            adj_path = InterpolatedPath(
-                convert_se2_path_to_progress_path(discrete_adjacent_ego_path)
-            )
+        adj_path = InterpolatedPath(
+            convert_se2_path_to_progress_path(discrete_adjacent_ego_path)
+        )
         self._adj_lane_path_cache[cache_key] = (adj_path, incoming_len)
         # Adjacent ego path starts from previous lane so its length has to be added to ego idm state
         ego_idm_state.progress += incoming_len

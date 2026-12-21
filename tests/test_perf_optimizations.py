@@ -1348,3 +1348,32 @@ def test_idm_mobil_planner_lane_change_initialized_parity(monkeypatch: pytest.Mo
     exact_poses_2, exact_lc_2 = _run("1", "math_exact")
     assert exact_lc_1 >= 1 and exact_lc_1 == exact_lc_2
     assert exact_poses_1 == exact_poses_2
+
+
+def test_get_ego_path_in_adjacent_lane_preserves_terminal_waypoint_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_get_ego_path_in_adjacent_lane must match NUPLAN_FAST=0 end_progress without dropping final waypoint."""
+    from nuplan.common.maps.maps_datatypes import SemanticMapLayer
+    from nuplan.planning.simulation.observation.idm.idm_states import IDMAgentState
+    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization
+
+    nmap, rbs, lanes_by_rb, _lcs, (x0, _y0, _lw, y_curve) = build_connected_nuplan_map(
+        n_roadblocks=4, n_lanes=2, rb_len=50.0, conn_len=16.0
+    )
+    goal = StateSE2(x0 + 200.0, y_curve(x0 + 200.0, 1), 0.0)
+    adj_lane = nmap.get_map_object(lanes_by_rb[1][1], SemanticMapLayer.LANE)
+
+    def _end_prog(fast_flag: str) -> tuple[float, float]:
+        monkeypatch.setenv("NUPLAN_FAST", fast_flag)
+        monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
+        planner = IDMMobilPlanner(10.0, 1.0, 1.5, 1.0, 3.0, 16, 0.5, 40.0, 0.5, 0.2, True)
+        planner.initialize(PlannerInitialization(rbs, goal, nmap))
+        st = IDMAgentState(progress=2.5, velocity=5.0)
+        ap = planner._get_ego_path_in_adjacent_lane(adj_lane, st)
+        return float(ap.get_end_progress()), float(st.progress)
+
+    ref_end, ref_prog = _end_prog("0")
+    fast_end, fast_prog = _end_prog("1")
+    assert fast_end == pytest.approx(ref_end, rel=0.0, abs=1e-12)
+    assert fast_prog == pytest.approx(ref_prog, rel=0.0, abs=1e-12)
