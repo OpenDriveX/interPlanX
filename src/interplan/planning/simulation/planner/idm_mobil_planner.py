@@ -182,6 +182,24 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         self._step_prev_ego_time_s: float = 0.0
         self._step_prev_by_token: Optional[Dict[str, Any]] = None
 
+    def __getstate__(self) -> Dict[str, Any]:
+        """Strip non-picklable C++20 capsule caches before serialization."""
+        state = self.__dict__.copy()
+        state["_adj_lane_path_cache"] = {}
+        state["_ego_path_by_mode"] = {}
+        state["_lane_meta_cache"] = {}
+        state["_lc_cache"] = {}
+        state["_lc_info_cache"] = {}
+        state["_red_hits_cache"] = {}
+        state["_step_follower_cache"] = None
+        state["_step_occ_ctx"] = None
+        state["_step_kept_objs"] = None
+        state["_step_raw_tracked_objs"] = None
+        state["_step_red_entries"] = []
+        state["_step_prev_obs"] = None
+        state["_step_prev_by_token"] = None
+        return state
+
     @staticmethod
     def _mode_key() -> Tuple[bool, bool]:
         fast = is_fast_enabled()
@@ -842,12 +860,20 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             self._last_starting_edge = starting_edge
             return starting_edge
 
-        # Check for edges in route roadblocks
-        for edge in [
-            lane
-            for roadblock in self._route_roadblocks
-            for lane in roadblock.interior_edges
-        ]:
+        # Check for edges in route roadblocks (use sorted local copy without mutating shared map objects)
+        for edge in (
+            self._route_edges
+            if self._route_edges
+            else [
+                lane
+                for roadblock in self._route_roadblocks
+                for lane in (
+                    sorted(roadblock.interior_edges, key=lambda x: x.index)
+                    if not isinstance(roadblock, NuPlanRoadBlockConnector)
+                    else roadblock.interior_edges
+                )
+            ]
+        ):
             if edge.contains_point(ego_center):
                 starting_edge = edge
                 break
@@ -1008,23 +1034,42 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         unique_observations: UniqueObjects,
         exact_mode: bool,
     ) -> Optional[IDMLeadAgentState]:
-        """Zero-GEOS C++20 analytical leading-object query along any InterpolatedPath."""
-        if not exact_mode or not getattr(path, "_fast_enabled", False):
+        """Zero-EgoState C++20 leading-object query along any InterpolatedPath (dual-mode)."""
+        if not getattr(path, "_fast_enabled", False):
             return None
         ctx = self._step_occ_ctx
-        if ctx is not None and ctx[0] is occupancy_map:
-            pqn_exact, n_occ, cpp_state, exact_cap = ctx[1], ctx[2], ctx[3], ctx[4]
+        if ctx is not None and ctx[0] is occupancy_map and ctx[1] == exact_mode:
+            pqn_fn, n_occ, cpp_state, extra_ctx = ctx[2], ctx[3], ctx[4], ctx[5]
         else:
-            cpp_mod = get_fast_sim_cpp()
-            pqn_exact = getattr(cpp_mod, "planner_corridor_query_nearest_path_exact_c", None) if cpp_mod is not None else None
-            if pqn_exact is None:
-                return None
-            fidx = occupancy_map._get_fast_index()
-            fidx._sync_mode(2)
-            n_occ = len(fidx.ids)
-            cpp_state = fidx._cpp_state
-            exact_cap = fidx.get_exact_cache_cap(cpp_mod)
-            self._step_occ_ctx = (occupancy_map, pqn_exact, n_occ, cpp_state, exact_cap)
+            if exact_mode:
+                cpp_mod = get_fast_sim_cpp()
+                pqn_fn = (
+                    getattr(cpp_mod, "planner_corridor_query_nearest_path_exact_c", None)
+                    if cpp_mod is not None
+                    else None
+                )
+                if pqn_fn is None:
+                    return None
+                fidx = occupancy_map._get_fast_index()
+                fidx._sync_mode(2)
+                n_occ = len(fidx.ids)
+                cpp_state = fidx._cpp_state
+                extra_ctx = fidx.get_exact_cache_cap(cpp_mod)
+            else:
+                cpp_mod = get_fast_sim_cpp_geos()
+                pqn_fn = (
+                    getattr(cpp_mod, "planner_corridor_query_nearest_path_geos", None)
+                    if cpp_mod is not None and cpp_mod.geos_bridge_available()
+                    else None
+                )
+                if pqn_fn is None:
+                    return None
+                fidx = occupancy_map._get_fast_index()
+                fidx._sync_mode(1)
+                n_occ = len(fidx.ids)
+                cpp_state = fidx._cpp_state
+                extra_ctx = fidx
+            self._step_occ_ctx = (occupancy_map, exact_mode, pqn_fn, n_occ, cpp_state, extra_ctx)
         if n_occ == 0:
             return IDMLeadAgentState(
                 progress=path._end_progress - ego_progress,
@@ -1036,22 +1081,54 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         start_p = lo if not (ego_progress > lo) else (hi if ego_progress > hi else ego_progress)
         ep_raw = ego_progress + abs(self._policy._target_velocity) * self._planned_horizon
         end_p = lo if not (ep_raw > lo) else (hi if ep_raw > hi else ep_raw)
-        nearest_res = pqn_exact(
-            path._progress_arr,
-            path._xy_arr,
-            start_p,
-            end_p,
-            ego_w * 0.5,
-            ego_x,
-            ego_y,
-            ego_h,
-            ego_w,
-            ego_l,
-            n_occ,
-            cpp_state,
-            self._ego_token,
-            exact_cap,
-        )
+        if exact_mode:
+            nearest_res = pqn_fn(
+                path._progress_arr,
+                path._xy_arr,
+                start_p,
+                end_p,
+                ego_w * 0.5,
+                ego_x,
+                ego_y,
+                ego_h,
+                ego_w,
+                ego_l,
+                n_occ,
+                cpp_state,
+                self._ego_token,
+                extra_ctx,
+            )
+        else:
+            res = pqn_fn(
+                path._progress_arr,
+                path._xy_arr,
+                start_p,
+                end_p,
+                ego_w * 0.5,
+                ego_x,
+                ego_y,
+                ego_h,
+                ego_w,
+                ego_l,
+                n_occ,
+                self._ego_token,
+                cpp_state,
+                0.005,
+            )
+            if res is None:
+                nearest_res = None
+            elif len(res) == 4:
+                best_gid, best_geom, dist, lazy_delta = res
+                extra_ctx.lazy_count += lazy_delta
+                nearest_res = (best_gid, best_geom, dist)
+            else:
+                tag, lazy_delta = res
+                extra_ctx.lazy_count += lazy_delta
+                if tag is None:
+                    nearest_res = None
+                else:
+                    # Rare tie fallback -> let caller run standard path
+                    return None
         if nearest_res is None:
             return IDMLeadAgentState(
                 progress=hi - ego_progress,
@@ -2593,12 +2670,16 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         self._distances_to_lane_on_route = {}
 
         route_rb_ids_set = set(route_roadblock_ids)
+        sorted_edges_by_rb: Dict[str, List[Any]] = {}
         for block in self._route_roadblocks:
             if block:
                 lanes_on_route = []
                 if not isinstance(block, NuPlanRoadBlockConnector):
-                    block.interior_edges.sort(key=lambda x: x.index)
-                for edge in block.interior_edges:
+                    block_edges = sorted(block.interior_edges, key=lambda x: x.index)
+                else:
+                    block_edges = block.interior_edges
+                sorted_edges_by_rb[block.id] = block_edges
+                for edge in block_edges:
                     self._candidate_lane_edge_ids.append(edge.id)
                     for out in edge.outgoing_edges:
                         if out.parent.id in route_rb_ids_set:
@@ -2624,9 +2705,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     indices_of_lanes_on_route = indices_of_lanes_on_route[0]
                     min_IOLOR = min(list(indices_of_lanes_on_route))
                     max_IOLOR = max(list(indices_of_lanes_on_route))
-                    for idx, edge in enumerate(
-                        block.interior_edges
-                    ):
+                    for idx, edge in enumerate(block_edges):
                         if idx < min_IOLOR:
                             lanes_on_route[idx] = min_IOLOR - idx
                         elif idx > max_IOLOR:
@@ -2648,7 +2727,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 v == 0 for v in self._distances_to_lane_on_route[roadblock.id]
             ):
                 distances_to_route = self._distances_to_lane_on_route[roadblock.id]
-                for lane in roadblock.interior_edges:
+                for lane in sorted_edges_by_rb.get(roadblock.id, roadblock.interior_edges):
                     best_d = None
                     for out in lane.outgoing_edges:
                         next_edge = out.outgoing_edges[0]
@@ -2668,7 +2747,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             lane
             for roadblock in self._route_roadblocks
             if roadblock
-            for lane in roadblock.interior_edges
+            for lane in sorted_edges_by_rb.get(roadblock.id, roadblock.interior_edges)
         ]
         self._route_roadblock_id_set = {rb.id for rb in self._route_roadblocks if rb}
         self._candidate_lane_edge_id_set = set(self._candidate_lane_edge_ids)

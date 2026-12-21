@@ -39,6 +39,15 @@ def _col_to_list(arr: Any) -> List[Any]:
 class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
     """Metric aggregator by implementing weighted sum."""
 
+    _PARQUET_COLUMNS = (
+        "metric_statistics_name",
+        "scenario_name",
+        "scenario_type",
+        "log_name",
+        "planner_name",
+        "metric_score",
+    )
+
     def __init__(
         self,
         name: str,

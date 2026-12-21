@@ -4,6 +4,8 @@ import logging
 import math
 import os
 import random
+import weakref
+from collections import OrderedDict
 from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -60,6 +62,36 @@ from interplan.planning.utils.agent_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_AM_FRAME0_CACHE_MAX = 64
+_AM_FRAME0_STORE_CACHE: "OrderedDict[Tuple[str, Tuple[int, int, int], str], Any]" = OrderedDict()
+_AM_LANE_POLY_CACHE_MAX = 512
+# WeakKeyDictionary keyed by map_api; values store NuPlanPolylineMapObject (Shapely LineString + fid,
+# zero strong ref to map_api) so GC reclaims maps cleanly with zero leaks.
+_AM_MERGED_LANE_POLY_CACHE: "weakref.WeakKeyDictionary[Any, OrderedDict[Tuple[str, float, float, bool], NuPlanPolylineMapObject]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _am_db_sig(log_file: str) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(log_file)
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _get_merged_lane_poly_subcache(
+    map_api: Any,
+) -> Optional["OrderedDict[Tuple[str, float, float, bool], NuPlanPolylineMapObject]"]:
+    try:
+        sub = _AM_MERGED_LANE_POLY_CACHE.get(map_api)
+        if sub is None:
+            sub = OrderedDict()
+            _AM_MERGED_LANE_POLY_CACHE[map_api] = sub
+        return sub
+    except TypeError:
+        return None
 
 
 class _PolylineSeriesShim:
@@ -173,9 +205,21 @@ class AgentsModifier:
         if bundle0 is None and not getattr(self, "_raw_store_frame0_tried", False):
             self._raw_store_frame0_tried = True
             if self.log_file and os.path.isfile(self.log_file) and self.token_list:
-                bundle0 = fetch_raw_tracked_objects_store_from_db(
-                    self.log_file, [self.token_list[0]]
-                )
+                tok0 = self.token_list[0]
+                sig = _am_db_sig(self.log_file)
+                cache_key = (self.log_file, sig, tok0) if sig is not None else None
+                if cache_key is not None:
+                    bundle0 = _AM_FRAME0_STORE_CACHE.get(cache_key)
+                    if bundle0 is not None:
+                        _AM_FRAME0_STORE_CACHE.move_to_end(cache_key)
+                if bundle0 is None:
+                    bundle0 = fetch_raw_tracked_objects_store_from_db(
+                        self.log_file, [tok0]
+                    )
+                    if bundle0 is not None and cache_key is not None:
+                        _AM_FRAME0_STORE_CACHE[cache_key] = bundle0
+                        if len(_AM_FRAME0_STORE_CACHE) > _AM_FRAME0_CACHE_MAX:
+                            _AM_FRAME0_STORE_CACHE.popitem(last=False)
                 self._raw_store_frame0 = bundle0
         return bundle0
 
@@ -228,32 +272,31 @@ class AgentsModifier:
             return self.initial_tracked_objects.get_tracked_objects_of_types(
                 open_loop_types
             )
-        if iteration >= 1 and TrackedObjectType.VEHICLE not in open_loop_types:
-            bundle = self._ensure_raw_store()
-            if bundle is not None:
-                res = materialize_tracked_objects_from_store(
-                    bundle,
-                    self.token_list[iteration],
-                    allowed_cats=frozenset(),
-                    return_tuple=False,
+        if (
+            iteration >= 1
+            and TrackedObjectType.VEHICLE not in open_loop_types
+            and type(self) is AgentsModifier
+        ):
+            # get_tracked_objects_at_iteration(it >= 1) strips all non-vehicles from DB and only
+            # appends self.cones; avoid loading the 300-frame SQLite store when vehicles aren't requested.
+            if iteration >= len(self.token_list):
+                raise IndexError("iteration out of range")
+            if not self.cones:
+                return []
+            cone_reps = sum(
+                1 for t in open_loop_types if t == TrackedObjectType.TRAFFIC_CONE
+            )
+            if cone_reps == 0:
+                return []
+            cone_objs = [
+                StaticObject(
+                    TrackedObjectType.TRAFFIC_CONE,
+                    OrientedBox(location, 0.5, 0.5, 0.5),
+                    metadata,
                 )
-                if res is not None:
-                    if not self.cones:
-                        return []
-                    cone_reps = sum(
-                        1 for t in open_loop_types if t == TrackedObjectType.TRAFFIC_CONE
-                    )
-                    if cone_reps == 0:
-                        return []
-                    cone_objs = [
-                        StaticObject(
-                            TrackedObjectType.TRAFFIC_CONE,
-                            OrientedBox(location, 0.5, 0.5, 0.5),
-                            metadata,
-                        )
-                        for location, metadata in self.cones
-                    ]
-                    return cone_objs * cone_reps if cone_reps > 1 else cone_objs
+                for location, metadata in self.cones
+            ]
+            return cone_objs * cone_reps if cone_reps > 1 else cone_objs
         return self.get_tracked_objects_at_iteration(
             iteration
         ).get_tracked_objects_of_types(open_loop_types)
@@ -458,22 +501,33 @@ class AgentsModifier:
         ego_cy = float(ego_c.y)
         ego_pt = Point(ego_cx, ego_cy) if not fast_mode else None
         ego_outgoing_len = len(self.ego_lane.parent.outgoing_edges)
+        poly_subcache = _get_merged_lane_poly_subcache(self.map_api) if fast_mode else None
         for lane in lanes_to_spawn:
-            list_of_lanes = self.extend_current_lane(
-                lane
-            )  # List of succesive lanes with current lane in center
-            merged_ls = line_merge(
-                MultiLineString(
-                    [l_seg.baseline_path._polyline for l_seg in list_of_lanes]
-                )
-            )
             poly_cap = None
             poly_proj_fn = None
             poly_interp_fn = None
             poly_near_fn = None
             poly_dist_hdg = 0.0
             if fast_mode:
-                polyline = NuPlanPolylineMapObject(_PolylineSeriesShim(merged_ls, "7202"))
+                poly_key = (lane.id, ego_cx, ego_cy, exact_mode)
+                polyline = poly_subcache.get(poly_key) if poly_subcache is not None else None
+                if polyline is not None:
+                    assert poly_subcache is not None
+                    poly_subcache.move_to_end(poly_key)
+                else:
+                    list_of_lanes = self.extend_current_lane(
+                        lane
+                    )  # List of succesive lanes with current lane in center
+                    merged_ls = line_merge(
+                        MultiLineString(
+                            [l_seg.baseline_path._polyline for l_seg in list_of_lanes]
+                        )
+                    )
+                    polyline = NuPlanPolylineMapObject(_PolylineSeriesShim(merged_ls, "7202"))
+                    if poly_subcache is not None:
+                        poly_subcache[poly_key] = polyline
+                        if len(poly_subcache) > _AM_LANE_POLY_CACHE_MAX:
+                            poly_subcache.popitem(last=False)
                 if exact_mode:
                     if hasattr(polyline, "_ensure_exact_cpp_cap"):
                         cpp_p, cap_p = polyline._ensure_exact_cpp_cap()
@@ -495,6 +549,14 @@ class AgentsModifier:
                                 poly_cap = cap_p
                                 poly_dist_hdg = float(polyline._distance_for_heading_estimation)
             else:
+                list_of_lanes = self.extend_current_lane(
+                    lane
+                )  # List of succesive lanes with current lane in center
+                merged_ls = line_merge(
+                    MultiLineString(
+                        [l_seg.baseline_path._polyline for l_seg in list_of_lanes]
+                    )
+                )
                 polyline = NuPlanPolylineMapObject(
                     Series(
                         {

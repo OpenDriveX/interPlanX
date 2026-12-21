@@ -30,7 +30,6 @@ from nuplan.planning.simulation.observation.observation_type import DetectionsTr
 from nuplan.planning.simulation.occupancy_map.abstract_occupancy_map import OccupancyMap
 from nuplan.planning.simulation.occupancy_map.strtree_occupancy_map import STRTreeOccupancyMap
 from nuplan.planning.simulation.path.interpolated_path import InterpolatedPath
-from scipy.spatial.distance import cdist
 from shapely import lib as _shapely_lib
 from shapely.geometry.base import CAP_STYLE
 from shapely.ops import nearest_points
@@ -92,6 +91,138 @@ class IDMAgentManager:
         info = (lane.polygon, lane.get_roadblock_id())
         self._lane_info_cache[lane.id] = info
         return info
+
+    def _resolve_ego_roadblock_fast(
+        self,
+        ego_state: EgoState,
+        ecx: float,
+        ecy: float,
+        ech: float,
+        exact_mode: bool,
+    ) -> Optional[str]:
+        """Resolve ego roadblock ID without allocating ego_state.agent."""
+        last_el = self._last_ego_lane
+        ec = ego_state._car_footprint._center
+        if last_el is not None and isinstance(last_el, NuPlanLane):
+            if _CONTAINS_XY is not None:
+                el_poly, el_rb = self._get_lane_poly_and_rb(last_el)
+                if _CONTAINS_XY(el_poly, ecx, ecy):
+                    return el_rb
+            elif last_el.contains_point(ec):
+                return self._get_lane_poly_and_rb(last_el)[1]
+
+        map_api = self._map_api
+        segments = map_api.get_all_map_objects(ec, SemanticMapLayer.LANE)
+        if not segments:
+            if not map_api.is_in_layer(ec, SemanticMapLayer.INTERSECTION):
+                self._last_ego_lane = None
+                return None
+            segments = map_api.get_all_map_objects(ec, SemanticMapLayer.LANE_CONNECTOR)
+            if not segments:
+                self._last_ego_lane = None
+                return None
+
+        if len(segments) == 1:
+            ego_lane = segments[0]
+        else:
+            best_seg = segments[0]
+            best_diff = math.inf
+            for seg in segments:
+                bl = seg.baseline_path
+                cap_fn = bl._ensure_exact_cpp_cap if exact_mode else bl._ensure_algo_cpp_cap
+                ph: Optional[float] = None
+                if cap_fn is not None:
+                    cpp_c, cap_c = cap_fn()
+                    if cpp_c is not None and cap_c is not None:
+                        n_fn = getattr(
+                            cpp_c,
+                            "exact_polyline_index_nearest_pose_c"
+                            if exact_mode
+                            else "algo_polyline_index_nearest_pose_c",
+                            None,
+                        )
+                        if n_fn is not None:
+                            ph = n_fn(cap_c, ecx, ecy, float(bl._distance_for_heading_estimation))[2]
+                if ph is None:
+                    ph = float(bl.get_nearest_pose_from_position(ec).heading)
+                diff = abs(ph - ech)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_seg = seg
+            ego_lane = best_seg
+        self._last_ego_lane = ego_lane
+        return self._get_lane_poly_and_rb(ego_lane)[1]
+
+    def _can_skip_ego_expanded_early(
+        self,
+        agent: IDMAgent,
+        ego_state: EgoState,
+        ego_roadblock_id: Optional[str],
+        exact_mode: bool,
+        ecx: float,
+        ecy: float,
+    ) -> Tuple[bool, Optional[Tuple[Any, str, float, float, float]]]:
+        """Pure-geometry early skip check (zero RNG side effects, zero ego_exp_geom alloc).
+
+        Returns ``(skip, precomputed_agent_info)`` where ``skip=True`` proves
+        ``_should_remove_ego_expanded`` would unconditionally return ``True`` for this agent
+        regardless of whether its corridor intersects ``ego_expanded``.
+        """
+        if not agent._requires_state_update and agent._fast_state_exact == exact_mode:
+            ax = agent._fast_pose_x
+            ay = agent._fast_pose_y
+            ah = agent._fast_pose_h
+        elif not agent._is_stopped and agent._path is not None and getattr(agent._path, "_fast_enabled", False):
+            p = agent._state.progress
+            lo = agent._fast_path_start
+            hi = agent._fast_path_end
+            bp = lo if not (p > lo) else (hi if p > hi else p)
+            ax, ay, ah = agent._path._fast_interp_pose(bp)
+        else:
+            agent_se2 = agent.to_se2()
+            ax = float(agent_se2.x)
+            ay = float(agent_se2.y)
+            ah = float(agent_se2.heading)
+
+        if _CONTAINS_XY is not None:
+            agent_lane = None
+            last = agent._fast_last_lane
+            if last is not None and last in agent._route:
+                l_poly, l_rb = self._get_lane_poly_and_rb(last)
+                if _CONTAINS_XY(l_poly, ax, ay):
+                    agent_lane = last
+                    agent_lane_poly, agent_lane_rb = l_poly, l_rb
+            if agent_lane is None:
+                for lane in agent._route:
+                    l_poly, l_rb = self._get_lane_poly_and_rb(lane)
+                    if _CONTAINS_XY(l_poly, ax, ay):
+                        agent._fast_last_lane = lane
+                        agent_lane = lane
+                        agent_lane_poly, agent_lane_rb = l_poly, l_rb
+                        break
+                if agent_lane is None:
+                    return False, None
+            if _CONTAINS_XY(agent_lane_poly, ecx, ecy):
+                return True, None
+        else:
+            try:
+                agent_lane = agent._fast_get_current_lane(agent.to_se2().point)
+            except StopIteration:
+                return False, None
+            if agent_lane.contains_point(ego_state.center.point):
+                return True, None
+            agent_lane_poly, agent_lane_rb = self._get_lane_poly_and_rb(agent_lane)
+
+        if ego_roadblock_id == agent_lane_rb:
+            rel_x = (ecx - ax) * math.cos(ah) + (ecy - ay) * math.sin(ah)
+            if rel_x < 0.0:
+                return True, None
+            if self.IDM_agents_behavior == IDMAgentsBehavior.ASSERTIVE:
+                return True, None
+            return False, (agent_lane_poly, agent_lane_rb, ax, ay, ah)
+        if self.IDM_agents_behavior == IDMAgentsBehavior.DEFAULT:
+            return True, None
+        return False, (agent_lane_poly, agent_lane_rb, ax, ay, ah)
 
     def _should_remove_ego_expanded(
         self,
@@ -406,7 +537,9 @@ class IDMAgentManager:
                     if exact_mode:
                         if "ego_expanded" < nearest_res[0]:
                             nearest_res = ("ego_expanded", ego_exp_geom, d_exp)
-                    else:
+                    elif nearest_res[0] != "ego":
+                        # When nearest_res[0] == "ego", both "ego" and "ego_expanded" yield identical
+                        # velocity/heading/distance ("ego" in nearest_id), so skip STRTree tie rebuild.
                         tie_res = self._resolve_ego_expanded_tie_algo(occ, agent_token, agent, ego_exp_geom)
                         if tie_res is not None:
                             nearest_res = tie_res
@@ -758,45 +891,16 @@ class IDMAgentManager:
 
                 keep_ego_exp = False
                 if overlaps_ego_exp_aabb:
-                    # For DEFAULT (no RNG side-effect and never calls ego_exp_geom.intersects),
-                    # short-circuit cheap lane/roadblock/rel_x rules before materializing ego_exp_geom
-                    # or calling C++ corridor intersection.
-                    behavior_skip = False
-                    if self.IDM_agents_behavior == IDMAgentsBehavior.DEFAULT:
-                        if not ego_lane_resolved:
-                            last_el = self._last_ego_lane
-                            ego_pt = ego_state.center
-                            if last_el is not None and isinstance(last_el, NuPlanLane):
-                                if _CONTAINS_XY is not None:
-                                    el_poly, el_rb = self._get_lane_poly_and_rb(last_el)
-                                    in_last_el = bool(_CONTAINS_XY(el_poly, ecx, ecy))
-                                else:
-                                    in_last_el = bool(last_el.contains_point(ego_pt))
-                                    el_rb = self._get_lane_poly_and_rb(last_el)[1] if in_last_el else None
-                            else:
-                                in_last_el = False
-                                el_rb = None
-                            if in_last_el:
-                                ego_roadblock_id = el_rb
-                            else:
-                                ego_lane, _ = get_starting_segment(ego_state.agent, self._map_api)
-                                self._last_ego_lane = ego_lane
-                                ego_roadblock_id = self._get_lane_poly_and_rb(ego_lane)[1] if ego_lane else None
-                            ego_lane_resolved = True
-                        try:
-                            if self._should_remove_ego_expanded(
-                                agent,
-                                ego_state,
-                                ego_roadblock_id,
-                                ego_exp_geom,
-                                exact_mode=exact_mode,
-                                ego_xy=ego_xy_tup,
-                                ego_exp_obb=ego_exp_obb,
-                                obb_hit_c=obb_hit_c,
-                            ):
-                                behavior_skip = True
-                        except StopIteration:
-                            behavior_skip = False
+                    # Pure-geometry early skip (same lane / behind ego / ASSERTIVE same-rb / DEFAULT)
+                    # has zero RNG side effects and avoids building ego_exp_geom or corridor checks!
+                    if not ego_lane_resolved:
+                        ego_roadblock_id = self._resolve_ego_roadblock_fast(
+                            ego_state, ecx, ecy, ech, exact_mode
+                        )
+                        ego_lane_resolved = True
+                    behavior_skip, pre_agent_info = self._can_skip_ego_expanded_early(
+                        agent, ego_state, ego_roadblock_id, exact_mode, ecx, ecy
+                    )
                     if not behavior_skip:
                         if ego_exp_geom is None:
                             if ego_exp_obb is not None:
@@ -834,36 +938,44 @@ class IDMAgentManager:
                         if hit_ego_exp is None:
                             hit_ego_exp = bool(agent._fast_get_path_to_go_buffer().intersects(ego_exp_geom))
                         if hit_ego_exp:
-                            if not ego_lane_resolved:
-                                last_el = self._last_ego_lane
-                                ego_pt = ego_state.center
-                                if last_el is not None and isinstance(last_el, NuPlanLane):
-                                    if _CONTAINS_XY is not None:
-                                        el_poly, el_rb = self._get_lane_poly_and_rb(last_el)
-                                        in_last_el = bool(_CONTAINS_XY(el_poly, ecx, ecy))
+                            if pre_agent_info is not None:
+                                _apoly, agent_lane_rb, ax_p, ay_p, ah_p = pre_agent_info
+                                if ego_roadblock_id == agent_lane_rb:
+                                    # Same roadblock, not same lane, rel_x >= 0, not ASSERTIVE:
+                                    if self.IDM_agents_behavior == IDMAgentsBehavior.MIXED and random.randint(0, 1):
+                                        keep_ego_exp = False
                                     else:
-                                        in_last_el = bool(last_el.contains_point(ego_pt))
-                                        el_rb = self._get_lane_poly_and_rb(last_el)[1] if in_last_el else None
+                                        keep_ego_exp = True
                                 else:
-                                    in_last_el = False
-                                    el_rb = None
-                                if in_last_el:
-                                    ego_roadblock_id = el_rb
-                                else:
-                                    ego_lane, _ = get_starting_segment(ego_state.agent, self._map_api)
-                                    self._last_ego_lane = ego_lane
-                                    ego_roadblock_id = self._get_lane_poly_and_rb(ego_lane)[1] if ego_lane else None
-                                ego_lane_resolved = True
-                            keep_ego_exp = not self._should_remove_ego_expanded(
-                                agent,
-                                ego_state,
-                                ego_roadblock_id,
-                                ego_exp_geom,
-                                exact_mode=exact_mode,
-                                ego_xy=ego_xy_tup,
-                                ego_exp_obb=ego_exp_obb,
-                                obb_hit_c=obb_hit_c,
-                            )
+                                    # Different roadblock, not DEFAULT: remove iff ego_exp_geom intersects agent box
+                                    if ego_exp_obb is not None and obb_hit_c is not None:
+                                        keep_ego_exp = not bool(
+                                            obb_hit_c(
+                                                ego_exp_obb[0],
+                                                ego_exp_obb[1],
+                                                ego_exp_obb[2],
+                                                ego_exp_obb[3],
+                                                ego_exp_obb[4],
+                                                ax_p,
+                                                ay_p,
+                                                ah_p,
+                                                agent._fast_width,
+                                                agent._fast_length,
+                                            )
+                                        )
+                                    else:
+                                        keep_ego_exp = not bool(ego_exp_geom.intersects(agent.polygon))
+                            else:
+                                keep_ego_exp = not self._should_remove_ego_expanded(
+                                    agent,
+                                    ego_state,
+                                    ego_roadblock_id,
+                                    ego_exp_geom,
+                                    exact_mode=exact_mode,
+                                    ego_xy=ego_xy_tup,
+                                    ego_exp_obb=ego_exp_obb,
+                                    obb_hit_c=obb_hit_c,
+                                )
 
                 can_fast_prop = (
                     not keep_ego_exp
@@ -1166,6 +1278,8 @@ class IDMAgentManager:
                 agents_list.append(agent.to_se2().point.array)
             else:
                 agents_list.append(ego_state.center.point.array)
+        from scipy.spatial.distance import cdist
+
         agents: npt.NDArray[np.int32] = np.array(agents_list)
         distances = cdist(np.expand_dims(ego_state.center.point.array, axis=0), agents)
         remove_indices = np.argwhere(distances.flatten() > radius)

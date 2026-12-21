@@ -4,7 +4,7 @@ from typing import List, Optional
 
 from hydra.utils import instantiate
 from nuplan._fast.config import is_fast_enabled
-from nuplan._fast.hydra_fast import compile_instantiate_plan
+from nuplan._fast.hydra_fast import compile_instantiate_plan, fast_has_key, locate_cached
 from nuplan.common.utils.distributed_scenario_filter import (
     DistributedMode,
     DistributedScenarioFilter,
@@ -13,8 +13,8 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import (
     NuPlanScenarioBuilder,
 )
 from nuplan.planning.script.builders.observation_builder import build_observations
-from nuplan.planning.script.builders.planner_builder import build_planners
-from nuplan.planning.script.builders.utils.utils_type import is_target_type
+from nuplan.planning.script.builders.planner_builder import _is_ml_planner_config, build_planners
+from nuplan.planning.script.builders.utils.utils_type import is_target_type, is_TorchModuleWrapper_config
 from nuplan.planning.simulation.callback.abstract_callback import AbstractCallback
 from nuplan.planning.simulation.callback.metric_callback import MetricCallback
 from nuplan.planning.simulation.callback.multi_callback import MultiCallback
@@ -120,17 +120,56 @@ def _build_simulations_impl(
     fast_mode = is_fast_enabled()
     ego_ctrl_plan = compile_instantiate_plan(cfg.ego_controller) if fast_mode else None
     sim_time_plan = compile_instantiate_plan(cfg.simulation_time_controller) if fast_mode else None
+    planner_plans = None
+    if fast_mode and pre_built_planners is None and "planner" in cfg.keys():
+        compiled_p = []
+        all_ok = True
+        for p_cfg in cfg.planner.values():
+            if _is_ml_planner_config(p_cfg):
+                all_ok = False
+                break
+            p_plan = compile_instantiate_plan(p_cfg)
+            if p_plan is None:
+                all_ok = False
+                break
+            p_cls = locate_cached(p_cfg._target_)
+            compiled_p.append((p_plan, bool(getattr(p_cls, "requires_scenario", False))))
+        if all_ok and compiled_p:
+            planner_plans = compiled_p
+
+    obs_plan = None
+    obs_has_behavior_key = False
+    current_obs_behavior = None
+    obs_behavior_mutated = False
+    if fast_mode and not is_TorchModuleWrapper_config(cfg.observation):
+        obs_has_behavior_key = fast_has_key(cfg.observation, "IDM_agents_behavior")
+        if obs_has_behavior_key:
+            current_obs_behavior = cfg.observation["IDM_agents_behavior"]
+        obs_plan = compile_instantiate_plan(cfg.observation)
+
+    has_sim_log_cb = "simulation_log_callback" in cfg.callback
+    sim_log_cb_plan = (
+        compile_instantiate_plan(cfg.callback["simulation_log_callback"])
+        if (fast_mode and has_sim_log_cb)
+        else None
+    )
+    sim_buf_dur = cfg.simulation_history_buffer_duration
 
     # Build a metric metadata file
     for scenario in scenarios:
         # Build planners
         if pre_built_planners is None:
-            if "planner" not in cfg.keys():
-                raise KeyError(
-                    'Planner not specified in config. Please specify a planner using "planner" field.'
-                )
-
-            planners = build_planners(cfg.planner, scenario)
+            if planner_plans is not None:
+                planners = [
+                    p_plan(scenario=scenario) if req_scen else p_plan()
+                    for p_plan, req_scen in planner_plans
+                ]
+            else:
+                if "planner" not in cfg.keys():
+                    raise KeyError(
+                        'Planner not specified in config. Please specify a planner using "planner" field.'
+                    )
+                planners = build_planners(cfg.planner, scenario)
         else:
             planners = pre_built_planners
 
@@ -149,15 +188,32 @@ def _build_simulations_impl(
                 else instantiate(cfg.simulation_time_controller, scenario=scenario)
             )
             if "observation" in scenario.modification:
-                cfg.observation["IDM_agents_behavior"] = \
-                    observation_modification_character_to_command.get(scenario.modification["observation"], "Not_Valid_Observation")
-                if cfg.observation["IDM_agents_behavior"] == "Not_Valid_Observation":
-                    raise ValueError( f"The option \"{scenario.modification['observation']}\" is not a valid option for Observation" )
+                new_beh = observation_modification_character_to_command.get(
+                    scenario.modification["observation"], "Not_Valid_Observation"
+                )
+                if new_beh == "Not_Valid_Observation":
+                    if obs_plan is None:
+                        cfg.observation["IDM_agents_behavior"] = new_beh
+                    raise ValueError(
+                        f"The option \"{scenario.modification['observation']}\" is not a valid option for Observation"
+                    )
+                if obs_plan is not None:
+                    current_obs_behavior = new_beh
+                    obs_has_behavior_key = True
+                    obs_behavior_mutated = True
+                else:
+                    cfg.observation["IDM_agents_behavior"] = new_beh
 
             # Perception
-            observations: AbstractObservation = build_observations(
-                cfg.observation, scenario=scenario
-            )
+            if obs_plan is not None:
+                if obs_has_behavior_key:
+                    observations: AbstractObservation = obs_plan(
+                        scenario=scenario, IDM_agents_behavior=current_obs_behavior
+                    )
+                else:
+                    observations = obs_plan(scenario=scenario)
+            else:
+                observations = build_observations(cfg.observation, scenario=scenario)
 
             # Metric Engine
             metric_engine = metric_engines_map.get(scenario.scenario_type, None)
@@ -170,9 +226,11 @@ def _build_simulations_impl(
             else:
                 stateful_callbacks = []
 
-            if "simulation_log_callback" in cfg.callback:
+            if has_sim_log_cb:
                 stateful_callbacks.append(
-                    instantiate(
+                    sim_log_cb_plan(worker_pool=callbacks_worker)
+                    if sim_log_cb_plan is not None
+                    else instantiate(
                         cfg.callback["simulation_log_callback"],
                         worker_pool=callbacks_worker,
                     )
@@ -189,9 +247,12 @@ def _build_simulations_impl(
             simulation = Simulation(
                 simulation_setup=simulation_setup,
                 callback=MultiCallback(callbacks + stateful_callbacks),
-                simulation_history_buffer_duration=cfg.simulation_history_buffer_duration,
+                simulation_history_buffer_duration=sim_buf_dur,
             )
             simulations.append(SimulationRunner(simulation, planner))
+
+    if obs_behavior_mutated:
+        cfg.observation["IDM_agents_behavior"] = current_obs_behavior
 
     logger.info("Building simulations...DONE!")
     return simulations

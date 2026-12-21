@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 from typing import Any, Optional, Tuple, Type
 
 import numpy as np
@@ -48,6 +49,42 @@ class Simulation:
         planned trajectory of a planner.
     """
 
+    @classmethod
+    def _try_fast_execute_runners(
+        cls,
+        runners: Any,
+        *,
+        worker: Any,
+        num_gpus: Optional[float] = None,
+        num_cpus: Optional[int] = None,
+        exit_on_failure: bool = False,
+        verbose: bool = False,
+    ) -> Any:
+        """Execute an eligible batch of interPlanX runners in native C++20 threads.
+
+        Returns ``None`` in ``NUPLAN_FAST=0``, ``math_exact`` mode, when ``INTERPLAN_CPP=0``,
+        or when any runner uses unsupported planners, callbacks, or custom metrics so
+        ``execute_runners`` falls back transparently to Layer-A execution.
+        """
+        if not is_fast_enabled() or is_exact_math_mode():
+            return None
+        from interplan._fast.native_runner import (
+            execute_native_interplan_batch,
+            is_interplan_cpp_enabled,
+        )
+
+        if not is_interplan_cpp_enabled():
+            return None
+        return execute_native_interplan_batch(
+            runners,
+            cls,
+            worker=worker,
+            num_gpus=num_gpus,
+            num_cpus=num_cpus,
+            exit_on_failure=exit_on_failure,
+            verbose=verbose,
+        )
+
     def __init__(
         self,
         simulation_setup: SimulationSetup,
@@ -78,14 +115,20 @@ class Simulation:
         self._scenario = simulation_setup.scenario
         self._callback = MultiCallback([]) if callback is None else callback
 
-        # History where the steps of a simulation are stored
-        self._history = SimulationHistory(
-            self._scenario.map_api, self._scenario.get_mission_goal()
+        # History where the steps of a simulation are stored (deferred in fast mode so
+        # build_simulations does not eagerly load maps/routes before worker execution).
+        self._history: Optional[SimulationHistory] = (
+            None
+            if is_fast_enabled()
+            else SimulationHistory(
+                self._scenario.map_api, self._scenario.get_mission_goal()
+            )
         )
 
         # Rolling window of past states
         # We add self._scenario.database_interval to the buffer duration here to ensure that the minimum
         # simulation_history_buffer_duration is satisfied
+        self._raw_simulation_history_buffer_duration = simulation_history_buffer_duration
         self._simulation_history_buffer_duration = (
             simulation_history_buffer_duration + self._scenario.database_interval
         )
@@ -112,6 +155,17 @@ class Simulation:
         self._cached_exact_proj_fn: Any = None
         self._cached_algo_proj_fn: Any = None
         self._cached_goal_progress: dict = {}
+        self._last_tl_iter: Optional[int] = None
+        self._last_tl_data: Optional[list] = None
+
+    def _ensure_history(self) -> SimulationHistory:
+        hist = self._history
+        if hist is None:
+            hist = SimulationHistory(
+                self._scenario.map_api, self._scenario.get_mission_goal()
+            )
+            self._history = hist
+        return hist
 
     def __reduce__(self) -> Tuple[Type[Simulation], Tuple[Any, ...]]:
         """
@@ -136,7 +190,8 @@ class Simulation:
         Reset all internal states of simulation.
         """
         # Clear created log
-        self._history.reset()
+        if self._history is not None:
+            self._history.reset()
 
         # Reset all simulation internal members
         self._setup.reset()
@@ -153,6 +208,8 @@ class Simulation:
         self._cached_expert_exact_cap = None
         self._cached_expert_algo_cap = None
         self._cached_goal_progress.clear()
+        self._last_tl_iter = None
+        self._last_tl_data = None
 
     def initialize(self) -> PlannerInitialization:
         """
@@ -161,6 +218,14 @@ class Simulation:
         :return data needed for planner initialization.
         """
         self.reset()
+
+        # Restore per-scenario post-AgentsModifier RNG state so multi-scenario worker
+        # batches produce the exact same RNG stream as isolated single-scenario runs.
+        post_init_rng = getattr(self._scenario, "_post_init_random_state", None)
+        if post_init_rng is not None:
+            random.setstate(post_init_rng)
+
+        self._ensure_history()
 
         # Initialize history from scenario
         self._history_buffer = SimulationHistoryBuffer.initialize_from_scenario(
@@ -204,6 +269,9 @@ class Simulation:
         traffic_light_data = list(
             self._scenario.get_traffic_light_status_at_iteration(iteration.index)
         )
+        if is_fast_enabled():
+            self._last_tl_iter = iteration.index
+            self._last_tl_data = traffic_light_data
         logger.debug(f"Executing {iteration.index}!")
         return PlannerInput(
             iteration=iteration,
@@ -229,13 +297,22 @@ class Simulation:
         # Measurements
         iteration = self._time_controller.get_iteration()
         ego_state, observation = self._history_buffer.current_state
-        traffic_light_status = list(
-            self._scenario.get_traffic_light_status_at_iteration(iteration.index)
-        )
+        if (
+            is_fast_enabled()
+            and self._last_tl_iter == iteration.index
+            and self._last_tl_data is not None
+        ):
+            traffic_light_status = self._last_tl_data
+            self._last_tl_iter = None
+            self._last_tl_data = None
+        else:
+            traffic_light_status = list(
+                self._scenario.get_traffic_light_status_at_iteration(iteration.index)
+            )
 
         # Add new sample to history
         logger.debug(f"Adding to history: {iteration.index}")
-        self._history.add_sample(
+        self._ensure_history().add_sample(
             SimulationHistorySample(
                 iteration, ego_state, trajectory, observation, traffic_light_status
             )
@@ -286,7 +363,7 @@ class Simulation:
         """
         :return History from the simulation.
         """
-        return self._history
+        return self._ensure_history()
 
     @property
     def history_buffer(self) -> SimulationHistoryBuffer:

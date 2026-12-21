@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import random
 import weakref
 from collections import OrderedDict
 from collections.abc import Generator
@@ -173,6 +174,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         ego_vehicle_parameters: VehicleParameters,
         sensor_root: Optional[str] = None,
         modification: Optional[ModDict] = None,
+        lazy_init: bool = False,
     ):
         super().__init__(
             data_root=data_root,
@@ -187,7 +189,65 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             ego_vehicle_parameters=ego_vehicle_parameters,
             sensor_root=sensor_root,
         )
+        self._init_modification_fields(modification, lazy_init=lazy_init)
 
+    @classmethod
+    def _from_discovered(
+        cls,
+        data_root: str,
+        log_file_load_path: str,
+        resolved_log_file: str,
+        log_name: str,
+        initial_lidar_token: str,
+        initial_lidar_timestamp: int,
+        scenario_type: str,
+        map_root: str,
+        map_version: str,
+        map_name: str,
+        scenario_extraction_info: Optional[ScenarioExtractionInfo],
+        ego_vehicle_parameters: VehicleParameters,
+        sensor_root: Optional[str] = None,
+        modification: Optional[ModDict] = None,
+        lazy_init: bool = True,
+    ) -> "ModifiedNuPlanScenario":
+        """Fast internal constructor when log_file, log_name, and extraction_info are pre-validated."""
+        base_fn = getattr(NuPlanScenario, "_from_discovered", None)
+        if base_fn is not None:
+            obj = base_fn.__func__(
+                cls,
+                data_root=data_root,
+                log_file_load_path=log_file_load_path,
+                resolved_log_file=resolved_log_file,
+                log_name=log_name,
+                initial_lidar_token=initial_lidar_token,
+                initial_lidar_timestamp=initial_lidar_timestamp,
+                scenario_type=scenario_type,
+                map_root=map_root,
+                map_version=map_version,
+                map_name=map_name,
+                scenario_extraction_info=scenario_extraction_info,
+                ego_vehicle_parameters=ego_vehicle_parameters,
+                sensor_root=sensor_root,
+            )
+            obj._init_modification_fields(modification, lazy_init=lazy_init)
+            return obj
+        return cls(
+            data_root=data_root,
+            log_file_load_path=log_file_load_path,
+            initial_lidar_token=initial_lidar_token,
+            initial_lidar_timestamp=initial_lidar_timestamp,
+            scenario_type=scenario_type,
+            map_root=map_root,
+            map_version=map_version,
+            map_name=map_name,
+            scenario_extraction_info=scenario_extraction_info,
+            ego_vehicle_parameters=ego_vehicle_parameters,
+            sensor_root=sensor_root,
+            modification=modification,
+            lazy_init=lazy_init,
+        )
+
+    def _init_modification_fields(self, modification: Optional[ModDict], lazy_init: bool = False) -> None:
         if isinstance(modification, dict):
             modification = ModDict(modification)
 
@@ -198,7 +258,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             "modification_details_dictionary"
         )
         self.mod_details = (
-            mod_details_dict.get(initial_lidar_token) if mod_details_dict else None
+            mod_details_dict.get(self._initial_lidar_token) if mod_details_dict else None
         )
 
         self._map_modification_character_to_command = {
@@ -223,6 +283,8 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         # Add modification attribute in case the scenario is modified this contains how the scenario should be change
         # Eg. if it contains "goal":"left" then the new goal of the scenario should go to the left
         self.modification: Dict = modification.dictionary
+        self._augment_agents_flag: bool = bool(modification.augment_agents())
+        self._lazy_init: bool = bool(lazy_init)
 
         # Get goal location if necessary
         if "goal" in modification.dictionary:
@@ -243,9 +305,31 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             self.goal_location = None
 
         self._fast_mod_ego_cache: Dict[int, EgoState] = {}
+        self._cached_mission_goal_key: Optional[Any] = None
+        self._cached_mission_goal_val: Optional[StateSE2] = None
+        self._agents_modifier_ready: bool = False
+        self._agents_modifier_val: Optional[AgentsModifier] = None
+        self._modified_initial_ego_speed_val: Optional[float] = None
+        self._post_init_random_state_val: Optional[Any] = None
+        self._expert_route_ready: bool = False
+        self._expert_route_roadblock_ids_val: Optional[List[str]] = None
+        self._expert_route_lane_sequence_val: Optional[List[LaneGraphEdgeMapObject]] = None
 
-        # Get ego_lane and initial ego state without bulk-fetching all 300 ego poses during discovery.
+        if not (lazy_init and is_fast_enabled()):
+            self._ensure_agents_modifier()
+            self._ensure_expert_route()
+
+    def _ensure_agents_modifier(self) -> None:
+        if self._agents_modifier_ready:
+            return
+        self._agents_modifier_ready = True
         fast_mode = is_fast_enabled()
+        if not self._augment_agents_flag:
+            self._agents_modifier_val = None
+            self._modified_initial_ego_speed_val = None
+            self._post_init_random_state_val = None
+            return
+
         ego_state_0: Optional[EgoState] = None
         if fast_mode:
             db_sig = _db_file_sig(self._log_file)
@@ -293,35 +377,109 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                 self.map_api, extract_ego_center([super().get_ego_state_at_iteration(0)])
             )[0]), None)
 
-        # Initialize agent modifier if necessary
-        if modification.augment_agents():
-            self.agents_modifier = AgentsModifier(
-                modification.dictionary,
-                self.map_api,
-                self._log_file,
-                self._lidarpc_tokens,
-                self.mod_details,
-                ego_lane=ego_lane,
-                ego_state=ego_state_0,
-            )
-            (
-                _,
-                self.modified_initial_ego_speed,
-            ) = self._get_initial_tracked_objects_and_ego_speed()
-        else:
-            self.agents_modifier = None
-            self.modified_initial_ego_speed = None
-
+        self._agents_modifier_val = AgentsModifier(
+            self.modification,
+            self.map_api,
+            self._log_file,
+            self._lidarpc_tokens,
+            self.mod_details,
+            ego_lane=ego_lane,
+            ego_state=ego_state_0,
+        )
         (
-            self.expert_route_roadblock_ids,
-            self.expert_route_lane_sequence,
+            _,
+            self._modified_initial_ego_speed_val,
+        ) = self._get_initial_tracked_objects_and_ego_speed()
+        self._post_init_random_state_val = random.getstate()
+
+    def _ensure_expert_route(self) -> None:
+        if self._expert_route_ready:
+            return
+        self._expert_route_ready = True
+        (
+            self._expert_route_roadblock_ids_val,
+            self._expert_route_lane_sequence_val,
         ) = self._initialize_expert_route_plan()
+
+    @property
+    def agents_modifier(self) -> Optional[AgentsModifier]:
+        if not self._agents_modifier_ready:
+            self._ensure_agents_modifier()
+        return self._agents_modifier_val
+
+    @agents_modifier.setter
+    def agents_modifier(self, value: Optional[AgentsModifier]) -> None:
+        self._agents_modifier_val = value
+        self._agents_modifier_ready = True
+
+    @property
+    def modified_initial_ego_speed(self) -> Optional[float]:
+        if not self._agents_modifier_ready:
+            self._ensure_agents_modifier()
+        return self._modified_initial_ego_speed_val
+
+    @modified_initial_ego_speed.setter
+    def modified_initial_ego_speed(self, value: Optional[float]) -> None:
+        self._modified_initial_ego_speed_val = value
+        self._agents_modifier_ready = True
+
+    @property
+    def _post_init_random_state(self) -> Optional[Any]:
+        if not self._agents_modifier_ready:
+            self._ensure_agents_modifier()
+        return self._post_init_random_state_val
+
+    @_post_init_random_state.setter
+    def _post_init_random_state(self, value: Optional[Any]) -> None:
+        self._post_init_random_state_val = value
+        self._agents_modifier_ready = True
+
+    @property
+    def expert_route_roadblock_ids(self) -> List[str]:
+        if not self._expert_route_ready:
+            self._ensure_expert_route()
+        return self._expert_route_roadblock_ids_val  # type: ignore[return-value]
+
+    @expert_route_roadblock_ids.setter
+    def expert_route_roadblock_ids(self, value: List[str]) -> None:
+        self._expert_route_roadblock_ids_val = value
+        self._expert_route_ready = True
+
+    @property
+    def expert_route_lane_sequence(self) -> List[LaneGraphEdgeMapObject]:
+        if not self._expert_route_ready:
+            self._ensure_expert_route()
+        return self._expert_route_lane_sequence_val  # type: ignore[return-value]
+
+    @expert_route_lane_sequence.setter
+    def expert_route_lane_sequence(self, value: List[LaneGraphEdgeMapObject]) -> None:
+        self._expert_route_lane_sequence_val = value
+        self._expert_route_ready = True
 
     def __reduce__(self) -> Tuple[Type[NuPlanScenario], Tuple[Any, ...]]:
         """
         Hints on how to reconstruct the object when pickling.
         :return: Object type and constructor arguments to be used.
         """
+        if self._lazy_init and is_fast_enabled():
+            return (
+                self.__class__,
+                (
+                    self._data_root,
+                    self._log_file_load_path,
+                    self._initial_lidar_token,
+                    self._initial_lidar_timestamp,
+                    self._scenario_type,
+                    self._map_root,
+                    self._map_version,
+                    self._map_name,
+                    self._scenario_extraction_info,
+                    self._ego_vehicle_parameters,
+                    self._sensor_root,
+                    self.modification,
+                    True,
+                ),
+            )
         return (
             self.__class__,
             (
@@ -477,6 +635,24 @@ class ModifiedNuPlanScenario(NuPlanScenario):
     def get_mission_goal(self) -> Optional[StateSE2]:
         if "goal" not in self.modification.keys():
             return super().get_expert_goal_state()
+        if is_fast_enabled():
+            seq = self.expert_route_lane_sequence
+            goal_loc = self.goal_location
+            gkey = (
+                id(seq),
+                seq[-1].id if seq else None,
+                (float(goal_loc.x), float(goal_loc.y)) if goal_loc is not None else None,
+                is_exact_math_mode(),
+            )
+            if self._cached_mission_goal_key == gkey and self._cached_mission_goal_val is not None:
+                return self._cached_mission_goal_val
+            if goal_loc is not None:
+                val = seq[-1].baseline_path.get_nearest_pose_from_position(goal_loc)
+            else:
+                val = seq[-1].baseline_path.discrete_path[-1]
+            self._cached_mission_goal_key = gkey
+            self._cached_mission_goal_val = val
+            return val
         elif self.goal_location:
             return self.expert_route_lane_sequence[
                 -1

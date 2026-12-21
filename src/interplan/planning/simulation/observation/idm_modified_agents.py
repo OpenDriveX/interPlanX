@@ -84,10 +84,20 @@ class IDMAgents(AbstractObservation):
 
         self.IDM_agents_behavior = IDM_agents_behavior
 
-        self.ego_state = scenario.initial_ego_state
+        self._ego_state: Optional[Any] = None if is_fast_enabled() else scenario.initial_ego_state
         self._cached_open_loop: Optional[
             Tuple[int, Any, Tuple[int, int], bool, List[TrackedObject]]
         ] = None
+
+    @property
+    def ego_state(self) -> Any:
+        if self._ego_state is None:
+            self._ego_state = self._scenario.initial_ego_state
+        return self._ego_state
+
+    @ego_state.setter
+    def ego_state(self, value: Any) -> None:
+        self._ego_state = value
 
     def __getstate__(self) -> Dict[str, Any]:
         """Exclude transient one-shot open-loop cache when pickling."""
@@ -202,14 +212,14 @@ class IDMAgents(AbstractObservation):
         traffic_light_status: Dict[TrafficLightStatusType, List[str]] = defaultdict(
             list
         )
-
         for data in traffic_light_data:
             traffic_light_status[data.status].append(str(data.lane_connector_id))
 
-        self.ego_state, _ = history.current_state
+        ego_st, _ = history.current_state
+        self._ego_state = ego_st
         open_loop_detections = self._get_open_loop_track_objects(self.current_iteration)
         self._get_idm_agent_manager().propagate_agents(
-            self.ego_state,
+            ego_st,
             tspan,
             self.current_iteration,
             traffic_light_status,
@@ -221,7 +231,7 @@ class IDMAgents(AbstractObservation):
             # populated only after propagate_agents() succeeds and keyed by strong ego_state ref + mode.
             self._cached_open_loop = (
                 self.current_iteration,
-                self.ego_state,
+                ego_st,
                 self._track_id_state(),
                 is_exact_math_mode(),
                 open_loop_detections,

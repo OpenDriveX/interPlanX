@@ -248,6 +248,12 @@ class LaneChangesToGoalStatistics(MetricBase):
                     )
                     for cand in candidate_lanes
                 ]
+                sde = [
+                    cand.left_boundary.discrete_path[0].distance_to(
+                        current_lane.right_boundary.discrete_path[0]
+                    )
+                    for cand in candidate_lanes
+                ]
             else:  # side == "left"
                 fde = [
                     cand.right_boundary.discrete_path[-1].distance_to(
@@ -255,10 +261,22 @@ class LaneChangesToGoalStatistics(MetricBase):
                     )
                     for cand in candidate_lanes
                 ]
+                sde = [
+                    cand.right_boundary.discrete_path[0].distance_to(
+                        current_lane.left_boundary.discrete_path[0]
+                    )
+                    for cand in candidate_lanes
+                ]
             if min(fde) > 0.1:
                 return None
-            else:
-                return candidate_lanes[fde.index(min(fde))]
+            # Deterministic geometric tie-break: prefer candidates that also start adjacent
+            # (parallel connectors share start boundaries, unlike same-incoming Y-splits),
+            # then break remaining ties deterministically by lane ID.
+            best_idx = min(
+                range(len(candidate_lanes)),
+                key=lambda i: (fde[i], sde[i], str(candidate_lanes[i].id)),
+            )
+            return candidate_lanes[best_idx]
 
         def _get_candidates(
             current_lane: LaneGraphEdgeMapObject, side: str
@@ -275,7 +293,13 @@ class LaneChangesToGoalStatistics(MetricBase):
             candidates.extend(
                 [out_edge for p in previous_lanes_of_adjacent for out_edge in p.outgoing_edges]
             )
-            return list(set([c for c in candidates if c.id != current_lane.id]))
+            seen_ids = set()
+            unique_candidates: List[LaneGraphEdgeMapObject] = []
+            for c in candidates:
+                if c.id != current_lane.id and c.id not in seen_ids:
+                    seen_ids.add(c.id)
+                    unique_candidates.append(c)
+            return unique_candidates
 
         # Search for adjacent lanes. An adjacent lane can be obtained
         # 1) by current_lane.adjacent_edges
