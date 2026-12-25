@@ -763,15 +763,12 @@ struct Polyline2D {
         if (pts.empty()) return {0.0, 0.0, 0.0};
         const double s = project(px, py);
         const Vec2 p0 = interpolate_xy(s);
-        double s1 = s;
-        double s2 = s + dist_hdg;
-        if (s2 > total_length) {
-            s1 = std::max(0.0, s - dist_hdg);
-            s2 = s;
+        const Vec2 p2 = interpolate_xy(s + dist_hdg);
+        if (p0.x == p2.x && p0.y == p2.y) {
+            const Vec2 p1 = interpolate_xy(s - dist_hdg);
+            return {p0.x, p0.y, std::atan2(p0.y - p1.y, p0.x - p1.x)};
         }
-        const Vec2 a = interpolate_xy(s1);
-        const Vec2 b = interpolate_xy(s2);
-        return {p0.x, p0.y, std::atan2(b.y - a.y, b.x - a.x)};
+        return {p0.x, p0.y, std::atan2(p2.y - p0.y, p2.x - p0.x)};
     }
 
     // Exact InterpolatedPath.get_state_at_progress (linear interp on x, y, unwrapped heading -> principal_value)

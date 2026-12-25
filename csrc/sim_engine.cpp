@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <deque>
 #include <limits>
 #include <unordered_map>
@@ -293,6 +294,7 @@ struct InitialObj {
     double vx{0.0};
     double vy{0.0};
     int32_t track_id{0};
+    int32_t tok_idx{-1};
     uint64_t track_key{0};  // unique numeric token id (replaces hex strings!)
     std::string track_token;
 };
@@ -303,13 +305,21 @@ struct ActivePedestrian {
     double heading{0.0};
     double total_len{0.0};
     int32_t track_id{0};
+    int32_t tok_idx{-1};
     int iter_to_activate{0};  // 0 = not yet active
 };
 
 struct ActiveCone {
     OBB box{};
     int32_t track_id{0};
+    int32_t tok_idx{-1};
 };
+
+inline std::string format_hex16(uint64_t v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%16llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
 
 // Build exact 2s constant-velocity flat-buffer corridor (matching agent_utils.get_agent_constant_velocity_flat_buffer)
 inline FlatCorridor make_flat_buffer_corridor(const OBB& box, double vx, double vy, double seconds = 2.0) {
@@ -510,13 +520,6 @@ inline void solve_curv_tridiag(
     }
 }
 
-struct PlannedTrajSample {
-    int64_t t_us{0};
-    double ra_x{0.0};
-    double ra_y{0.0};
-    double heading{0.0};
-};
-
 inline std::pair<double, double> lqr_track_step(
     const SimEgoState& cur_ego,
     const std::vector<PlannedTrajSample>& traj,
@@ -699,6 +702,7 @@ inline SimEgoState bicycle_step(
 // ============================================================================
 struct NativeIdmAgent {
     int32_t track_id{0};
+    int32_t tok_idx{-1};
     uint64_t track_key{0};
     AgentBehavior behavior{AgentBehavior::DEFAULT};
     bool is_stopped{false};
@@ -1620,606 +1624,64 @@ struct NativeMobilPlanner {
 
 }  // namespace
 
-SimResult simulate_scenario(
-    const ScenarioSpec& spec,
-    const NativeMap& map,
-    const BaseScenarioDbData& db) {
-    SimResult res{};
-    const size_t n_frames = db.lidar_tokens.size();
-    if (n_frames == 0 || db.expert_ego.empty()) {
-        res.error = "empty base scenario DB data";
-        return res;
-    }
+struct NativeSimSession::Impl {
+    std::shared_ptr<const NativeMap> owned_map;
+    std::shared_ptr<const BaseScenarioDbData> owned_db;
+    const NativeMap* map_ptr{nullptr};
+    const BaseScenarioDbData* db_ptr{nullptr};
+    ScenarioSpec spec;
+    SimResult res;
 
-    const ControllerParams& cp = spec.controller;
-    const auto& ep0 = db.expert_ego[0];
-    SimEgoState ego0 = make_ego_from_rear_axle(
-        ep0.timestamp_us, ep0.x, ep0.y, ep0.heading,
-        ep0.vx, ep0.vy, ep0.ax, ep0.ay,
-        0.0, 0.0, 0.0, 0.0, cp);
+    std::vector<std::string> track_tokens;
+    std::unordered_map<std::string, int32_t> str_tok_to_idx;
+    std::vector<int64_t> route_roadblock_fids;
+    std::vector<int32_t> expert_rb_indices;
+    bool has_mission_goal{false};
+    Pose2D mission_goal{};
 
-    // ------------------------------------------------------------------------
-    // 1. AgentsModifier (exact frame-0 setup & RNG sequence!)
-    // ------------------------------------------------------------------------
+    Polyline2D mod_expert_poly;
+    double goal_prog_on_expert{0.0};
+
     PyRandom rng;
-    std::vector<InitialObj> initial_objs;
+    std::vector<NativeIdmAgent> idm_agents;
     std::vector<ActivePedestrian> pedestrians;
     std::vector<ActiveCone> cones;
-    double modified_ego_speed = ego0.speed();
-    bool has_modified_ego_speed = false;
+    bool want_cones{false};
 
-    int32_t ego_lane_idx = -1;
-    {
-        auto r0 = native_get_route(map, {{ego0.cx, ego0.cy}});
-        if (!r0.empty() && !r0[0].empty()) ego_lane_idx = r0[0][0];
-        if (ego_lane_idx < 0) ego_lane_idx = map.get_starting_segment(ego0.cx, ego0.cy, ego0.heading).first;
-    }
+    std::vector<SimEgoState> past_ego;
+    std::vector<std::vector<SimObsObject>> past_obs;
 
-    int32_t max_track_id = 1;
-    uint64_t next_tok_key = 1000000ULL;
-    std::unordered_map<std::string, uint64_t> str_tok_to_key;
-    auto intern_tok = [&](const std::string& s) -> uint64_t {
-        auto [it, ins] = str_tok_to_key.emplace(s, next_tok_key);
-        if (ins) ++next_tok_key;
-        return it->second;
-    };
+    SimEgoState cur_ego{};
+    std::vector<SimObsObject> cur_ol;
+    std::vector<SimObsObject> cur_obs;
+    size_t cur_iter{0};
+    size_t n_frames{0};
+    bool running{false};
 
-    if (spec.augment_agents) {
-        rng.seed_str(db.lidar_tokens[0]);
-
-        // Load frame-0 DB objects, keep max_track_id across ALL frame-0 DB objects
-        for (const auto& o : db.frame0_objects) {
-            if (o.track_id > max_track_id) max_track_id = o.track_id;
-        }
-        // delete_objects(delete_pedestrians=True): keep ONLY VEHICLE
-        for (const auto& o : db.frame0_objects) {
-            if (o.type != ObjType::VEHICLE) continue;
-            InitialObj io{};
-            io.type = ObjType::VEHICLE;
-            io.is_modified = false;
-            io.behavior = AgentBehavior::DEFAULT;
-            io.box = OBB::make(o.x, o.y, o.yaw, o.width, o.length);
-            io.height = o.height;
-            io.vx = o.vx;
-            io.vy = o.vy;
-            io.track_id = o.track_id;
-            io.track_token = o.track_token_hex;
-            io.track_key = intern_tok(o.track_token_hex);
-            initial_objs.push_back(std::move(io));
-        }
-
-        std::deque<InitialObj> deleted_agents;
-        auto delete_pct = [&](double pct) {
-            std::vector<size_t> veh_indices;
-            for (size_t i = 0; i < initial_objs.size(); ++i) {
-                if (initial_objs[i].type == ObjType::VEHICLE) veh_indices.push_back(i);
-            }
-            const size_t n_del = static_cast<size_t>(static_cast<int>((1.0 - pct) * static_cast<double>(veh_indices.size())));
-            auto sampled = rng.sample_indices(veh_indices.size(), n_del);
-            std::vector<bool> is_del(initial_objs.size(), false);
-            deleted_agents.clear();
-            for (size_t si : sampled) {
-                const size_t idx = veh_indices[si];
-                is_del[idx] = true;
-                deleted_agents.push_back(initial_objs[idx]);
-            }
-            std::vector<InitialObj> kept;
-            kept.reserve(initial_objs.size() - n_del);
-            for (size_t i = 0; i < initial_objs.size(); ++i) {
-                if (!is_del[i]) kept.push_back(std::move(initial_objs[i]));
-            }
-            initial_objs.swap(kept);
-        };
-
-        // Maintain ext_occ flat buffers lazily just like AgentsModifier
-        struct ExtOccEntry {
-            uint64_t track_key{0};
-            FlatCorridor flat_corr{};
-        };
-        std::vector<ExtOccEntry> ext_occ;
-        bool ext_occ_built = false;
-        auto ensure_ext_occ = [&]() {
-            if (ext_occ_built) return;
-            ext_occ_built = true;
-            ext_occ.clear();
-            for (const auto& io : initial_objs) {
-                OBB b = io.box;
-                if (!io.is_modified) {
-                    auto [eidx, _p] = map.get_starting_segment(b.cx, b.cy, b.heading);
-                    if (eidx < 0) continue;
-                    const Pose2D sp = map.edges[static_cast<size_t>(eidx)].baseline.nearest_pose(b.cx, b.cy);
-                    b = OBB::make(sp.x, sp.y, sp.heading, b.width, b.length);
-                }
-                ext_occ.push_back({io.track_key, make_flat_buffer_corridor(b, io.vx, io.vy, 2.0)});
-            }
-        };
-
-        auto add_agent_in_location = [&](const Pose2D& loc, double speed, AgentBehavior beh, bool is_bus) {
-            // Exact agents_modifier.py:760: if speed (truthy!) -> use original ego rear_axle_velocity_2d!
-            const double avx = (speed != 0.0) ? ep0.vx : 0.0;
-            const double avy = (speed != 0.0) ? ep0.vy : 0.0;
-            InitialObj ag{};
-            ag.type = ObjType::VEHICLE;
-            ag.is_modified = true;
-            ag.behavior = beh;
-            ag.vx = avx;
-            ag.vy = avy;
-            if (!deleted_agents.empty()) {
-                InitialObj src = std::move(deleted_agents.front());
-                deleted_agents.pop_front();
-                const double l = is_bus ? 7.455735206604004 : src.box.length;
-                const double w = is_bus ? 2.0785977840423584 : src.box.width;
-                const double h = is_bus ? 1.951879620552063 : src.height;
-                ag.box = OBB::make(loc.x, loc.y, loc.heading, w, l);
-                ag.height = h;
-                ag.track_id = src.track_id;
-                ag.track_key = src.track_key;
-                ag.track_token = std::move(src.track_token);
-            } else {
-                const double l = is_bus ? 7.455735206604004 : cp.veh_length;
-                const double w = is_bus ? 2.0785977840423584 : cp.veh_width;
-                const double h = is_bus ? 1.951879620552063 : cp.veh_height;
-                ag.box = OBB::make(loc.x, loc.y, loc.heading, w, l);
-                ag.height = h;
-                ++max_track_id;
-                ag.track_id = max_track_id;
-                (void)rng.randrange_hex64();  // token
-                const uint64_t ttok = rng.randrange_hex64();  // track_token
-                ag.track_key = 0x8000000000000000ULL | (ttok & 0x7FFFFFFFFFFFFFFFULL);
-            }
-
-            ensure_ext_occ();
-            FlatCorridor cand_flat = make_flat_buffer_corridor(ag.box, ag.vx, ag.vy, 2.0);
-            std::unordered_set<uint64_t> hit_keys;
-            for (const auto& e : ext_occ) {
-                if (cand_flat.intersects_corridor(e.flat_corr)) {
-                    hit_keys.insert(e.track_key);
-                }
-            }
-            if (!hit_keys.empty()) {
-                const int32_t loc_rb = map.get_one_roadblock_at(loc.x, loc.y);
-                const int32_t ego_rb = (ego_lane_idx >= 0) ? map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb : -1;
-                if (beh != AgentBehavior::STOPPED && loc_rb != ego_rb) {
-                    return;
-                } else if (beh == AgentBehavior::STOPPED) {
-                    std::unordered_set<uint64_t> removed;
-                    std::vector<InitialObj> kept;
-                    kept.reserve(initial_objs.size());
-                    for (auto& io : initial_objs) {
-                        if (hit_keys.count(io.track_key) && !(io.is_modified && io.behavior == AgentBehavior::STOPPED)) {
-                            removed.insert(io.track_key);
-                        } else {
-                            kept.push_back(std::move(io));
-                        }
-                    }
-                    initial_objs.swap(kept);
-                    if (!removed.empty()) {
-                        ext_occ.erase(
-                            std::remove_if(ext_occ.begin(), ext_occ.end(),
-                                           [&](const ExtOccEntry& e) { return removed.count(e.track_key) > 0; }),
-                            ext_occ.end());
-                    }
-                }
-            }
-            ext_occ.push_back({ag.track_key, std::move(cand_flat)});
-            initial_objs.push_back(std::move(ag));
-        };
-
-        if (spec.has_amount_of_agents) {
-            delete_pct(spec.amount_of_agents);
-            ext_occ_built = false;
-        } else if (spec.has_density) {
-            delete_pct(0.0);
-            ext_occ_built = false;
-
-            const int max_dist = (spec.density_char == 'h') ? 33 : (spec.density_char == 'm') ? 50 : 100;
-            std::vector<int32_t> lanes_to_spawn;
-            if (ego_lane_idx < 0 || map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb < 0) return res;
-            const int32_t ego_rb_idx = map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb;
-            const auto& ego_rb = map.roadblocks[static_cast<size_t>(ego_rb_idx)];
-            lanes_to_spawn = ego_rb.interior_edges;
-            for (const auto& pt : spec.roadblock_spawn_pts) {
-                const int32_t rbi = map.get_one_roadblock_at(pt.x, pt.y);
-                if (rbi >= 0) {
-                    const auto& ie = map.roadblocks[static_cast<size_t>(rbi)].interior_edges;
-                    lanes_to_spawn.insert(lanes_to_spawn.end(), ie.begin(), ie.end());
-                }
-            }
-            const size_t ego_outgoing_len = ego_rb.outgoing.size();
-            std::vector<std::pair<Pose2D, double>> to_spawn;
-            for (int32_t lidx : lanes_to_spawn) {
-                const auto& lane = map.edges[static_cast<size_t>(lidx)];
-                const double ego_p_lane = lane.baseline.project(ego0.cx, ego0.cy);
-                auto back_seq = extend_lane_dir(map, lidx, ego_p_lane, false, 50.0);
-                auto fwd_seq = extend_lane_dir(map, lidx, ego_p_lane, true, 50.0);
-                back_seq.insert(back_seq.end(), fwd_seq.begin() + 1, fwd_seq.end());
-                Polyline2D merged = merge_lane_baselines(map, back_seq);
-                const double ego_progress = merged.project(ego0.cx, ego0.cy);
-                const double poly_len = merged.total_length;
-                double progress_along_line = poly_len;
-                const bool is_ego_lane = (lidx == ego_lane_idx);
-                const double lane_sl = (lane.has_speed_limit && lane.speed_limit_mps > 0.0) ? lane.speed_limit_mps : 0.0;
-                int position = 0;
-                double speed = 0.0;
-
-                while (progress_along_line > 0.0) {
-                    double dist_lead = static_cast<double>(rng.randrange(10, max_dist));
-                    progress_along_line -= dist_lead;
-                    if (progress_along_line < 0.0) continue;
-                    if (is_ego_lane && std::abs(progress_along_line - ego_progress) < 10.0) {
-                        dist_lead += progress_along_line - ego_progress;
-                        progress_along_line = ego_progress;
-                    }
-                    if (position == 0) {
-                        if (ego_outgoing_len == 1) {
-                            speed = (lane_sl > 0.0) ? lane_sl : 10.0;
-                        } else {
-                            speed = std::sqrt((2.0 / 3.0) * std::abs(poly_len - progress_along_line) * spec.am_acomf);
-                        }
-                    } else {
-                        const double rt = std::max(rng.gauss(0.25, 0.05), 0.1);
-                        const double alfa = 3.0 / (2.0 * spec.am_dmax);
-                        const double v_lead = speed;
-                        speed = (-rt + std::sqrt(rt * rt + 4.0 * alfa * (alfa * v_lead * v_lead + dist_lead))) / (2.0 * alfa);
-                        speed = std::min(dist_lead / 2.0, speed);
-                    }
-                    speed = speed + rng.gauss(0.0, 1.0);
-                    if (lane_sl > 0.0) speed = std::min(speed, lane_sl);
-                    speed = std::max(speed, 0.0);
-
-                    if (progress_along_line - ego_progress == 0.0) {
-                        modified_ego_speed = speed;
-                        has_modified_ego_speed = true;
-                    } else {
-                        const Vec2 ipt = merged.interpolate_xy(progress_along_line);
-                        const Pose2D st_p = merged.nearest_pose(ipt.x, ipt.y);
-                        to_spawn.emplace_back(st_p, speed);
-                    }
-                    ++position;
-                }
-            }
-            for (const auto& [loc, spd] : to_spawn) {
-                add_agent_in_location(loc, spd, AgentBehavior::DEFAULT, false);
-            }
-            for (const auto& ex : spec.extra_agents) {
-                Pose2D loc{ex.x, ex.y, 0.0};
-                if (ex.snap) {
-                    std::vector<int32_t> objs;
-                    native_get_current_route_objects(map, ex.x, ex.y, objs);
-                    if (!objs.empty()) loc = map.edges[static_cast<size_t>(objs[0])].baseline.nearest_pose(ex.x, ex.y);
-                }
-                add_agent_in_location(loc, ex.speed, ex.behavior, false);
-            }
-        }
-
-        if (spec.has_special_scenario) {
-            if (!spec.has_density) {
-                delete_pct(0.0);
-                ext_occ_built = false;
-            }
-            for (const auto& sv : spec.stopped_vehicles) {
-                add_agent_in_location(sv, 0.0, AgentBehavior::STOPPED, false);
-            }
-            for (const auto& sb : spec.stopped_buses) {
-                add_agent_in_location(sb, 0.0, AgentBehavior::STOPPED, true);
-            }
-            for (const auto& ps : spec.pedestrians) {
-                ActivePedestrian ap{};
-                ap.start_pt = {ps.x0, ps.y0};
-                ap.end_pt = {ps.x1, ps.y1};
-                ap.heading = principal_value(std::atan2(ps.y1 - ps.y0, ps.x1 - ps.x0));
-                ap.total_len = std::hypot(ps.x1 - ps.x0, ps.y1 - ps.y0);
-                (void)rng.randrange_hex64();
-                ap.track_id = static_cast<int32_t>(rng.randint(100, 1000));
-                (void)rng.randrange_hex64();
-                ap.iter_to_activate = ps.iter_to_activate;
-                pedestrians.push_back(ap);
-                res.obstacle_pedestrians.push_back(ap.end_pt);
-            }
-            for (const auto& cs : spec.cones) {
-                ActiveCone ac{};
-                ac.box = OBB::make(cs.x, cs.y, cs.yaw, 0.5, 0.5);
-                (void)rng.randrange_hex64();
-                ac.track_id = static_cast<int32_t>(rng.randint(100, 1000));
-                (void)rng.randrange_hex64();
-                cones.push_back(ac);
-                res.obstacle_cones.push_back({cs.x, cs.y});
-            }
-        }
-
-        // ModifiedNuPlanScenario.initial_ego_state sets rear_axle_velocity_2d.x = modified_ego_speed
-        // where default modified_ego_speed = ego_state.dynamic_car_state.speed (= hypot(vx, vy))!
-        const double eff_ego_speed = has_modified_ego_speed ? modified_ego_speed : ego0.speed();
-        if (eff_ego_speed != 0.0) {
-            ego0.vx = eff_ego_speed;
-        }
-        for (const auto& io : initial_objs) {
-            if (io.is_modified && io.behavior == AgentBehavior::STOPPED) {
-                res.obstacle_stopped_vehicles.push_back({io.box.cx, io.box.cy});
-            }
-        }
-    } else {
-        for (const auto& o : db.frame0_objects) {
-            InitialObj io{};
-            io.type = o.type;
-            io.is_modified = false;
-            io.box = OBB::make(o.x, o.y, o.yaw, o.width, o.length);
-            io.height = o.height;
-            io.vx = o.vx;
-            io.vy = o.vy;
-            io.track_id = o.track_id;
-            io.track_key = intern_tok(o.track_token_hex);
-            initial_objs.push_back(std::move(io));
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // 2. ModifiedNuPlanScenario: expert route plan, modified_expert_trajectory, mission_goal
-    // ------------------------------------------------------------------------
-    std::vector<int32_t> expert_rb_indices;
-    std::vector<int32_t> expert_lane_seq;
-    if (spec.has_goal) {
-        const int32_t start_seg = map.get_starting_segment_with_corners(ego0.box).first;
-        const int32_t start_rb = (start_seg >= 0) ? map.edges[static_cast<size_t>(start_seg)].parent_rb
-                                                  : ((ego_lane_idx >= 0) ? map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb : -1);
-        if (start_rb < 0) return res;
-        auto search_route_to_goal = [&](int32_t srbi, int32_t goal_lane, const std::unordered_set<int32_t>& cand_edges, int search_len) {
-            std::vector<int32_t> best_plan;
-            bool any_found = false;
-            for (int32_t se : map.roadblocks[static_cast<size_t>(srbi)].interior_edges) {
-                auto r = bfs_to_lane_goal(map, se, cand_edges, goal_lane, search_len);
-                if (r.path_found && !r.lane_change) {
-                    best_plan = std::move(r.path);
-                    any_found = true;
-                    break;
-                } else if (r.path_found) {
-                    best_plan = std::move(r.path);
-                    any_found = true;
-                } else if (!any_found) {
-                    best_plan = std::move(r.path);
-                }
-            }
-            return best_plan;
-        };
-
-        if (spec.has_goal_location) {
-            std::vector<int32_t> gl_objs;
-            native_get_current_route_objects(map, spec.goal_x, spec.goal_y, gl_objs);
-            int32_t goal_lane = gl_objs.empty() ? map.get_nearest_lane(spec.goal_x, spec.goal_y) : gl_objs[0];
-            std::vector<int32_t> prox_rbs;
-            map.get_proximal_roadblocks(ego0.cx, ego0.cy, 300.0, prox_rbs);
-            std::unordered_set<int32_t> cand_edges;
-            for (int32_t rbi : prox_rbs) {
-                for (int32_t e : map.roadblocks[static_cast<size_t>(rbi)].interior_edges) cand_edges.insert(e);
-            }
-            expert_lane_seq = search_route_to_goal(start_rb, goal_lane, cand_edges, static_cast<int>(prox_rbs.size()));
-            std::unordered_set<int32_t> seen_rb;
-            for (int32_t e : expert_lane_seq) {
-                const int32_t p = map.edges[static_cast<size_t>(e)].parent_rb;
-                if (seen_rb.insert(p).second) expert_rb_indices.push_back(p);
-            }
-        } else {
-            const double cmd_angle = (spec.goal_char == 'l') ? (0.5 * kPi) : (spec.goal_char == 'r') ? (-0.5 * kPi) : 0.0;
-            const size_t orig_len = db.scene_roadblock_fids.size();
-            int32_t cur_rb = start_rb;
-            expert_rb_indices.push_back(cur_rb);
-            while (expert_rb_indices.size() < orig_len && !map.roadblocks[static_cast<size_t>(cur_rb)].outgoing.empty()) {
-                const int32_t ce0 = map.roadblocks[static_cast<size_t>(cur_rb)].interior_edges[0];
-                const double cur_ang = map.edges[static_cast<size_t>(ce0)].baseline.headings.back();
-                int32_t best_next = map.roadblocks[static_cast<size_t>(cur_rb)].outgoing[0];
-                double best_err = std::numeric_limits<double>::infinity();
-                for (int32_t nrb : map.roadblocks[static_cast<size_t>(cur_rb)].outgoing) {
-                    const int32_t ne0 = map.roadblocks[static_cast<size_t>(nrb)].interior_edges[0];
-                    const double nang = map.edges[static_cast<size_t>(ne0)].baseline.headings.back();
-                    const double err = std::abs(cmd_angle - angle_diff(nang, cur_ang));
-                    if (err < best_err) { best_err = err; best_next = nrb; }
-                }
-                cur_rb = best_next;
-                expert_rb_indices.push_back(cur_rb);
-            }
-            std::unordered_set<int32_t> cand_edges;
-            for (int32_t rbi : expert_rb_indices) {
-                for (int32_t e : map.roadblocks[static_cast<size_t>(rbi)].interior_edges) cand_edges.insert(e);
-            }
-            const int32_t goal_lane = map.roadblocks[static_cast<size_t>(cur_rb)].interior_edges.back();
-            expert_lane_seq = search_route_to_goal(start_rb, goal_lane, cand_edges, static_cast<int>(expert_rb_indices.size()));
-            const double dur_s = static_cast<double>(db.timestamps_us.back() - db.timestamps_us.front()) * 1e-6;
-            double t_acc = 0.0;
-            for (size_t i = 0; i < expert_lane_seq.size(); ++i) {
-                const auto& le = map.edges[static_cast<size_t>(expert_lane_seq[i])];
-                const double sl = (le.has_speed_limit && le.speed_limit_mps > 0.0) ? le.speed_limit_mps : 15.0;
-                t_acc += le.baseline.total_length / sl;
-                if (t_acc > dur_s) {
-                    if (i + 1 < expert_lane_seq.size()) expert_lane_seq.resize(i + 1);
-                    break;
-                }
-            }
-        }
-    } else {
-        std::vector<Vec2> exp_centers;
-        exp_centers.reserve(n_frames);
-        for (const auto& ep : db.expert_ego) {
-            exp_centers.push_back({ep.x + cp.rear_axle_to_center * std::cos(ep.heading),
-                                   ep.y + cp.rear_axle_to_center * std::sin(ep.heading)});
-        }
-        auto er = native_get_route(map, exp_centers);
-        auto es = native_get_route_simplified(er);
-        for (const auto& el : es) {
-            if (!el.empty()) expert_lane_seq.push_back(el[0]);
-        }
-        for (int64_t rbfid : db.scene_roadblock_fids) {
-            auto it = map.any_rb_fid_to_idx.find(rbfid);
-            if (it != map.any_rb_fid_to_idx.end()) expert_rb_indices.push_back(it->second);
-        }
-    }
-
-    // Build modified_expert_trajectory polyline (for goal_reached AND modified expert centers!)
-    Polyline2D mod_expert_poly;
-    for (size_t k = 0; k < expert_lane_seq.size(); ++k) {
-        const auto& bl = map.edges[static_cast<size_t>(expert_lane_seq[k])].baseline;
-        if (k == 0 && !bl.pts.empty()) {
-            const double s0 = bl.project(ego0.cx, ego0.cy);
-            const double s_cut = std::min(s0 + 0.0001, bl.total_length);
-            mod_expert_poly.pts.push_back(bl.interpolate_xy(s_cut));
-            for (size_t i = 0; i < bl.pts.size(); ++i) {
-                if (bl.cum_s[i] > s_cut) mod_expert_poly.pts.push_back(bl.pts[i]);
-            }
-        } else {
-            mod_expert_poly.pts.insert(mod_expert_poly.pts.end(), bl.pts.begin(), bl.pts.end());
-        }
-    }
-    mod_expert_poly.finalize();
-
-    // Populate expert_ego_centers for metrics!
-    res.expert_ego_centers.resize(n_frames);
-    if (!spec.has_goal) {
-        for (size_t i = 0; i < n_frames; ++i) {
-            const auto& ep = db.expert_ego[i];
-            res.expert_ego_centers[i] = {ep.x + cp.rear_axle_to_center * std::cos(ep.heading),
-                                         ep.y + cp.rear_axle_to_center * std::sin(ep.heading)};
-        }
-    } else {
-        res.expert_ego_centers[0] = {ego0.cx, ego0.cy};
-        const double scale = static_cast<double>(mod_expert_poly.pts.size()) / static_cast<double>(n_frames);
-        for (size_t i = 1; i < n_frames; ++i) {
-            const size_t idx = std::min<size_t>(
-                static_cast<size_t>(scale * static_cast<double>(i)),
-                mod_expert_poly.pts.empty() ? 0 : mod_expert_poly.pts.size() - 1);
-            res.expert_ego_centers[i] = mod_expert_poly.pts.empty() ? Vec2{ego0.cx, ego0.cy} : mod_expert_poly.pts[idx];
-        }
-    }
-
-    // Compute mission_goal (ModifiedNuPlanScenario.get_mission_goal returns super().get_expert_goal_state() when !has_goal!)
-    bool has_mission_goal = false;
-    Pose2D mission_goal{};
-    if (!spec.has_goal) {
-        has_mission_goal = !db.expert_ego.empty();
-        if (has_mission_goal) {
-            const auto& last_ep = db.expert_ego.back();
-            mission_goal = {last_ep.x, last_ep.y, last_ep.heading};
-        }
-    } else if (!expert_lane_seq.empty()) {
-        has_mission_goal = true;
-        const auto& last_bl = map.edges[static_cast<size_t>(expert_lane_seq.back())].baseline;
-        if (spec.has_goal_location) {
-            mission_goal = last_bl.nearest_pose(spec.goal_x, spec.goal_y);
-        } else if (!last_bl.pts.empty()) {
-            mission_goal = {last_bl.pts.back().x, last_bl.pts.back().y, last_bl.headings.back()};
-        }
-    }
-    const double goal_prog_on_expert = mod_expert_poly.project(mission_goal.x, mission_goal.y);
-
-    // ------------------------------------------------------------------------
-    // 3. Exact get_past_tracked_objects RNG advancement!
-    // ------------------------------------------------------------------------
-    if (spec.augment_agents) {
-        int n_past_valid_vehs = 0;
-        for (const auto& io : initial_objs) {
-            if (io.type != ObjType::VEHICLE) continue;
-            if (map.get_starting_segment_with_corners(io.box).first >= 0) {
-                ++n_past_valid_vehs;
-            }
-        }
-        const int n_past_frames = spec.history_buffer_size + 1;
-        for (int f = 0; f < n_past_frames; ++f) {
-            for (int v = 0; v < n_past_valid_vehs; ++v) {
-                (void)rng.gauss(0.0, 0.1);
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // 4. build_idm_agents (exact match to idm_modified_agents_builder.py)
-    // ------------------------------------------------------------------------
-    std::vector<NativeIdmAgent> idm_agents;
+    std::unordered_set<int64_t> green_lcs;
+    std::unordered_set<int64_t> red_lcs;
+    int32_t last_ego_lane_mgr{-1};
     std::vector<Vec2> tmp_pts;
-    tmp_pts.reserve(64);
-    {
-        std::vector<OBB> init_non_stopped_obbs;
-        for (const auto& c : cones) {
-            if (spec.obs.open_loop_mask & (1u << static_cast<uint32_t>(ObjType::TRAFFIC_CONE))) {
-                init_non_stopped_obbs.push_back(c.box);
-            }
-        }
-        init_non_stopped_obbs.push_back(ego0.box);
 
-        std::unordered_set<uint64_t> seen_keys;
-        double running_tv = spec.obs.target_velocity;
-        for (const auto& io : initial_objs) {
-            if (io.type != ObjType::VEHICLE) continue;
-            if (!io.is_modified) continue;
-            if (seen_keys.count(io.track_key)) continue;
-
-            const bool is_stopped = (io.behavior == AgentBehavior::STOPPED);
-            auto [route_idx, prog] = map.get_starting_segment(io.box.cx, io.box.cy, io.box.heading);
-            if (route_idx < 0 && is_stopped) {
-                std::vector<int32_t> objs;
-                native_get_current_route_objects(map, ego0.cx, ego0.cy, objs);
-                if (!objs.empty()) {
-                    route_idx = objs[0];
-                    prog = 0.0;
-                }
-            }
-            if (route_idx < 0) continue;
-
-            OBB box_on_bl = io.box;
-            if (!is_stopped) {
-                const Pose2D sp = map.edges[static_cast<size_t>(route_idx)].baseline.nearest_pose(io.box.cx, io.box.cy);
-                box_on_bl = OBB::make(sp.x, sp.y, sp.heading, io.box.width, io.box.length);
-                bool collided = false;
-                for (const auto& ob : init_non_stopped_obbs) {
-                    if (obb_intersects(box_on_bl, ob)) { collided = true; break; }
-                }
-                if (collided) continue;
-                init_non_stopped_obbs.push_back(box_on_bl);
-            }
-
-            seen_keys.insert(io.track_key);
-            const auto& seg = map.edges[static_cast<size_t>(route_idx)];
-            if (seg.has_speed_limit && seg.speed_limit_mps > 0.0) running_tv = seg.speed_limit_mps;
-
-            NativeIdmAgent ag{};
-            ag.track_id = io.track_id;
-            ag.track_key = io.track_key;
-            ag.behavior = io.behavior;
-            ag.is_stopped = is_stopped;
-            ag.active = true;
-            ag.width = box_on_bl.width;
-            ag.length = box_on_bl.length;
-            ag.height = io.height;
-            ag.half_w = 0.5 * ag.width;
-            ag.half_l = 0.5 * ag.length;
-            ag.progress = prog;
-            ag.velocity = (std::isnan(io.vx) || std::isnan(io.vy)) ? ego0.speed() : std::hypot(io.vx, io.vy);
-            ag.target_velocity = running_tv;
-            ag.min_gap = spec.obs.min_gap_to_lead_agent;
-            ag.headway = spec.obs.headway_time;
-            ag.accel_max = spec.obs.accel_max;
-            ag.decel_max = spec.obs.decel_max;
-            ag.min_path_len = spec.obs.minimum_path_length;
-            ag.route.push_back(route_idx);
-            ag.last_lane = route_idx;
-            std::vector<Pose2D> dpath;
-            append_edge_discrete_path(seg, dpath);
-            ag.path = InterpPath::from_se2_dedup(dpath);
-            ag.rebuild_path_corr();
-            ag.cur_box = box_on_bl;
-            ag.proj_fp.build({}, ag.half_w, false, &box_on_bl);  // initial occupancy = box_on_baseline!
-            idm_agents.push_back(std::move(ag));
-        }
+    int32_t intern_tok_idx(const std::string& s) {
+        auto [it, ins] = str_tok_to_idx.emplace(s, static_cast<int32_t>(track_tokens.size()));
+        if (ins) track_tokens.push_back(s);
+        return it->second;
     }
 
-    // Helper: collect open-loop objects (cones + active pedestrians) for iteration
-    const bool want_cones = (spec.obs.open_loop_mask & (1u << static_cast<uint32_t>(ObjType::TRAFFIC_CONE))) != 0;
-    auto get_open_loop = [&](int iter, const SimEgoState& ego_st, std::vector<SimObsObject>& out_ol) {
+    void get_open_loop(int iter, const SimEgoState& ego_st, std::vector<SimObsObject>& out_ol) {
+        const NativeMap& map = *map_ptr;
         out_ol.clear();
         if (want_cones) {
             for (const auto& c : cones) {
                 SimObsObject o{};
                 o.track_id = c.track_id;
+                o.tok_idx = c.tok_idx;
+                o.timestamp_us = 1624917811949521LL;
                 o.type = ObjType::TRAFFIC_CONE;
                 o.is_agent = false;
                 o.box = c.box;
+                o.height = 0.5;
                 o.speed = 0.0;
                 out_ol.push_back(o);
             }
@@ -2252,25 +1714,32 @@ SimResult simulate_scenario(
                 const double py = ped.start_pt.y + frac * (ped.end_pt.y - ped.start_pt.y);
                 SimObsObject o{};
                 o.track_id = ped.track_id;
+                o.tok_idx = ped.tok_idx;
+                o.timestamp_us = 1624917811949521LL;
                 o.type = ObjType::PEDESTRIAN;
                 o.is_agent = true;
                 o.box = OBB::make(px, py, ped.heading, 0.7913900336773054, 0.9000033778444835);
+                o.height = 1.789137980584556;
                 o.speed = 0.0;
                 out_ol.push_back(o);
             }
         }
-    };
+    }
 
-    auto build_obs_snapshot = [&](const std::vector<SimObsObject>& ol, std::vector<SimObsObject>& out_obs) {
+    void build_obs_snapshot(const std::vector<SimObsObject>& ol, std::vector<SimObsObject>& out_obs) const {
         out_obs.clear();
         out_obs.reserve(idm_agents.size() + ol.size());
+        const int64_t t0_us = (db_ptr && !db_ptr->timestamps_us.empty()) ? db_ptr->timestamps_us[0] : 0;
         for (const auto& ag : idm_agents) {
             if (!ag.active) continue;
             SimObsObject o{};
             o.track_id = ag.track_id;
+            o.tok_idx = ag.tok_idx;
+            o.timestamp_us = t0_us;
             o.type = ObjType::VEHICLE;
             o.is_agent = true;
             o.box = ag.cur_box;
+            o.height = ag.height;
             // Match exact nuPlan IDMAgent.to_se2: Agent.velocity is stored in GLOBAL frame (v*cos(h), v*sin(h))!
             // Then upstream interPlanX get_agent_constant_velocity_geometry rotates obs._velocity by heading!
             o.vx = ag.velocity * ag.cur_box.cos_h;
@@ -2280,54 +1749,749 @@ SimResult simulate_scenario(
             out_obs.push_back(o);
         }
         out_obs.insert(out_obs.end(), ol.begin(), ol.end());
-    };
+    }
 
-    // ------------------------------------------------------------------------
-    // 5. Closed-loop simulation loop (iter = 0 .. n_frames - 1)
-    // ------------------------------------------------------------------------
-    NativeMobilPlanner planner(map, spec.planner, cp);
-    planner.initialize_route_plan(expert_rb_indices, has_mission_goal, mission_goal);
+    bool init_core(
+        const ScenarioSpec& in_spec,
+        const NativeMap& map,
+        const BaseScenarioDbData& db,
+        bool compute_past_history) {
+        spec = in_spec;
+        map_ptr = &map;
+        db_ptr = &db;
+        res = SimResult{};
+        track_tokens.clear();
+        str_tok_to_idx.clear();
+        route_roadblock_fids.clear();
+        expert_rb_indices.clear();
+        has_mission_goal = false;
+        mission_goal = Pose2D{};
+        mod_expert_poly = Polyline2D{};
+        goal_prog_on_expert = 0.0;
+        idm_agents.clear();
+        pedestrians.clear();
+        cones.clear();
+        past_ego.clear();
+        past_obs.clear();
+        cur_ol.clear();
+        cur_obs.clear();
+        cur_iter = 0;
+        running = false;
+        last_ego_lane_mgr = -1;
+        tmp_pts.reserve(64);
 
-    SimEgoState cur_ego = ego0;
-    std::vector<SimObsObject> cur_ol;
-    get_open_loop(0, cur_ego, cur_ol);
-    std::vector<SimObsObject> cur_obs;
-    build_obs_snapshot(cur_ol, cur_obs);
+        n_frames = db.lidar_tokens.size();
+        if (n_frames == 0 || db.expert_ego.empty()) {
+            res.error = "empty base scenario DB data";
+            return false;
+        }
 
-    // Track previous-step velocities for MOBIL follower acceleration
-    std::unordered_map<int32_t, double> prev_vel_by_tid;
-    for (const auto& o : cur_obs) prev_vel_by_tid[o.track_id] = o.speed;
-    double prev_ego_time_s = static_cast<double>(cur_ego.timestamp_us) * 1e-6 - db.database_interval;
+        const ControllerParams& cp = spec.controller;
+        const auto& ep0 = db.expert_ego[0];
+        SimEgoState ego0 = make_ego_from_rear_axle(
+            ep0.timestamp_us, ep0.x, ep0.y, ep0.heading,
+            ep0.vx, ep0.vy, ep0.ax, ep0.ay,
+            0.0, 0.0, 0.0, 0.0, cp);
 
-    res.ego_history.reserve(n_frames);
-    res.obs_history.reserve(n_frames);
+        // --------------------------------------------------------------------
+        // 1. AgentsModifier (exact frame-0 setup & RNG sequence!)
+        // --------------------------------------------------------------------
+        std::vector<InitialObj> initial_objs;
+        double modified_ego_speed = ego0.speed();
+        bool has_modified_ego_speed = false;
 
-    std::vector<PlannedTrajSample> planned_traj;
-    planned_traj.reserve(32);
-    std::unordered_set<int64_t> green_lcs, red_lcs;
-    int32_t last_ego_lane_mgr = -1;
+        int32_t ego_lane_idx = -1;
+        {
+            auto r0 = native_get_route(map, {{ego0.cx, ego0.cy}});
+            if (!r0.empty() && !r0[0].empty()) ego_lane_idx = r0[0][0];
+            if (ego_lane_idx < 0) ego_lane_idx = map.get_starting_segment(ego0.cx, ego0.cy, ego0.heading).first;
+        }
 
-    for (size_t iter = 0; iter < n_frames; ++iter) {
-        // 5a. Compute planner trajectory
-        planner.compute_trajectory(
-            cur_ego, cur_obs, prev_vel_by_tid, prev_ego_time_s,
-            db.traffic_lights[iter], planned_traj, tmp_pts);
+        int32_t max_track_id = 1;
+        uint64_t next_tok_key = 1000000ULL;
+        std::unordered_map<std::string, uint64_t> str_tok_to_key;
+        auto intern_tok = [&](const std::string& s) -> uint64_t {
+            auto [it, ins] = str_tok_to_key.emplace(s, next_tok_key);
+            if (ins) ++next_tok_key;
+            return it->second;
+        };
+
+        if (spec.augment_agents) {
+            rng.seed_str(db.lidar_tokens[0]);
+
+            // Load frame-0 DB objects, keep max_track_id across ALL frame-0 DB objects
+            for (const auto& o : db.frame0_objects) {
+                if (o.track_id > max_track_id) max_track_id = o.track_id;
+            }
+            // delete_objects(delete_pedestrians=True): keep ONLY VEHICLE
+            for (const auto& o : db.frame0_objects) {
+                if (o.type != ObjType::VEHICLE) continue;
+                InitialObj io{};
+                io.type = ObjType::VEHICLE;
+                io.is_modified = false;
+                io.behavior = AgentBehavior::DEFAULT;
+                io.box = OBB::make(o.x, o.y, o.yaw, o.width, o.length);
+                io.height = o.height;
+                io.vx = o.vx;
+                io.vy = o.vy;
+                io.track_id = o.track_id;
+                io.track_token = o.track_token_hex;
+                io.tok_idx = compute_past_history ? intern_tok_idx(o.track_token_hex) : -1;
+                io.track_key = intern_tok(o.track_token_hex);
+                initial_objs.push_back(std::move(io));
+            }
+
+            std::deque<InitialObj> deleted_agents;
+            auto delete_pct = [&](double pct) {
+                std::vector<size_t> veh_indices;
+                for (size_t i = 0; i < initial_objs.size(); ++i) {
+                    if (initial_objs[i].type == ObjType::VEHICLE) veh_indices.push_back(i);
+                }
+                const size_t n_del = static_cast<size_t>(static_cast<int>((1.0 - pct) * static_cast<double>(veh_indices.size())));
+                auto sampled = rng.sample_indices(veh_indices.size(), n_del);
+                std::vector<bool> is_del(initial_objs.size(), false);
+                deleted_agents.clear();
+                for (size_t si : sampled) {
+                    const size_t idx = veh_indices[si];
+                    is_del[idx] = true;
+                    deleted_agents.push_back(initial_objs[idx]);
+                }
+                std::vector<InitialObj> kept;
+                kept.reserve(initial_objs.size() - n_del);
+                for (size_t i = 0; i < initial_objs.size(); ++i) {
+                    if (!is_del[i]) kept.push_back(std::move(initial_objs[i]));
+                }
+                initial_objs.swap(kept);
+            };
+
+            // Maintain ext_occ flat buffers lazily just like AgentsModifier
+            struct ExtOccEntry {
+                uint64_t track_key{0};
+                FlatCorridor flat_corr{};
+            };
+            std::vector<ExtOccEntry> ext_occ;
+            bool ext_occ_built = false;
+            auto ensure_ext_occ = [&]() {
+                if (ext_occ_built) return;
+                ext_occ_built = true;
+                ext_occ.clear();
+                for (const auto& io : initial_objs) {
+                    OBB b = io.box;
+                    if (!io.is_modified) {
+                        auto [eidx, _p] = map.get_starting_segment(b.cx, b.cy, b.heading);
+                        if (eidx < 0) continue;
+                        const Pose2D sp = map.edges[static_cast<size_t>(eidx)].baseline.nearest_pose(b.cx, b.cy);
+                        b = OBB::make(sp.x, sp.y, sp.heading, b.width, b.length);
+                    }
+                    ext_occ.push_back({io.track_key, make_flat_buffer_corridor(b, io.vx, io.vy, 2.0)});
+                }
+            };
+
+            auto add_agent_in_location = [&](const Pose2D& loc, double speed, AgentBehavior beh, bool is_bus) {
+                // Exact agents_modifier.py:760: if speed (truthy!) -> use original ego rear_axle_velocity_2d!
+                const double avx = (speed != 0.0) ? ep0.vx : 0.0;
+                const double avy = (speed != 0.0) ? ep0.vy : 0.0;
+                InitialObj ag{};
+                ag.type = ObjType::VEHICLE;
+                ag.is_modified = true;
+                ag.behavior = beh;
+                ag.vx = avx;
+                ag.vy = avy;
+                if (!deleted_agents.empty()) {
+                    InitialObj src = std::move(deleted_agents.front());
+                    deleted_agents.pop_front();
+                    const double l = is_bus ? 7.455735206604004 : src.box.length;
+                    const double w = is_bus ? 2.0785977840423584 : src.box.width;
+                    const double h = is_bus ? 1.951879620552063 : src.height;
+                    ag.box = OBB::make(loc.x, loc.y, loc.heading, w, l);
+                    ag.height = h;
+                    ag.track_id = src.track_id;
+                    ag.tok_idx = src.tok_idx;
+                    ag.track_key = src.track_key;
+                    ag.track_token = std::move(src.track_token);
+                } else {
+                    const double l = is_bus ? 7.455735206604004 : cp.veh_length;
+                    const double w = is_bus ? 2.0785977840423584 : cp.veh_width;
+                    const double h = is_bus ? 1.951879620552063 : cp.veh_height;
+                    ag.box = OBB::make(loc.x, loc.y, loc.heading, w, l);
+                    ag.height = h;
+                    ++max_track_id;
+                    ag.track_id = max_track_id;
+                    (void)rng.randrange_hex64();  // token
+                    const uint64_t ttok = rng.randrange_hex64();  // track_token
+                    ag.track_key = 0x8000000000000000ULL | (ttok & 0x7FFFFFFFFFFFFFFFULL);
+                    if (compute_past_history) {
+                        ag.track_token = format_hex16(ttok);
+                        ag.tok_idx = intern_tok_idx(ag.track_token);
+                    }
+                }
+
+                ensure_ext_occ();
+                FlatCorridor cand_flat = make_flat_buffer_corridor(ag.box, ag.vx, ag.vy, 2.0);
+                std::unordered_set<uint64_t> hit_keys;
+                for (const auto& e : ext_occ) {
+                    if (cand_flat.intersects_corridor(e.flat_corr)) {
+                        hit_keys.insert(e.track_key);
+                    }
+                }
+                if (!hit_keys.empty()) {
+                    const int32_t loc_rb = map.get_one_roadblock_at(loc.x, loc.y);
+                    const int32_t ego_rb = (ego_lane_idx >= 0) ? map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb : -1;
+                    if (beh != AgentBehavior::STOPPED && loc_rb != ego_rb) {
+                        return;
+                    } else if (beh == AgentBehavior::STOPPED) {
+                        std::unordered_set<uint64_t> removed;
+                        std::vector<InitialObj> kept;
+                        kept.reserve(initial_objs.size());
+                        for (auto& io : initial_objs) {
+                            if (hit_keys.count(io.track_key) && !(io.is_modified && io.behavior == AgentBehavior::STOPPED)) {
+                                removed.insert(io.track_key);
+                            } else {
+                                kept.push_back(std::move(io));
+                            }
+                        }
+                        initial_objs.swap(kept);
+                        if (!removed.empty()) {
+                            ext_occ.erase(
+                                std::remove_if(ext_occ.begin(), ext_occ.end(),
+                                               [&](const ExtOccEntry& e) { return removed.count(e.track_key) > 0; }),
+                                ext_occ.end());
+                        }
+                    }
+                }
+                ext_occ.push_back({ag.track_key, std::move(cand_flat)});
+                initial_objs.push_back(std::move(ag));
+            };
+
+            if (spec.has_amount_of_agents) {
+                delete_pct(spec.amount_of_agents);
+                ext_occ_built = false;
+            } else if (spec.has_density) {
+                delete_pct(0.0);
+                ext_occ_built = false;
+
+                const int max_dist = (spec.density_char == 'h') ? 33 : (spec.density_char == 'm') ? 50 : 100;
+                std::vector<int32_t> lanes_to_spawn;
+                if (ego_lane_idx < 0 || map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb < 0) {
+                    res.error = "ego starting lane not found for density spawning";
+                    return false;
+                }
+                const int32_t ego_rb_idx = map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb;
+                const auto& ego_rb = map.roadblocks[static_cast<size_t>(ego_rb_idx)];
+                lanes_to_spawn = ego_rb.interior_edges;
+                for (const auto& pt : spec.roadblock_spawn_pts) {
+                    const int32_t rbi = map.get_one_roadblock_at(pt.x, pt.y);
+                    if (rbi >= 0) {
+                        const auto& ie = map.roadblocks[static_cast<size_t>(rbi)].interior_edges;
+                        lanes_to_spawn.insert(lanes_to_spawn.end(), ie.begin(), ie.end());
+                    }
+                }
+                const size_t ego_outgoing_len = ego_rb.outgoing.size();
+                std::vector<std::pair<Pose2D, double>> to_spawn;
+                for (int32_t lidx : lanes_to_spawn) {
+                    const auto& lane = map.edges[static_cast<size_t>(lidx)];
+                    const double ego_p_lane = lane.baseline.project(ego0.cx, ego0.cy);
+                    auto back_seq = extend_lane_dir(map, lidx, ego_p_lane, false, 50.0);
+                    auto fwd_seq = extend_lane_dir(map, lidx, ego_p_lane, true, 50.0);
+                    back_seq.insert(back_seq.end(), fwd_seq.begin() + 1, fwd_seq.end());
+                    Polyline2D merged = merge_lane_baselines(map, back_seq);
+                    const double ego_progress = merged.project(ego0.cx, ego0.cy);
+                    const double poly_len = merged.total_length;
+                    double progress_along_line = poly_len;
+                    const bool is_ego_lane = (lidx == ego_lane_idx);
+                    const double lane_sl = (lane.has_speed_limit && lane.speed_limit_mps > 0.0) ? lane.speed_limit_mps : 0.0;
+                    int position = 0;
+                    double speed = 0.0;
+
+                    while (progress_along_line > 0.0) {
+                        double dist_lead = static_cast<double>(rng.randrange(10, max_dist));
+                        progress_along_line -= dist_lead;
+                        if (progress_along_line < 0.0) continue;
+                        if (is_ego_lane && std::abs(progress_along_line - ego_progress) < 10.0) {
+                            dist_lead += progress_along_line - ego_progress;
+                            progress_along_line = ego_progress;
+                        }
+                        if (position == 0) {
+                            if (ego_outgoing_len == 1) {
+                                speed = (lane_sl > 0.0) ? lane_sl : 10.0;
+                            } else {
+                                speed = std::sqrt((2.0 / 3.0) * std::abs(poly_len - progress_along_line) * spec.am_acomf);
+                            }
+                        } else {
+                            const double rt = std::max(rng.gauss(0.25, 0.05), 0.1);
+                            const double alfa = 3.0 / (2.0 * spec.am_dmax);
+                            const double v_lead = speed;
+                            speed = (-rt + std::sqrt(rt * rt + 4.0 * alfa * (alfa * v_lead * v_lead + dist_lead))) / (2.0 * alfa);
+                            speed = std::min(dist_lead / 2.0, speed);
+                        }
+                        speed = speed + rng.gauss(0.0, 1.0);
+                        if (lane_sl > 0.0) speed = std::min(speed, lane_sl);
+                        speed = std::max(speed, 0.0);
+
+                        if (progress_along_line - ego_progress == 0.0) {
+                            modified_ego_speed = speed;
+                            has_modified_ego_speed = true;
+                        } else {
+                            const Vec2 ipt = merged.interpolate_xy(progress_along_line);
+                            const Pose2D st_p = merged.nearest_pose(ipt.x, ipt.y);
+                            to_spawn.emplace_back(st_p, speed);
+                        }
+                        ++position;
+                    }
+                }
+                for (const auto& [loc, spd] : to_spawn) {
+                    add_agent_in_location(loc, spd, AgentBehavior::DEFAULT, false);
+                }
+                for (const auto& ex : spec.extra_agents) {
+                    Pose2D loc{ex.x, ex.y, 0.0};
+                    if (ex.snap) {
+                        std::vector<int32_t> objs;
+                        native_get_current_route_objects(map, ex.x, ex.y, objs);
+                        if (!objs.empty()) loc = map.edges[static_cast<size_t>(objs[0])].baseline.nearest_pose(ex.x, ex.y);
+                    }
+                    add_agent_in_location(loc, ex.speed, ex.behavior, false);
+                }
+            }
+
+            if (spec.has_special_scenario) {
+                if (!spec.has_density) {
+                    delete_pct(0.0);
+                    ext_occ_built = false;
+                }
+                for (const auto& sv : spec.stopped_vehicles) {
+                    add_agent_in_location(sv, 0.0, AgentBehavior::STOPPED, false);
+                }
+                for (const auto& sb : spec.stopped_buses) {
+                    add_agent_in_location(sb, 0.0, AgentBehavior::STOPPED, true);
+                }
+                for (const auto& ps : spec.pedestrians) {
+                    ActivePedestrian ap{};
+                    ap.start_pt = {ps.x0, ps.y0};
+                    ap.end_pt = {ps.x1, ps.y1};
+                    ap.heading = principal_value(std::atan2(ps.y1 - ps.y0, ps.x1 - ps.x0));
+                    ap.total_len = std::hypot(ps.x1 - ps.x0, ps.y1 - ps.y0);
+                    (void)rng.randrange_hex64();
+                    ap.track_id = static_cast<int32_t>(rng.randint(100, 1000));
+                    const uint64_t ptok = rng.randrange_hex64();
+                    ap.tok_idx = compute_past_history ? intern_tok_idx(format_hex16(ptok)) : -1;
+                    ap.iter_to_activate = ps.iter_to_activate;
+                    pedestrians.push_back(ap);
+                    res.obstacle_pedestrians.push_back(ap.end_pt);
+                }
+                for (const auto& cs : spec.cones) {
+                    ActiveCone ac{};
+                    ac.box = OBB::make(cs.x, cs.y, cs.yaw, 0.5, 0.5);
+                    (void)rng.randrange_hex64();
+                    ac.track_id = static_cast<int32_t>(rng.randint(100, 1000));
+                    const uint64_t ctok = rng.randrange_hex64();
+                    ac.tok_idx = compute_past_history ? intern_tok_idx(format_hex16(ctok)) : -1;
+                    cones.push_back(ac);
+                    res.obstacle_cones.push_back({cs.x, cs.y});
+                }
+            }
+
+            // ModifiedNuPlanScenario.initial_ego_state sets rear_axle_velocity_2d.x = modified_ego_speed
+            // where default modified_ego_speed = ego_state.dynamic_car_state.speed (= hypot(vx, vy))!
+            const double eff_ego_speed = has_modified_ego_speed ? modified_ego_speed : ego0.speed();
+            if (eff_ego_speed != 0.0) {
+                ego0.vx = eff_ego_speed;
+            }
+            for (const auto& io : initial_objs) {
+                if (io.is_modified && io.behavior == AgentBehavior::STOPPED) {
+                    res.obstacle_stopped_vehicles.push_back({io.box.cx, io.box.cy});
+                }
+            }
+        } else {
+            for (const auto& o : db.frame0_objects) {
+                InitialObj io{};
+                io.type = o.type;
+                io.is_modified = false;
+                io.box = OBB::make(o.x, o.y, o.yaw, o.width, o.length);
+                io.height = o.height;
+                io.vx = o.vx;
+                io.vy = o.vy;
+                io.track_id = o.track_id;
+                io.track_token = o.track_token_hex;
+                io.tok_idx = compute_past_history ? intern_tok_idx(o.track_token_hex) : -1;
+                io.track_key = intern_tok(o.track_token_hex);
+                initial_objs.push_back(std::move(io));
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // 2. ModifiedNuPlanScenario: expert route plan, modified_expert_trajectory, mission_goal
+        // --------------------------------------------------------------------
+        std::vector<int32_t> expert_lane_seq;
+        if (spec.has_goal) {
+            const int32_t start_seg = map.get_starting_segment_with_corners(ego0.box).first;
+            const int32_t start_rb = (start_seg >= 0) ? map.edges[static_cast<size_t>(start_seg)].parent_rb
+                                                      : ((ego_lane_idx >= 0) ? map.edges[static_cast<size_t>(ego_lane_idx)].parent_rb : -1);
+            if (start_rb < 0) {
+                res.error = "starting roadblock not found for goal modification";
+                return false;
+            }
+            auto search_route_to_goal = [&](int32_t srbi, int32_t goal_lane, const std::unordered_set<int32_t>& cand_edges, int search_len) {
+                std::vector<int32_t> best_plan;
+                bool any_found = false;
+                for (int32_t se : map.roadblocks[static_cast<size_t>(srbi)].interior_edges) {
+                    auto r = bfs_to_lane_goal(map, se, cand_edges, goal_lane, search_len);
+                    if (r.path_found && !r.lane_change) {
+                        best_plan = std::move(r.path);
+                        any_found = true;
+                        break;
+                    } else if (r.path_found) {
+                        best_plan = std::move(r.path);
+                        any_found = true;
+                    } else if (!any_found) {
+                        best_plan = std::move(r.path);
+                    }
+                }
+                return best_plan;
+            };
+
+            if (spec.has_goal_location) {
+                std::vector<int32_t> gl_objs;
+                native_get_current_route_objects(map, spec.goal_x, spec.goal_y, gl_objs);
+                int32_t goal_lane = gl_objs.empty() ? map.get_nearest_lane(spec.goal_x, spec.goal_y) : gl_objs[0];
+                std::vector<int32_t> prox_rbs;
+                map.get_proximal_roadblocks(ego0.cx, ego0.cy, 300.0, prox_rbs);
+                std::unordered_set<int32_t> cand_edges;
+                for (int32_t rbi : prox_rbs) {
+                    for (int32_t e : map.roadblocks[static_cast<size_t>(rbi)].interior_edges) cand_edges.insert(e);
+                }
+                expert_lane_seq = search_route_to_goal(start_rb, goal_lane, cand_edges, static_cast<int>(prox_rbs.size()));
+                std::unordered_set<int32_t> seen_rb;
+                for (int32_t e : expert_lane_seq) {
+                    const int32_t p = map.edges[static_cast<size_t>(e)].parent_rb;
+                    if (seen_rb.insert(p).second) expert_rb_indices.push_back(p);
+                }
+            } else {
+                const double cmd_angle = (spec.goal_char == 'l') ? (0.5 * kPi) : (spec.goal_char == 'r') ? (-0.5 * kPi) : 0.0;
+                const size_t orig_len = db.scene_roadblock_fids.size();
+                int32_t cur_rb = start_rb;
+                expert_rb_indices.push_back(cur_rb);
+                while (expert_rb_indices.size() < orig_len && !map.roadblocks[static_cast<size_t>(cur_rb)].outgoing.empty()) {
+                    const int32_t ce0 = map.roadblocks[static_cast<size_t>(cur_rb)].interior_edges[0];
+                    const double cur_ang = map.edges[static_cast<size_t>(ce0)].baseline.headings.back();
+                    int32_t best_next = map.roadblocks[static_cast<size_t>(cur_rb)].outgoing[0];
+                    double best_err = std::numeric_limits<double>::infinity();
+                    for (int32_t nrb : map.roadblocks[static_cast<size_t>(cur_rb)].outgoing) {
+                        const int32_t ne0 = map.roadblocks[static_cast<size_t>(nrb)].interior_edges[0];
+                        const double nang = map.edges[static_cast<size_t>(ne0)].baseline.headings.back();
+                        const double err = std::abs(cmd_angle - angle_diff(nang, cur_ang));
+                        if (err < best_err) { best_err = err; best_next = nrb; }
+                    }
+                    cur_rb = best_next;
+                    expert_rb_indices.push_back(cur_rb);
+                }
+                std::unordered_set<int32_t> cand_edges;
+                for (int32_t rbi : expert_rb_indices) {
+                    for (int32_t e : map.roadblocks[static_cast<size_t>(rbi)].interior_edges) cand_edges.insert(e);
+                }
+                const int32_t goal_lane = map.roadblocks[static_cast<size_t>(cur_rb)].interior_edges.back();
+                expert_lane_seq = search_route_to_goal(start_rb, goal_lane, cand_edges, static_cast<int>(expert_rb_indices.size()));
+                const double dur_s = static_cast<double>(db.timestamps_us.back() - db.timestamps_us.front()) * 1e-6;
+                double t_acc = 0.0;
+                for (size_t i = 0; i < expert_lane_seq.size(); ++i) {
+                    const auto& le = map.edges[static_cast<size_t>(expert_lane_seq[i])];
+                    const double sl = (le.has_speed_limit && le.speed_limit_mps > 0.0) ? le.speed_limit_mps : 15.0;
+                    t_acc += le.baseline.total_length / sl;
+                    if (t_acc > dur_s) {
+                        if (i + 1 < expert_lane_seq.size()) expert_lane_seq.resize(i + 1);
+                        break;
+                    }
+                }
+            }
+            route_roadblock_fids.reserve(expert_rb_indices.size());
+            for (int32_t rbi : expert_rb_indices) {
+                route_roadblock_fids.push_back(map.roadblocks[static_cast<size_t>(rbi)].fid);
+            }
+        } else {
+            std::vector<Vec2> exp_centers;
+            exp_centers.reserve(n_frames);
+            for (const auto& ep : db.expert_ego) {
+                exp_centers.push_back({ep.x + cp.rear_axle_to_center * std::cos(ep.heading),
+                                       ep.y + cp.rear_axle_to_center * std::sin(ep.heading)});
+            }
+            auto er = native_get_route(map, exp_centers);
+            auto es = native_get_route_simplified(er);
+            for (const auto& el : es) {
+                if (!el.empty()) expert_lane_seq.push_back(el[0]);
+            }
+            route_roadblock_fids = db.scene_roadblock_fids;
+            for (int64_t rbfid : db.scene_roadblock_fids) {
+                auto it = map.any_rb_fid_to_idx.find(rbfid);
+                if (it != map.any_rb_fid_to_idx.end()) expert_rb_indices.push_back(it->second);
+            }
+        }
+
+        // Build modified_expert_trajectory polyline (for goal_reached AND modified expert centers!)
+        for (size_t k = 0; k < expert_lane_seq.size(); ++k) {
+            const auto& bl = map.edges[static_cast<size_t>(expert_lane_seq[k])].baseline;
+            if (k == 0 && !bl.pts.empty()) {
+                const double s0 = bl.project(ego0.cx, ego0.cy);
+                const double s_cut = std::min(s0 + 0.0001, bl.total_length);
+                mod_expert_poly.pts.push_back(bl.interpolate_xy(s_cut));
+                for (size_t i = 0; i < bl.pts.size(); ++i) {
+                    if (bl.cum_s[i] > s_cut) mod_expert_poly.pts.push_back(bl.pts[i]);
+                }
+            } else {
+                mod_expert_poly.pts.insert(mod_expert_poly.pts.end(), bl.pts.begin(), bl.pts.end());
+            }
+        }
+        mod_expert_poly.finalize();
+
+        // Populate expert_ego_centers for metrics!
+        res.expert_ego_centers.resize(n_frames);
+        if (!spec.has_goal) {
+            for (size_t i = 0; i < n_frames; ++i) {
+                const auto& ep = db.expert_ego[i];
+                res.expert_ego_centers[i] = {ep.x + cp.rear_axle_to_center * std::cos(ep.heading),
+                                             ep.y + cp.rear_axle_to_center * std::sin(ep.heading)};
+            }
+        } else {
+            res.expert_ego_centers[0] = {ego0.cx, ego0.cy};
+            const double scale = static_cast<double>(mod_expert_poly.pts.size()) / static_cast<double>(n_frames);
+            for (size_t i = 1; i < n_frames; ++i) {
+                const size_t idx = std::min<size_t>(
+                    static_cast<size_t>(scale * static_cast<double>(i)),
+                    mod_expert_poly.pts.empty() ? 0 : mod_expert_poly.pts.size() - 1);
+                res.expert_ego_centers[i] = mod_expert_poly.pts.empty() ? Vec2{ego0.cx, ego0.cy} : mod_expert_poly.pts[idx];
+            }
+        }
+
+        // Compute mission_goal (ModifiedNuPlanScenario.get_mission_goal returns super().get_expert_goal_state() when !has_goal!)
+        if (!spec.has_goal) {
+            has_mission_goal = !db.expert_ego.empty();
+            if (has_mission_goal) {
+                const auto& last_ep = db.expert_ego.back();
+                mission_goal = {last_ep.x, last_ep.y, last_ep.heading};
+            }
+        } else if (!expert_lane_seq.empty()) {
+            has_mission_goal = true;
+            const auto& last_bl = map.edges[static_cast<size_t>(expert_lane_seq.back())].baseline;
+            if (spec.has_goal_location) {
+                mission_goal = last_bl.nearest_pose(spec.goal_x, spec.goal_y);
+            } else if (!last_bl.pts.empty()) {
+                mission_goal = {last_bl.pts.back().x, last_bl.pts.back().y, last_bl.headings.back()};
+            }
+        }
+        goal_prog_on_expert = mod_expert_poly.project(mission_goal.x, mission_goal.y);
+
+        // --------------------------------------------------------------------
+        // 3. Exact get_past_tracked_objects (RNG advancement + optional past frames!)
+        // --------------------------------------------------------------------
+        if (compute_past_history) {
+            past_ego.reserve(db.past_ego.size());
+            for (const auto& pep : db.past_ego) {
+                past_ego.push_back(make_ego_from_rear_axle(
+                    pep.timestamp_us, pep.x, pep.y, pep.heading,
+                    pep.vx, pep.vy, pep.ax, pep.ay,
+                    0.0, 0.0, 0.0, 0.0, cp));
+            }
+        }
+
+        if (spec.augment_agents || compute_past_history) {
+            struct PastVeh {
+                size_t io_idx;
+                int32_t lane_idx;
+                double base_prog;
+            };
+            std::vector<PastVeh> past_vehs;
+            past_vehs.reserve(initial_objs.size());
+            for (size_t i = 0; i < initial_objs.size(); ++i) {
+                if (initial_objs[i].type != ObjType::VEHICLE) continue;
+                auto [lidx, prog] = map.get_starting_segment_with_corners(initial_objs[i].box);
+                past_vehs.push_back({i, lidx, prog});
+            }
+            const int n_past_frames = spec.history_buffer_size + 1;
+            if (compute_past_history && spec.history_buffer_size > 0) {
+                past_obs.resize(static_cast<size_t>(spec.history_buffer_size));
+            }
+            for (int sample_number = 0; sample_number < n_past_frames; ++sample_number) {
+                const bool emit = compute_past_history && sample_number >= 1 &&
+                                  static_cast<size_t>(sample_number - 1) < past_obs.size();
+                std::vector<SimObsObject>* dst = emit ? &past_obs[static_cast<size_t>(sample_number - 1)] : nullptr;
+                if (dst) dst->reserve(past_vehs.size());
+                const double step_mult = db.database_interval * static_cast<double>(23 - sample_number);
+                for (const auto& pv : past_vehs) {
+                    const auto& io = initial_objs[pv.io_idx];
+                    if (pv.lane_idx >= 0) {
+                        const double noise = rng.gauss(0.0, 0.1);
+                        if (dst) {
+                            double p = pv.base_prog - (io.vx * step_mult + noise);
+                            int32_t use_lane = pv.lane_idx;
+                            if (p < 0.0) {
+                                const auto& inc = map.edges[static_cast<size_t>(use_lane)].incoming;
+                                if (inc.empty()) {
+                                    p = 0.0;
+                                } else {
+                                    use_lane = inc[0];
+                                    p = map.edges[static_cast<size_t>(use_lane)].baseline.total_length + p;
+                                }
+                            }
+                            const auto& bl = map.edges[static_cast<size_t>(use_lane)].baseline;
+                            // Match Shapely LineString.interpolate(p) negative-distance wrap from end
+                            double pc = p;
+                            if (pc < 0.0) {
+                                pc = (pc > -bl.total_length) ? (bl.total_length + pc) : 0.0;
+                            } else if (pc > bl.total_length) {
+                                pc = bl.total_length;
+                            }
+                            const Vec2 pos = bl.interpolate_xy(pc);
+                            const Pose2D pose = bl.nearest_pose(pos.x, pos.y);
+                            SimObsObject o{};
+                            o.track_id = io.track_id;
+                            o.tok_idx = io.tok_idx;
+                            o.timestamp_us = db.timestamps_us[0];
+                            o.type = ObjType::VEHICLE;
+                            o.is_agent = true;
+                            o.box = OBB::make(pose.x, pose.y, pose.heading, io.box.width, io.box.length);
+                            o.height = io.height;
+                            o.vx = io.vx;
+                            o.vy = io.vy;
+                            o.speed = std::hypot(io.vx, io.vy);
+                            o.behavior = io.behavior;
+                            dst->push_back(o);
+                        }
+                    } else if (dst) {
+                        SimObsObject o{};
+                        o.track_id = io.track_id;
+                        o.tok_idx = io.tok_idx;
+                        o.timestamp_us = db.timestamps_us[0];
+                        o.type = ObjType::VEHICLE;
+                        o.is_agent = true;
+                        o.box = io.box;
+                        o.height = io.height;
+                        o.vx = io.vx;
+                        o.vy = io.vy;
+                        o.speed = std::hypot(io.vx, io.vy);
+                        o.behavior = io.behavior;
+                        dst->push_back(o);
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // 4. build_idm_agents (exact match to idm_modified_agents_builder.py)
+        // --------------------------------------------------------------------
+        want_cones = (spec.obs.open_loop_mask & (1u << static_cast<uint32_t>(ObjType::TRAFFIC_CONE))) != 0;
+        {
+            std::vector<OBB> init_non_stopped_obbs;
+            for (const auto& c : cones) {
+                if (want_cones) {
+                    init_non_stopped_obbs.push_back(c.box);
+                }
+            }
+            init_non_stopped_obbs.push_back(ego0.box);
+
+            std::unordered_set<uint64_t> seen_keys;
+            double running_tv = spec.obs.target_velocity;
+            for (const auto& io : initial_objs) {
+                if (io.type != ObjType::VEHICLE) continue;
+                if (!io.is_modified) continue;
+                if (seen_keys.count(io.track_key)) continue;
+
+                const bool is_stopped = (io.behavior == AgentBehavior::STOPPED);
+                auto [route_idx, prog] = map.get_starting_segment(io.box.cx, io.box.cy, io.box.heading);
+                if (route_idx < 0 && is_stopped) {
+                    std::vector<int32_t> objs;
+                    native_get_current_route_objects(map, ego0.cx, ego0.cy, objs);
+                    if (!objs.empty()) {
+                        route_idx = objs[0];
+                        prog = 0.0;
+                    }
+                }
+                if (route_idx < 0) continue;
+
+                OBB box_on_bl = io.box;
+                if (!is_stopped) {
+                    const Pose2D sp = map.edges[static_cast<size_t>(route_idx)].baseline.nearest_pose(io.box.cx, io.box.cy);
+                    box_on_bl = OBB::make(sp.x, sp.y, sp.heading, io.box.width, io.box.length);
+                    bool collided = false;
+                    for (const auto& ob : init_non_stopped_obbs) {
+                        if (obb_intersects(box_on_bl, ob)) { collided = true; break; }
+                    }
+                    if (collided) continue;
+                    init_non_stopped_obbs.push_back(box_on_bl);
+                }
+
+                seen_keys.insert(io.track_key);
+                const auto& seg = map.edges[static_cast<size_t>(route_idx)];
+                if (seg.has_speed_limit && seg.speed_limit_mps > 0.0) running_tv = seg.speed_limit_mps;
+
+                NativeIdmAgent ag{};
+                ag.track_id = io.track_id;
+                ag.tok_idx = io.tok_idx;
+                ag.track_key = io.track_key;
+                ag.behavior = io.behavior;
+                ag.is_stopped = is_stopped;
+                ag.active = true;
+                ag.width = box_on_bl.width;
+                ag.length = box_on_bl.length;
+                ag.height = io.height;
+                ag.half_w = 0.5 * ag.width;
+                ag.half_l = 0.5 * ag.length;
+                ag.progress = prog;
+                ag.velocity = (std::isnan(io.vx) || std::isnan(io.vy)) ? ego0.speed() : std::hypot(io.vx, io.vy);
+                ag.target_velocity = running_tv;
+                ag.min_gap = spec.obs.min_gap_to_lead_agent;
+                ag.headway = spec.obs.headway_time;
+                ag.accel_max = spec.obs.accel_max;
+                ag.decel_max = spec.obs.decel_max;
+                ag.min_path_len = spec.obs.minimum_path_length;
+                ag.route.push_back(route_idx);
+                ag.last_lane = route_idx;
+                std::vector<Pose2D> dpath;
+                append_edge_discrete_path(seg, dpath);
+                ag.path = InterpPath::from_se2_dedup(dpath);
+                ag.rebuild_path_corr();
+                if (!is_stopped && !ag.path.empty()) {
+                    const double bp0 = std::clamp(ag.progress, ag.path.start_p(), ag.path.end_p());
+                    const Pose2D p0 = ag.path.interp_pose(bp0);
+                    ag.cur_box = OBB::make(p0.x, p0.y, p0.heading, ag.width, ag.length);
+                } else {
+                    ag.cur_box = box_on_bl;
+                }
+                ag.proj_fp.build({}, ag.half_w, false, &box_on_bl);  // initial occupancy = box_on_baseline!
+                idm_agents.push_back(std::move(ag));
+            }
+        }
+
+        cur_ego = ego0;
+        get_open_loop(0, cur_ego, cur_ol);
+        build_obs_snapshot(cur_ol, cur_obs);
+        res.ego_history.reserve(n_frames);
+        res.obs_history.reserve(n_frames);
+        cur_iter = 0;
+        running = true;
+        return true;
+    }
+
+    bool step_core(const std::vector<PlannedTrajSample>& planned_traj) {
+        if (!running || cur_iter >= n_frames) {
+            running = false;
+            return false;
+        }
+        const NativeMap& map = *map_ptr;
+        const BaseScenarioDbData& db = *db_ptr;
+        const ControllerParams& cp = spec.controller;
+        const size_t iter = cur_iter;
 
         // 5b. Record history sample BEFORE stepping
         res.ego_history.push_back(cur_ego);
         res.obs_history.push_back(cur_obs);
-
-        // Save current obs velocities as prev for next step
-        prev_vel_by_tid.clear();
-        for (const auto& o : cur_obs) prev_vel_by_tid[o.track_id] = o.speed;
-        prev_ego_time_s = static_cast<double>(cur_ego.timestamp_us) * 1e-6;
 
         // 5c. Termination check: StepSimulationTimeController.next_iteration stops at index >= n_frames - 1!
         const bool reached_goal =
             !mod_expert_poly.pts.empty() &&
             (mod_expert_poly.project(cur_ego.cx, cur_ego.cy) > goal_prog_on_expert - 0.1);
         if (iter + 2 >= n_frames || reached_goal) {
-            break;
+            running = false;
+            res.n_iters = static_cast<int>(res.ego_history.size());
+            res.ok = true;
+            return false;
         }
 
         // 5d. Ego controller step (LQR + KinematicBicycle)
@@ -2336,14 +2500,8 @@ SimResult simulate_scenario(
         const auto [accel_cmd, steer_rate_cmd] = lqr_track_step(cur_ego, planned_traj, cp);
         const SimEgoState next_ego = bicycle_step(cur_ego, accel_cmd, steer_rate_cmd, next_t_us, tspan, cp);
 
-        // 5e. IDMAgentManager.propagate_agents
-        // Note: Simulation.propagate passes history.current_state (= cur_ego BEFORE append!) to update_observation!
-        // WAIT — check interplan_simulation.py:290-295!
-        //   ego_controller.update_state(...) updates internal _current_state, NOT _history_buffer!
-        //   observations.update_observation(..., self._history_buffer) reads history.current_state = cur_ego!
-        //   THEN history_buffer.append(next_ego, new_obs)!
+        // 5e. IDMAgentManager.propagate_agents (uses cur_ego BEFORE buffer append!)
         const SimEgoState& mgr_ego = cur_ego;
-
         get_open_loop(static_cast<int>(iter + 1), mgr_ego, cur_ol);
 
         // Filter out-of-range agents (d > radius = 100.0)
@@ -2407,7 +2565,6 @@ SimResult simulate_scenario(
             // Evaluate ego_expanded rule (exact interPlanX behavior + MIXED RNG!)
             bool keep_ego_exp = false;
             if (agent_corr.aabb.overlaps(ego_exp.aabb)) {
-                // Early skip (zero RNG side effects!)
                 const Pose2D ap = ag.current_pose();
                 int32_t ag_lane = -1;
                 if (ag.last_lane >= 0 &&
@@ -2570,11 +2727,109 @@ SimResult simulate_scenario(
 
         cur_ego = next_ego;
         build_obs_snapshot(cur_ol, cur_obs);
+        cur_iter = iter + 1;
+        return true;
+    }
+};
+
+NativeSimSession::NativeSimSession() : impl_(std::make_unique<Impl>()) {}
+NativeSimSession::~NativeSimSession() = default;
+NativeSimSession::NativeSimSession(NativeSimSession&&) noexcept = default;
+NativeSimSession& NativeSimSession::operator=(NativeSimSession&&) noexcept = default;
+
+bool NativeSimSession::initialize(
+    const ScenarioSpec& spec,
+    std::shared_ptr<const NativeMap> map,
+    std::shared_ptr<const BaseScenarioDbData> db,
+    bool compute_past_history) {
+    if (!map || !db) {
+        impl_->res.error = "null map or db";
+        return false;
+    }
+    impl_->owned_map = std::move(map);
+    impl_->owned_db = std::move(db);
+    return impl_->init_core(spec, *impl_->owned_map, *impl_->owned_db, compute_past_history);
+}
+
+bool NativeSimSession::step(const std::vector<PlannedTrajSample>& planned_traj) {
+    return impl_->step_core(planned_traj);
+}
+
+bool NativeSimSession::is_running() const noexcept { return impl_->running; }
+size_t NativeSimSession::current_iter() const noexcept { return impl_->cur_iter; }
+size_t NativeSimSession::num_frames() const noexcept { return impl_->n_frames; }
+double NativeSimSession::database_interval() const noexcept {
+    return impl_->db_ptr ? impl_->db_ptr->database_interval : 0.1;
+}
+int NativeSimSession::history_buffer_size() const noexcept { return impl_->spec.history_buffer_size; }
+const std::string& NativeSimSession::error() const noexcept { return impl_->res.error; }
+const ScenarioSpec& NativeSimSession::spec() const noexcept { return impl_->spec; }
+const NativeMap& NativeSimSession::map() const noexcept { return *impl_->map_ptr; }
+const BaseScenarioDbData& NativeSimSession::db() const noexcept { return *impl_->db_ptr; }
+const SimResult& NativeSimSession::result() const noexcept { return impl_->res; }
+const SimEgoState& NativeSimSession::current_ego() const noexcept { return impl_->cur_ego; }
+const std::vector<SimObsObject>& NativeSimSession::current_obs() const noexcept { return impl_->cur_obs; }
+const std::vector<int64_t>& NativeSimSession::route_roadblock_fids() const noexcept { return impl_->route_roadblock_fids; }
+bool NativeSimSession::has_mission_goal() const noexcept { return impl_->has_mission_goal; }
+Pose2D NativeSimSession::mission_goal() const noexcept { return impl_->mission_goal; }
+const std::vector<SimEgoState>& NativeSimSession::past_ego() const noexcept { return impl_->past_ego; }
+const std::vector<std::vector<SimObsObject>>& NativeSimSession::past_obs() const noexcept { return impl_->past_obs; }
+const std::vector<std::string>& NativeSimSession::track_tokens() const noexcept { return impl_->track_tokens; }
+
+const std::vector<SimObsObject>& NativeSimSession::get_obs_frame(int frame_kind, size_t frame_idx) const {
+    static const std::vector<SimObsObject> kEmpty;
+    if (frame_kind == 0) {
+        return (frame_idx < impl_->past_obs.size()) ? impl_->past_obs[frame_idx] : kEmpty;
+    }
+    if (frame_idx < impl_->res.obs_history.size()) {
+        return impl_->res.obs_history[frame_idx];
+    }
+    if (frame_idx == impl_->cur_iter) {
+        return impl_->cur_obs;
+    }
+    return kEmpty;
+}
+
+int64_t NativeSimSession::get_obs_frame_timestamp(int /*frame_kind*/, size_t /*frame_idx*/) const noexcept {
+    return impl_->db_ptr && !impl_->db_ptr->timestamps_us.empty() ? impl_->db_ptr->timestamps_us[0] : 0;
+}
+
+SimResult simulate_scenario(
+    const ScenarioSpec& spec,
+    const NativeMap& map,
+    const BaseScenarioDbData& db) {
+    NativeSimSession::Impl sess;
+    if (!sess.init_core(spec, map, db, /*compute_past_history=*/false)) {
+        return std::move(sess.res);
     }
 
-    res.n_iters = static_cast<int>(res.ego_history.size());
-    res.ok = true;
-    return res;
+    NativeMobilPlanner planner(map, spec.planner, spec.controller);
+    planner.initialize_route_plan(sess.expert_rb_indices, sess.has_mission_goal, sess.mission_goal);
+
+    // Track previous-step velocities for MOBIL follower acceleration
+    std::unordered_map<int32_t, double> prev_vel_by_tid;
+    for (const auto& o : sess.cur_obs) prev_vel_by_tid[o.track_id] = o.speed;
+    double prev_ego_time_s = static_cast<double>(sess.cur_ego.timestamp_us) * 1e-6 - db.database_interval;
+
+    std::vector<PlannedTrajSample> planned_traj;
+    planned_traj.reserve(32);
+
+    while (sess.running && sess.cur_iter < sess.n_frames) {
+        const size_t iter = sess.cur_iter;
+        planner.compute_trajectory(
+            sess.cur_ego, sess.cur_obs, prev_vel_by_tid, prev_ego_time_s,
+            db.traffic_lights[iter], planned_traj, sess.tmp_pts);
+
+        // Save current obs velocities & timestamp as prev for next step BEFORE step_core mutates cur_obs/cur_ego
+        prev_vel_by_tid.clear();
+        for (const auto& o : sess.cur_obs) prev_vel_by_tid[o.track_id] = o.speed;
+        prev_ego_time_s = static_cast<double>(sess.cur_ego.timestamp_us) * 1e-6;
+
+        if (!sess.step_core(planned_traj)) {
+            break;
+        }
+    }
+    return std::move(sess.res);
 }
 
 }  // namespace interplan_fast

@@ -515,3 +515,149 @@ class Simulation:
         else:
             ego_prog = self._project_expert_xy(ex, ey, exact_mode, None, expert_xy)
         return ego_prog > goal_prog - 0.1
+
+
+def _install_legacy_nuplan_executor_hook() -> None:
+    """Enable native C++20 execution & direct parquet handoff on nuplan-devkitX <= 0.2.1.
+
+    On nuplan-devkitX >= 0.3 (which already dispatches ``_try_fast_execute_runners`` and
+    provides ``nuplan._fast.metric_handoff``), this function is a complete no-op.
+    """
+    try:
+        import functools
+        import inspect
+        import sys
+        from pathlib import Path as _Path
+
+        from nuplan.common.utils.s3_utils import is_s3_path as _is_s3_path
+        from nuplan.planning.simulation.main_callback.metric_file_callback import (
+            MetricFileCallback as _MetricFileCallback,
+        )
+        from nuplan.planning.simulation.runner import executor as _exec_mod
+        from nuplan.planning.simulation.runner.simulations_runner import (
+            SimulationRunner as _SimulationRunner,
+        )
+
+        orig_exec = getattr(_exec_mod, "execute_runners", None)
+        if callable(orig_exec) and not getattr(orig_exec, "_interplan_fast_hook_installed", False):
+            already_supported = False
+            try:
+                already_supported = "_try_fast_execute_runners" in inspect.getsource(orig_exec)
+            except (OSError, TypeError):
+                already_supported = False
+
+            if not already_supported:
+                @functools.wraps(orig_exec)
+                def _interplan_execute_runners(
+                    runners: Any,
+                    worker: Any,
+                    num_gpus: Any,
+                    num_cpus: Any,
+                    exit_on_failure: bool = False,
+                    verbose: bool = False,
+                ) -> Any:
+                    assert len(runners) > 0, "No scenarios found to simulate!"
+                    if is_fast_enabled() and isinstance(runners[0], _SimulationRunner):
+                        sim_cls = type(runners[0].simulation)
+                        fast_exec = getattr(sim_cls, "_try_fast_execute_runners", None)
+                        if callable(fast_exec) and all(
+                            isinstance(r, _SimulationRunner) and type(r.simulation) is sim_cls
+                            for r in runners
+                        ):
+                            logger.info(
+                                "Starting %d simulations using %s!",
+                                len(runners),
+                                worker.__class__.__name__,
+                            )
+                            reports = fast_exec(
+                                runners,
+                                worker=worker,
+                                num_gpus=num_gpus,
+                                num_cpus=num_cpus,
+                                exit_on_failure=exit_on_failure,
+                                verbose=verbose,
+                            )
+                            if reports is not None:
+                                n_ok = sum(1 for r in reports if r.succeeded)
+                                n_fail = len(reports) - n_ok
+                                logger.info("Number of successful simulations: %d", n_ok)
+                                logger.info("Number of failed simulations: %d", n_fail)
+                                if n_fail > 0:
+                                    failed = "".join(
+                                        f"[{r.log_name}, {r.scenario_name}] \n"
+                                        for r in reports
+                                        if not r.succeeded
+                                    )
+                                    logger.info("Failed simulations [log, token]:\n%s", failed)
+                                return reports
+                    return orig_exec(
+                        runners,
+                        worker,
+                        num_gpus,
+                        num_cpus,
+                        exit_on_failure=exit_on_failure,
+                        verbose=verbose,
+                    )
+
+                _interplan_execute_runners._interplan_fast_hook_installed = True  # type: ignore[attr-defined]
+                _exec_mod.execute_runners = _interplan_execute_runners  # type: ignore[assignment]
+                utils_mod = sys.modules.get("nuplan.planning.script.utils")
+                if utils_mod is not None and getattr(utils_mod, "execute_runners", None) is orig_exec:
+                    utils_mod.execute_runners = _interplan_execute_runners  # type: ignore[attr-defined]
+
+        # Direct-parquet handoff shim only when nuplan._fast.metric_handoff does not exist (<= 0.2.1)
+        from interplan._fast.native_runner import (
+            HAS_NUPLAN_METRIC_HANDOFF,
+            direct_parquet_handoff_context,
+        )
+
+        if not HAS_NUPLAN_METRIC_HANDOFF:
+            from nuplan.planning.script import utils as _utils_mod
+
+            if getattr(_utils_mod, "execute_runners", None) is orig_exec and hasattr(
+                _exec_mod.execute_runners, "_interplan_fast_hook_installed"
+            ):
+                _utils_mod.execute_runners = _exec_mod.execute_runners  # type: ignore[assignment]
+
+            orig_run_runners = getattr(_utils_mod, "run_runners", None)
+            if callable(orig_run_runners) and not getattr(
+                orig_run_runners, "_interplan_handoff_hook_installed", False
+            ):
+                @functools.wraps(orig_run_runners)
+                def _interplan_run_runners(
+                    runners: Any,
+                    common_builder: Any,
+                    profiler_name: str,
+                    cfg: Any,
+                ) -> Any:
+                    targets: dict[_Path, _Path] = {}
+                    if is_fast_enabled() and not is_exact_math_mode():
+                        mmc = getattr(common_builder, "multi_main_callback", None)
+                        main_cbs = getattr(mmc, "main_callbacks", None) or getattr(
+                            mmc, "_main_callbacks", ()
+                        )
+                        for mcb in main_cbs:
+                            if isinstance(mcb, _MetricFileCallback) and getattr(
+                                mcb, "_delete_scenario_metric_files", False
+                            ):
+                                out_p = getattr(mcb, "_metric_file_output_path", None)
+                                sc_paths = getattr(mcb, "_scenario_metric_paths", ())
+                                if out_p is not None and not _is_s3_path(out_p):
+                                    for sp in sc_paths:
+                                        if not _is_s3_path(sp):
+                                            targets[_Path(sp)] = _Path(out_p)
+                    with direct_parquet_handoff_context(targets):
+                        return orig_run_runners(
+                            runners=runners,
+                            common_builder=common_builder,
+                            profiler_name=profiler_name,
+                            cfg=cfg,
+                        )
+
+                _interplan_run_runners._interplan_handoff_hook_installed = True  # type: ignore[attr-defined]
+                _utils_mod.run_runners = _interplan_run_runners  # type: ignore[assignment]
+    except Exception:
+        logger.debug("Skipping legacy nuplan executor compatibility hook", exc_info=True)
+
+
+_install_legacy_nuplan_executor_hook()

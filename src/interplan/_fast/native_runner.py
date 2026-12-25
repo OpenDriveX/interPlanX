@@ -2,18 +2,32 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import logging
 import math
 import os
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
-from nuplan._fast.metric_handoff import (
-    is_metric_file_handoff_active,
-    submit_metric_file_tables,
-)
 from nuplan._fast.metrics import _get_pandas_pyarrow_str_type
+
+try:
+    from nuplan._fast.metric_handoff import (
+        is_metric_file_handoff_active,
+        submit_metric_file_tables,
+    )
+
+    HAS_NUPLAN_METRIC_HANDOFF = True
+except ImportError:  # nuplan-devkitX <= 0.2.1 compatibility (e.g. PaSFlow/.venv)
+    HAS_NUPLAN_METRIC_HANDOFF = False
+
+    def is_metric_file_handoff_active(_metric_dir: Path) -> bool:  # type: ignore[misc]
+        return False
+
+    def submit_metric_file_tables(_metric_dir: Path, _tables: Dict[str, Any]) -> bool:  # type: ignore[misc]
+        return False
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.utils.io_utils import save_object_as_pickle
 from nuplan.common.utils.s3_utils import is_s3_path
@@ -79,6 +93,10 @@ from nuplan.planning.utils.multithreading.worker_parallel import (
 )
 from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 
+from interplan._fast.custom_native_runner import (
+    execute_native_custom_batch,
+    is_verified_noop_log_callback,
+)
 from interplan.planning.metrics.evaluation_metrics.common.lane_changes_to_goal import (
     LaneChangesToGoalStatistics,
 )
@@ -98,6 +116,47 @@ logger = logging.getLogger(__name__)
 
 _CPP_MOD: Any = None
 _CPP_CHECKED: bool = False
+
+_DIRECT_PARQUET_LOCK = threading.Lock()
+_DIRECT_PARQUET_TARGETS: Dict[Path, List[Path]] = {}
+
+
+def _norm_dir(p: Path) -> Path:
+    try:
+        return Path(os.path.abspath(str(p)))
+    except OSError:
+        return Path(p)
+
+
+@contextlib.contextmanager
+def direct_parquet_handoff_context(targets: Dict[Path, Path]) -> Iterator[None]:
+    """Register direct-parquet metric output directories for nuplan-devkitX <= 0.2.1 runs."""
+    normed = [(_norm_dir(src), _norm_dir(dst)) for src, dst in targets.items()]
+    if not normed:
+        yield
+        return
+    with _DIRECT_PARQUET_LOCK:
+        for src, dst in normed:
+            _DIRECT_PARQUET_TARGETS.setdefault(src, []).append(dst)
+    try:
+        yield
+    finally:
+        with _DIRECT_PARQUET_LOCK:
+            for src, _dst in normed:
+                stack = _DIRECT_PARQUET_TARGETS.get(src)
+                if stack:
+                    stack.pop()
+                    if not stack:
+                        _DIRECT_PARQUET_TARGETS.pop(src, None)
+
+
+def _resolve_direct_parquet_output_dir(metric_dir: Optional[Path]) -> Optional[Path]:
+    if metric_dir is None:
+        return None
+    key = _norm_dir(metric_dir)
+    with _DIRECT_PARQUET_LOCK:
+        stack = _DIRECT_PARQUET_TARGETS.get(key)
+        return stack[-1] if stack else None
 
 
 def get_interplan_cpp() -> Any:
@@ -172,7 +231,7 @@ def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str
         cbs = []
     elif type(callback) is MultiCallback:
         cbs = list(callback.callbacks)
-    elif type(callback) is MetricCallback:
+    elif type(callback) is MetricCallback or is_verified_noop_log_callback(callback):
         cbs = [callback]
     else:
         return False, None, {}
@@ -183,6 +242,8 @@ def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str
             if metric_cb is not None:
                 return False, None, {}
             metric_cb = cb
+        elif is_verified_noop_log_callback(cb):
+            continue
         else:
             return False, None, {}
 
@@ -780,9 +841,15 @@ def _resolve_native_thread_count(worker: Any, num_scenarios: int, num_cpus: Opti
     """Select hardware-adaptive, NUMA-safe C++20 thread count respecting manual overrides."""
     if num_scenarios <= 1 or isinstance(worker, Sequential):
         return 1
+    env_t = os.environ.get("INTERPLAN_NATIVE_THREADS", "").strip()
+    if env_t:
+        try:
+            return max(1, min(num_scenarios, int(env_t)))
+        except ValueError:
+            pass
     if isinstance(worker, SingleMachineParallelExecutor):
         plan = worker.worker_plan
-        if plan.manual_max_workers:
+        if bool(getattr(plan, "manual_max_workers", False)):
             return max(1, min(num_scenarios, int(plan.max_workers)))
         # Auto mode: honor nuplan hardware planner's NUMA-safe worker budget (e.g. 32w on 48-72c hosts)
         cap = int(plan.max_workers)
@@ -795,6 +862,109 @@ def _resolve_native_thread_count(worker: Any, num_scenarios: int, num_cpus: Opti
     return 1
 
 
+def _write_pyarrow_tables_parallel(out_dir: Path, tables: Dict[str, Any], num_threads: int) -> None:
+    """Write PyArrow metric tables to parquet files in parallel threads."""
+    import pyarrow.parquet as pq
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    items = list(tables.items())
+    if not items:
+        return
+    if len(items) >= 2 and num_threads >= 2:
+        n_wr = min(16, max(2, num_threads), len(items))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_wr) as wr_pool:
+            list(wr_pool.map(lambda kv: pq.write_table(kv[1], out_dir / f"{kv[0]}.parquet"), items))
+    else:
+        for mname, tbl in items:
+            pq.write_table(tbl, out_dir / f"{mname}.parquet")
+
+
+def _write_per_scenario_pickles(
+    metric_dir: Path,
+    specs: List[Dict[str, Any]],
+    per_scen: List[Any],
+    num_threads: int,
+) -> None:
+    metric_dir.mkdir(parents=True, exist_ok=True)
+    write_items: List[Tuple[Path, List[Dict[str, Any]]]] = []
+    for sp, recs in zip(specs, per_scen):
+        if recs:
+            fname = (
+                f"{sp['scenario_type']}_{sp['scenario_name']}_{sp['planner_name']}"
+                f"{JSON_FILE_EXTENSION}"
+            )
+            write_items.append((metric_dir / fname, recs))
+    if len(write_items) >= 16 and num_threads >= 2:
+        n_io = min(8, num_threads, len(write_items))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_io) as pool:
+            list(pool.map(lambda it: save_object_as_pickle(it[0], it[1]), write_items))
+    else:
+        for save_p, recs in write_items:
+            save_object_as_pickle(save_p, recs)
+
+
+def _deliver_native_metric_blobs(
+    *,
+    cpp: Any,
+    metric_dir: Path,
+    specs: List[Dict[str, Any]],
+    meta_list: List[Tuple[str, str, str, str]],
+    blob_list: List[Optional[bytes]],
+    num_threads: int,
+) -> None:
+    """Pack C++20 binary metric blobs into zero-copy PyArrow handoff, direct parquet, or .pickle.temp."""
+    handoff_active = is_metric_file_handoff_active(metric_dir)
+    direct_out_dir = None if handoff_active else _resolve_direct_parquet_output_dir(metric_dir)
+    want_columnar = handoff_active or (direct_out_dir is not None)
+
+    packed = cpp.pack_metric_blobs_to_py(meta_list, blob_list, want_columnar)
+    if want_columnar:
+        groups = packed
+        if groups:
+            tables = _build_pyarrow_tables_from_groups(groups)
+            if tables:
+                if handoff_active:
+                    submitted = submit_metric_file_tables(metric_dir, tables)
+                    if not submitted:
+                        _write_pyarrow_tables_parallel(metric_dir, tables, num_threads)
+                else:
+                    assert direct_out_dir is not None
+                    _write_pyarrow_tables_parallel(direct_out_dir, tables, num_threads)
+    else:
+        per_scen = packed
+        if per_scen is not None:
+            _write_per_scenario_pickles(metric_dir, specs, per_scen, num_threads)
+
+
+def summarize_native_reports(
+    reports: List[RunnerReport],
+    *,
+    load_ms: Optional[float] = None,
+    sim_metrics_ms: Optional[float] = None,
+    num_threads: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Summarize C++20 native simulation batch reports into flat numeric evaluation telemetry."""
+    total = len(reports)
+    succeeded = sum(1 for r in reports if bool(r.succeeded))
+    failed = total - succeeded
+    durations = [float(r.end_time - r.start_time) for r in reports]
+    summary: Dict[str, Any] = {
+        "native/num_scenarios": total,
+        "native/succeeded": succeeded,
+        "native/failed": failed,
+        "native/success_rate": float(succeeded / total) if total > 0 else 0.0,
+        "native/mean_scenario_s": float(sum(durations) / total) if total > 0 else 0.0,
+        "native/max_scenario_s": max(durations) if durations else 0.0,
+    }
+    if load_ms is not None:
+        summary["native/load_ms"] = float(load_ms)
+    if sim_metrics_ms is not None:
+        summary["native/sim_metrics_ms"] = float(sim_metrics_ms)
+    if num_threads is not None:
+        summary["native/num_threads"] = int(num_threads)
+    return summary
+
+
 def execute_native_interplan_batch(
     runners: List[SimulationRunner],
     sim_cls: type,
@@ -804,34 +974,77 @@ def execute_native_interplan_batch(
     num_cpus: Optional[int] = None,
     exit_on_failure: bool = False,
     verbose: bool = False,
+    trackio: bool = False,
+    trackio_dir: Optional[Union[str, Path]] = None,
+    trackio_project: str = "interplanx-eval",
+    trackio_run_name: Optional[str] = None,
 ) -> Optional[List[RunnerReport]]:
-    """Run an eligible batch of interPlanX simulations + metrics entirely in native C++20 threads."""
-    if num_gpus is not None and float(num_gpus) > 0.0:
-        return None
+    """Run an eligible batch of interPlanX simulations + metrics on the C++20 native engine.
+
+    - Built-in ``IDMMobilPlanner`` batches (CPU) run 100% inside C++20 threads.
+    - Arbitrary external custom ``AbstractPlanner`` batches (CPU, GPU PyTorch models,
+      PaSFlow / SHM GPU server, batched or unbatched) run on the exact same C++20
+      ``NativeSimSession`` + C++20 ``MetricsEngine`` with hardware-adaptive execution.
+    """
     cpp = get_interplan_cpp()
     if cpp is None:
         return None
 
-    pickle_compat = isinstance(worker, SingleMachineParallelExecutor) and bool(worker.use_process_pool)
-    extracted = _extract_runner_batch_specs_internal(
-        runners,
-        sim_cls,
-        pickle_buffer_compat=pickle_compat,
-        extract_metrics=True,
-    )
+    pickle_compat = (
+        isinstance(worker, SingleMachineParallelExecutor) and bool(worker.use_process_pool)
+    ) or type(worker).__name__.startswith("Ray")
+
+    # Fast path 1: pure C++20 IDMMobilPlanner batch (zero Python loop)
+    if num_gpus is None or float(num_gpus) <= 0.0:
+        extracted = _extract_runner_batch_specs_internal(
+            runners,
+            sim_cls,
+            pickle_buffer_compat=pickle_compat,
+            extract_metrics=True,
+        )
+    else:
+        extracted = None
+
     if extracted is None:
-        return None
+        # Fast path 2: universal C++20 NativeSimSession + C++20 MetricsEngine for ANY custom AbstractPlanner
+        custom_reports = execute_native_custom_batch(
+            runners,
+            sim_cls,
+            worker=worker,
+            num_gpus=num_gpus,
+            num_cpus=num_cpus,
+            exit_on_failure=exit_on_failure,
+            verbose=verbose,
+            cpp=cpp,
+            resolve_gpkg_fn=resolve_local_gpkg_path,
+            extract_metrics_spec_fn=_extract_metrics_spec,
+            deliver_metrics_fn=_deliver_native_metric_blobs,
+        )
+        if trackio and custom_reports is not None:
+            from interplan.tracking import log_eval_summary_trackio
+
+            log_eval_summary_trackio(
+                summarize_native_reports(custom_reports),
+                enabled=True,
+                project=trackio_project,
+                run_name=trackio_run_name,
+                trackio_dir=trackio_dir,
+                config={"runner": "native_custom_batch", "num_scenarios": len(custom_reports)},
+            )
+        return custom_reports
 
     gpkg_paths, base_db_reqs, specs, metric_dir = extracted
     num_threads = _resolve_native_thread_count(worker, len(specs), num_cpus)
     handoff_active = (metric_dir is not None) and is_metric_file_handoff_active(metric_dir)
+    direct_out_dir = None if handoff_active else _resolve_direct_parquet_output_dir(metric_dir)
+    want_columnar = handoff_active or (direct_out_dir is not None)
 
     raw = cpp.run_batch_sim_and_metrics(
         gpkg_paths,
         base_db_reqs,
         specs,
         num_threads,
-        handoff_active,
+        want_columnar,
     )
 
     raw_reports = raw["reports"]
@@ -855,38 +1068,22 @@ def execute_native_interplan_batch(
         )
 
     if metric_dir is not None:
-        if handoff_active:
+        if want_columnar:
             groups = raw["metric_groups"]
             if groups:
                 tables = _build_pyarrow_tables_from_groups(groups)
                 if tables:
-                    submitted = submit_metric_file_tables(metric_dir, tables)
-                    if not submitted:
-                        # Defensive fallback if handoff closed concurrently: write parquet tables directly
-                        import pyarrow.parquet as pq
-
-                        metric_dir.mkdir(parents=True, exist_ok=True)
-                        for mname, tbl in tables.items():
-                            pq.write_table(tbl, metric_dir / f"{mname}.parquet")
+                    if handoff_active:
+                        submitted = submit_metric_file_tables(metric_dir, tables)
+                        if not submitted:
+                            _write_pyarrow_tables_parallel(metric_dir, tables, num_threads)
+                    else:
+                        assert direct_out_dir is not None
+                        _write_pyarrow_tables_parallel(direct_out_dir, tables, num_threads)
         else:
             per_scen = raw["per_scenario_records"]
             if per_scen is not None:
-                metric_dir.mkdir(parents=True, exist_ok=True)
-                write_items: List[Tuple[Path, List[Dict[str, Any]]]] = []
-                for sp, recs in zip(specs, per_scen):
-                    if recs:
-                        fname = (
-                            f"{sp['scenario_type']}_{sp['scenario_name']}_{sp['planner_name']}"
-                            f"{JSON_FILE_EXTENSION}"
-                        )
-                        write_items.append((metric_dir / fname, recs))
-                if len(write_items) >= 16 and num_threads >= 2:
-                    n_io = min(8, num_threads, len(write_items))
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=n_io) as pool:
-                        list(pool.map(lambda it: save_object_as_pickle(it[0], it[1]), write_items))
-                else:
-                    for save_p, recs in write_items:
-                        save_object_as_pickle(save_p, recs)
+                _write_per_scenario_pickles(metric_dir, specs, per_scen, num_threads)
 
     if verbose:
         logger.info(
@@ -895,5 +1092,21 @@ def execute_native_interplan_batch(
             num_threads,
             raw["load_ms"],
             raw["sim_metrics_ms"],
+        )
+    if trackio:
+        from interplan.tracking import log_eval_summary_trackio
+
+        log_eval_summary_trackio(
+            summarize_native_reports(
+                reports,
+                load_ms=raw["load_ms"],
+                sim_metrics_ms=raw["sim_metrics_ms"],
+                num_threads=num_threads,
+            ),
+            enabled=True,
+            project=trackio_project,
+            run_name=trackio_run_name,
+            trackio_dir=trackio_dir,
+            config={"runner": "native_idm_batch", "num_scenarios": len(reports), "num_threads": num_threads},
         )
     return reports

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +67,7 @@ struct BaseScenarioDbData {
     double mission_goal_y{0.0};
     double mission_goal_heading{0.0};
     std::vector<DbTrackedObj> frame0_objects;  // exact SQLite row order from lidar_box
+    std::vector<DbEgoPose> past_ego;           // chronological past ego poses (before frame 0)
 };
 
 struct BaseScenarioRequest {
@@ -75,10 +77,15 @@ struct BaseScenarioRequest {
     double duration_s{30.0};
     double extraction_offset_s{0.0};
     double subsample_ratio{0.5};
+    int past_ego_buffer_size{0};  // > 0 requests past ego trajectory for custom planners
 };
 
 // Load unique base scenarios in parallel across .db files (1 SQLite conn per DB file!).
 std::vector<BaseScenarioDbData> load_base_scenarios_parallel(
+    const std::vector<BaseScenarioRequest>& requests, int num_threads = 8);
+
+// Process-local stat-validated cached loader (fork-safe once loader threads join!).
+std::vector<std::shared_ptr<const BaseScenarioDbData>> load_base_scenarios_cached(
     const std::vector<BaseScenarioRequest>& requests, int num_threads = 8);
 
 }  // namespace interplan_fast

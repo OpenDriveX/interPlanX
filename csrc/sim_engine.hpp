@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -170,13 +171,23 @@ struct SimEgoState {
 
 struct SimObsObject {
     int32_t track_id{0};
+    int32_t tok_idx{-1};  // index into NativeSimSession::track_tokens
+    int64_t timestamp_us{0};
     ObjType type{ObjType::VEHICLE};
     bool is_agent{true};
     OBB box{};
+    double height{1.777};
     double vx{0.0};
     double vy{0.0};
     double speed{0.0};
     AgentBehavior behavior{AgentBehavior::DEFAULT};
+};
+
+struct PlannedTrajSample {
+    int64_t t_us{0};
+    double ra_x{0.0};
+    double ra_y{0.0};
+    double heading{0.0};
 };
 
 struct SimResult {
@@ -189,6 +200,58 @@ struct SimResult {
     std::vector<Vec2> obstacle_stopped_vehicles;
     std::vector<Vec2> obstacle_cones;
     std::vector<Vec2> obstacle_pedestrians;
+};
+
+// Interactive step-by-step C++20 closed-loop simulation session for arbitrary custom planners.
+class NativeSimSession {
+public:
+    NativeSimSession();
+    ~NativeSimSession();
+    NativeSimSession(NativeSimSession&&) noexcept;
+    NativeSimSession& operator=(NativeSimSession&&) noexcept;
+
+    bool initialize(
+        const ScenarioSpec& spec,
+        std::shared_ptr<const NativeMap> map,
+        std::shared_ptr<const BaseScenarioDbData> db,
+        bool compute_past_history);
+
+    // Advance one closed-loop step using planner's reference trajectory (GIL-safe).
+    // Returns true if simulation is still running, false if finished.
+    bool step(const std::vector<PlannedTrajSample>& planned_traj);
+
+    bool is_running() const noexcept;
+    size_t current_iter() const noexcept;
+    size_t num_frames() const noexcept;
+    double database_interval() const noexcept;
+    int history_buffer_size() const noexcept;
+    const std::string& error() const noexcept;
+
+    const ScenarioSpec& spec() const noexcept;
+    const NativeMap& map() const noexcept;
+    const BaseScenarioDbData& db() const noexcept;
+    const SimResult& result() const noexcept;
+    const SimEgoState& current_ego() const noexcept;
+    const std::vector<SimObsObject>& current_obs() const noexcept;
+
+    const std::vector<int64_t>& route_roadblock_fids() const noexcept;
+    bool has_mission_goal() const noexcept;
+    Pose2D mission_goal() const noexcept;
+    const std::vector<SimEgoState>& past_ego() const noexcept;
+    const std::vector<std::vector<SimObsObject>>& past_obs() const noexcept;
+    const std::vector<std::string>& track_tokens() const noexcept;
+
+    // Frame accessor: frame_kind 0 = past_obs[idx], frame_kind 1 = obs_history[idx] or cur_obs.
+    const std::vector<SimObsObject>& get_obs_frame(int frame_kind, size_t frame_idx) const;
+    int64_t get_obs_frame_timestamp(int frame_kind, size_t frame_idx) const noexcept;
+
+private:
+    friend SimResult simulate_scenario(
+        const ScenarioSpec& spec,
+        const NativeMap& map,
+        const BaseScenarioDbData& db);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 SimResult simulate_scenario(

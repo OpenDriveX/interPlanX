@@ -45,6 +45,9 @@ ml = [
     "torch>=2.1",
     "torchmetrics>=1.2",
 ]
+trackio = [
+    "trackio>=0.47.1",
+]
 dev = [
     "build>=1.0",
     "pytest>=8.0",

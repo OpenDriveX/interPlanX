@@ -1,0 +1,477 @@
+"""Hardware-adaptive optimal defaults for interPlanX CPU/GPU execution.
+
+Detects physical CPU cores, affinity/cgroup quotas, available RAM, and (lazily,
+only when PyTorch CUDA is relevant or explicitly queried) GPU count & free VRAM
+using official Python stdlib and PyTorch APIs. Selects the fastest safe execution
+backend, worker count, batch size, and default device while preserving full
+manual override precedence and conservative resource headroom.
+"""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import pickle
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Tuple
+
+from nuplan._fast.hardware import (
+    compute_conservative_workers,
+    detect_hardware_profile,
+)
+from nuplan.planning.utils.multithreading.worker_parallel import (
+    SingleMachineParallelExecutor,
+)
+from nuplan.planning.utils.multithreading.worker_sequential import Sequential
+
+_GIB = 1024**3
+
+
+@dataclass(frozen=True)
+class GpuSnapshot:
+    """Snapshot of visible CUDA devices via official PyTorch APIs (zero init if torch unused)."""
+
+    available: bool
+    device_count: int
+    min_free_vram_gib: float
+    total_vram_gib: float
+    cuda_initialized: bool
+
+
+@dataclass(frozen=True)
+class CustomExecutionPlan:
+    """Resolved execution plan for arbitrary custom user planners on native C++20 sim+metrics."""
+
+    backend: str  # "sequential" | "cow_zygote" | "fork_cow" | "forkserver" | "thread_pool" | "gpu_pipeline" | "ray_worker_native"
+    num_workers: int
+    cpp_threads: int
+    batch_size: int
+    device: str  # "cpu" | "cuda"
+    manual_override: bool = False
+
+
+def is_torch_cuda_initialized() -> bool:
+    """Return True if PyTorch is already imported and CUDA has been initialized (never imports torch)."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is None:
+        return False
+    try:
+        return bool(cuda.is_initialized())
+    except Exception:
+        return False
+
+
+def _visible_cuda_env_empty() -> bool:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return False
+    cleaned = raw.strip()
+    return cleaned == "" or cleaned in ("-1", "NoDevFiles")
+
+
+def probe_gpu_snapshot(*, allow_import_torch: bool = False) -> GpuSnapshot:
+    """Query CUDA GPU availability and memory via official ``torch.cuda`` APIs."""
+    if _visible_cuda_env_empty():
+        return GpuSnapshot(False, 0, 0.0, 0.0, is_torch_cuda_initialized())
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        if not allow_import_torch:
+            return GpuSnapshot(False, 0, 0.0, 0.0, False)
+        try:
+            import torch as torch_mod  # type: ignore[no-redef]
+        except Exception:
+            return GpuSnapshot(False, 0, 0.0, 0.0, False)
+
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is None:
+        return GpuSnapshot(False, 0, 0.0, 0.0, False)
+    try:
+        if not cuda.is_available():
+            return GpuSnapshot(False, 0, 0.0, 0.0, bool(cuda.is_initialized()))
+        count = int(cuda.device_count())
+        if count <= 0:
+            return GpuSnapshot(False, 0, 0.0, 0.0, bool(cuda.is_initialized()))
+        # Query total VRAM via device properties (works cleanly without allocating memory)
+        totals = []
+        frees = []
+        for idx in range(count):
+            props = cuda.get_device_properties(idx)
+            tot_gib = float(props.total_memory) / _GIB
+            totals.append(tot_gib)
+            if cuda.is_initialized():
+                try:
+                    free_b, _tot_b = cuda.mem_get_info(idx)
+                    frees.append(float(free_b) / _GIB)
+                except Exception:
+                    frees.append(tot_gib * 0.75)
+            else:
+                frees.append(tot_gib * 0.75)
+        return GpuSnapshot(
+            available=True,
+            device_count=count,
+            min_free_vram_gib=min(frees) if frees else 0.0,
+            total_vram_gib=min(totals) if totals else 0.0,
+            cuda_initialized=bool(cuda.is_initialized()),
+        )
+    except Exception:
+        return GpuSnapshot(False, 0, 0.0, 0.0, is_torch_cuda_initialized())
+
+
+def resolve_default_device(device: Optional[str] = None) -> str:
+    """Select fastest available device ('cuda' if PyTorch GPU available, else 'cpu'); manual overrides win."""
+    if device is not None:
+        cleaned = str(device).strip().lower()
+        if cleaned and cleaned != "auto":
+            return str(device).strip()
+    env_dev = os.environ.get("INTERPLAN_DEVICE", "").strip()
+    if env_dev and env_dev.lower() != "auto":
+        return env_dev
+    snap = probe_gpu_snapshot(allow_import_torch=True)
+    return "cuda" if snap.available else "cpu"
+
+
+def resolve_batch_size(
+    num_scenarios: int,
+    *,
+    device: str = "cpu",
+    manual_batch_size: Optional[int] = None,
+) -> int:
+    """Choose a hardware-adaptive safe batch size respecting VRAM/RAM headroom and manual overrides."""
+    n = max(1, int(num_scenarios))
+    if manual_batch_size is not None:
+        return max(1, min(n, int(manual_batch_size)))
+    env_bs = os.environ.get("INTERPLAN_BATCH_SIZE", "").strip()
+    if env_bs:
+        try:
+            return max(1, min(n, int(env_bs)))
+        except ValueError:
+            pass
+    if str(device).startswith("cuda"):
+        snap = probe_gpu_snapshot(allow_import_torch=False)
+        if snap.available and snap.min_free_vram_gib > 0.0:
+            # Conservative ~1.5-2 scenarios per GiB free VRAM, capped at 32 so model VRAM never OOMs
+            vram_cap = max(1, min(32, int(snap.min_free_vram_gib * 1.5)))
+            return min(n, vram_cap)
+        return min(n, 8)
+    profile = detect_hardware_profile()
+    cpu_cap = max(1, min(32, int(profile.effective_physical_cpus * 0.5)))
+    return min(n, cpu_cap)
+
+
+def os_thread_count() -> int:
+    """Return the current process OS thread count (including C++/jemalloc/OpenBLAS threads)."""
+    if sys.platform == "linux":
+        try:
+            return len(os.listdir("/proc/self/task"))
+        except OSError:
+            pass
+    import threading
+
+    return threading.active_count()
+
+
+def _fork_supported() -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        return "fork" in multiprocessing.get_all_start_methods()
+    except Exception:
+        return False
+
+
+def is_fork_safe() -> bool:
+    """Return True ONLY when POSIX fork() is 100% deadlock-free (single OS thread, no CUDA)."""
+    return _fork_supported() and os_thread_count() <= 1 and not is_torch_cuda_initialized()
+
+
+def _forkserver_supported() -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        return "forkserver" in multiprocessing.get_all_start_methods()
+    except Exception:
+        return False
+
+
+def _is_main_module_forkserver_safe() -> bool:
+    """Guard against recursive re-execution of unguarded top-level scripts or stdin."""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is None:
+        return False
+    if getattr(main_mod, "__spec__", None) is not None:
+        return True
+    main_file = getattr(main_mod, "__file__", None)
+    if not main_file or main_file in ("<stdin>", "<string>"):
+        return False
+    p = Path(main_file)
+    if not p.is_file():
+        return False
+    try:
+        text = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "__main__" in text
+
+
+def _planners_picklable_for_forkserver(runners: Any) -> bool:
+    """Check quickly whether runner planners can be pickled cleanly for forkserver workers."""
+    if not runners:
+        return False
+    seen_ids = set()
+    checked = 0
+    for r in runners:
+        p = r.planner
+        pid = id(p)
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        try:
+            pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            return False
+        checked += 1
+        if checked >= 4:
+            # Verify all remaining distinct planner classes are identical to already-verified classes
+            verified_types = {type(runners[i].planner) for i in range(min(len(runners), 4))}
+            if all(type(rr.planner) in verified_types for rr in runners):
+                return True
+    return True
+
+
+def is_forkserver_safe(runners: Any) -> bool:
+    """Return True if deadlock-free forkserver workers can execute these runners cleanly."""
+    return (
+        _forkserver_supported()
+        and _is_main_module_forkserver_safe()
+        and _planners_picklable_for_forkserver(runners)
+    )
+
+
+def is_cow_zygote_safe(runners: Any) -> bool:
+    """Return True if the strictly single-threaded C++20 CoW zygote can execute these runners."""
+    if sys.platform != "linux" or not runners or not _fork_supported():
+        return False
+    # If any planner class is defined in __main__, ensure __main__ is a guarded script file
+    uses_main_cls = any(type(r.planner).__module__ == "__main__" for r in runners)
+    if uses_main_cls and not _is_main_module_forkserver_safe():
+        return False
+    return _planners_picklable_for_forkserver(runners)
+
+
+def _planner_uses_cuda(planner: Any) -> bool:
+    """Best-effort check whether a custom planner targets CUDA without triggering CUDA init."""
+    for attr in ("_device", "device"):
+        val = getattr(planner, attr, None)
+        if val is not None and str(val).lower().startswith("cuda"):
+            return True
+    core = getattr(planner, "_core", None)
+    if core is not None:
+        cdev = getattr(core, "device", None)
+        if cdev is not None and str(cdev).lower().startswith("cuda"):
+            return True
+    return False
+
+
+def _has_external_shm_gpu_server() -> bool:
+    """Return True if an external SHM GPU inference server is active (workers stay pure CPU!)."""
+    return bool(os.environ.get("PASFLOW_GPU_SERVER_SOCK", "").strip())
+
+
+def _resolve_worker_budget(worker: Any, num_scenarios: int, num_cpus: Optional[int]) -> Tuple[int, bool]:
+    """Return ``(workers, is_manual)`` honoring worker manual overrides and env overrides."""
+    env_w = os.environ.get("INTERPLAN_NATIVE_WORKERS", "").strip()
+    if env_w:
+        try:
+            return max(1, min(num_scenarios, int(env_w))), True
+        except ValueError:
+            pass
+    if isinstance(worker, Sequential) or num_scenarios <= 1:
+        return 1, isinstance(worker, Sequential)
+    if isinstance(worker, SingleMachineParallelExecutor):
+        plan = worker.worker_plan
+        cap = int(plan.max_workers)
+        is_manual = bool(getattr(plan, "manual_max_workers", False))
+        if not is_manual and num_cpus is not None and num_cpus > 1:
+            cap = max(1, cap // int(num_cpus))
+        return max(1, min(num_scenarios, cap)), is_manual
+    n_w = getattr(worker, "number_of_threads", None)
+    if isinstance(n_w, int) and n_w >= 1:
+        cap = n_w
+        if num_cpus is not None and num_cpus > 1:
+            cap = max(1, cap // int(num_cpus))
+        return max(1, min(num_scenarios, cap)), False
+    auto_w = compute_conservative_workers(use_process_pool=True, city_grouped=True)
+    return max(1, min(num_scenarios, auto_w)), False
+
+
+def resolve_custom_execution_plan(
+    runners: Any,
+    *,
+    worker: Any,
+    num_gpus: Optional[float] = None,
+    num_cpus: Optional[int] = None,
+) -> CustomExecutionPlan:
+    """Resolve the fastest safe hardware-adaptive execution plan for custom planners."""
+    n_sc = len(runners)
+    if n_sc <= 1 or isinstance(worker, Sequential):
+        return CustomExecutionPlan(
+            backend="sequential",
+            num_workers=1,
+            cpp_threads=min(4, max(1, compute_conservative_workers(use_process_pool=False, workload="io"))),
+            batch_size=1,
+            device="cuda" if (num_gpus and float(num_gpus) > 0.0) else "cpu",
+            manual_override=isinstance(worker, Sequential),
+        )
+
+    workers, manual_w = _resolve_worker_budget(worker, n_sc, num_cpus)
+    cpp_threads = max(1, min(32, workers))
+    is_ray = type(worker).__name__.startswith("Ray")
+    req_gpus = float(num_gpus) if num_gpus is not None else 0.0
+    cuda_init = is_torch_cuda_initialized()
+    shm_gpu_srv = _has_external_shm_gpu_server()
+    planner0 = runners[0].planner
+    planner_cuda = _planner_uses_cuda(planner0) and not shm_gpu_srv
+    uses_gpu = (req_gpus > 0.0) or cuda_init or planner_cuda
+
+    # Explicit user override via INTERPLAN_EXEC_MODE
+    env_mode = os.environ.get("INTERPLAN_EXEC_MODE", "").strip().lower()
+    if env_mode in (
+        "sequential",
+        "cow_zygote",
+        "forkserver",
+        "fork_cow",
+        "thread_pool",
+        "gpu_pipeline",
+        "ray_worker_native",
+    ):
+        dev = "cuda" if uses_gpu else "cpu"
+        bs = resolve_batch_size(n_sc, device=dev)
+        if env_mode == "fork_cow" and not is_fork_safe():
+            if uses_gpu:
+                env_mode = "gpu_pipeline"
+            elif is_cow_zygote_safe(runners):
+                env_mode = "cow_zygote"
+            elif is_forkserver_safe(runners):
+                env_mode = "forkserver"
+            else:
+                env_mode = "thread_pool"
+        elif env_mode == "cow_zygote" and (uses_gpu or not is_cow_zygote_safe(runners)):
+            env_mode = "gpu_pipeline" if uses_gpu else "thread_pool"
+        elif env_mode == "forkserver" and (uses_gpu or not is_forkserver_safe(runners)):
+            env_mode = "gpu_pipeline" if uses_gpu else "thread_pool"
+        return CustomExecutionPlan(
+            backend=env_mode,
+            num_workers=1 if env_mode == "sequential" else workers,
+            cpp_threads=cpp_threads,
+            batch_size=bs,
+            device=dev,
+            manual_override=True,
+        )
+
+    # Ray worker with GPU allocation or multi-node distributed cluster:
+    # let Ray place GPUs / distribute across nodes while running city-grouped C++20 sim+metrics inside Ray workers!
+    if is_ray and (req_gpus > 0.0 or bool(getattr(worker, "_use_distributed", False))):
+        return CustomExecutionPlan(
+            backend="ray_worker_native",
+            num_workers=workers,
+            cpp_threads=1,
+            batch_size=1,
+            device="cuda" if req_gpus > 0.0 else "cpu",
+            manual_override=manual_w,
+        )
+
+    # Direct GPU planner (without external SHM GPU server): NEVER fork a CUDA context!
+    # Use C++20 pipelined wave overlapping background C++20 threads with GPU inference.
+    if uses_gpu:
+        bs = resolve_batch_size(n_sc, device="cuda")
+        pipe_threads = max(2, min(16, cpp_threads))
+        return CustomExecutionPlan(
+            backend="gpu_pipeline",
+            num_workers=pipe_threads,
+            cpp_threads=pipe_threads,
+            batch_size=bs,
+            device="cuda",
+            manual_override=manual_w,
+        )
+
+    # Pure-CPU custom planner OR external SHM GPU server (e.g., PaSFlow Hyper-Q):
+    # Prioritize 100% deadlock-free process parallelism with 1x shared CoW NativeMaps!
+    want_proc_pool = True
+    mp_start = "auto"
+    if isinstance(worker, SingleMachineParallelExecutor):
+        want_proc_pool = bool(worker.use_process_pool)
+        mp_start = worker.worker_plan.mp_start_method or "auto"
+
+    if want_proc_pool and n_sc >= 2:
+        eff_w = max(1, min(workers, n_sc))
+        # Direct fork() is ONLY permitted when OS thread count == 1 (zero jemalloc/OpenBLAS/Arrow threads).
+        if mp_start in ("auto", "fork") and is_fork_safe():
+            return CustomExecutionPlan(
+                backend="fork_cow",
+                num_workers=eff_w,
+                cpp_threads=max(1, min(32, eff_w)),
+                batch_size=1,
+                device="cpu",
+                manual_override=manual_w,
+            )
+        # Strictly 1-thread C++20 CoW Zygote: 1x 400MB CoW NativeMaps, 0% deadlock risk!
+        if mp_start in ("auto", "fork", "forkserver") and is_cow_zygote_safe(runners):
+            return CustomExecutionPlan(
+                backend="cow_zygote",
+                num_workers=eff_w,
+                cpp_threads=max(1, min(32, eff_w)),
+                batch_size=1,
+                device="cpu",
+                manual_override=manual_w,
+            )
+        # Fallback to stdlib forkserver if explicitly requested
+        if mp_start == "forkserver" and is_forkserver_safe(runners):
+            return CustomExecutionPlan(
+                backend="forkserver",
+                num_workers=eff_w,
+                cpp_threads=max(1, min(32, eff_w)),
+                batch_size=1,
+                device="cpu",
+                manual_override=manual_w,
+            )
+
+    # Thread pool when use_process_pool=False, unpicklable local planner, or non-Linux without forkserver
+    distinct_planners = len({id(r.planner) for r in runners}) == n_sc
+    if distinct_planners and n_sc >= 2:
+        return CustomExecutionPlan(
+            backend="thread_pool",
+            num_workers=max(1, min(workers, n_sc)),
+            cpp_threads=cpp_threads,
+            batch_size=resolve_batch_size(n_sc, device="cpu"),
+            device="cpu",
+            manual_override=manual_w,
+        )
+
+    return CustomExecutionPlan(
+        backend="sequential",
+        num_workers=1,
+        cpp_threads=cpp_threads,
+        batch_size=1,
+        device="cpu",
+        manual_override=manual_w,
+    )
+
+
+__all__ = [
+    "CustomExecutionPlan",
+    "GpuSnapshot",
+    "is_cow_zygote_safe",
+    "is_fork_safe",
+    "is_forkserver_safe",
+    "is_torch_cuda_initialized",
+    "os_thread_count",
+    "probe_gpu_snapshot",
+    "resolve_batch_size",
+    "resolve_custom_execution_plan",
+    "resolve_default_device",
+]

@@ -6,6 +6,13 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#if defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/types.h>
+#else
+#include <sys/stat.h>
+#endif
 #include <thread>
 #include <unordered_map>
 
@@ -92,11 +99,38 @@ inline std::vector<int64_t> parse_space_i64(const std::string& s) {
     return out;
 }
 
-inline uint64_t blob8_key(const uint8_t* p, int n) noexcept {
-    uint64_t v = 0;
-    const int k = n < 8 ? n : 8;
-    std::memcpy(&v, p, static_cast<size_t>(k));
-    return v;
+struct Blob16Key {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    uint8_t len = 0;
+    bool operator==(const Blob16Key& o) const noexcept {
+        return lo == o.lo && hi == o.hi && len == o.len;
+    }
+};
+
+struct Blob16KeyHash {
+    size_t operator()(const Blob16Key& k) const noexcept {
+        uint64_t h = k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL) ^ (static_cast<uint64_t>(k.len) << 56);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebULL;
+        return static_cast<size_t>(h ^ (h >> 31));
+    }
+};
+
+inline Blob16Key make_blob16_key(const uint8_t* p, int n) noexcept {
+    Blob16Key k{};
+    if (n <= 0) return k;
+    const int clamped = n < 16 ? n : 16;
+    k.len = static_cast<uint8_t>(clamped);
+    if (clamped <= 8) {
+        std::memcpy(&k.lo, p, static_cast<size_t>(clamped));
+    } else {
+        std::memcpy(&k.lo, p, 8);
+        std::memcpy(&k.hi, p + 8, static_cast<size_t>(clamped - 8));
+    }
+    return k;
 }
 
 void load_db_group(
@@ -108,8 +142,8 @@ void load_db_group(
     SqliteReadConn conn(log_file);
     if (!conn.ok()) return;
 
-    // Map 8-byte lidar_pc token -> list of (req_idx, frame_idx) for a SINGLE traffic_light_status scan per DB!
-    std::unordered_map<uint64_t, std::vector<std::pair<size_t, size_t>>> tl_targets;
+    // Map full 16-byte lidar_pc token -> list of (req_idx, frame_idx) for a SINGLE traffic_light_status scan per DB!
+    std::unordered_map<Blob16Key, std::vector<std::pair<size_t, size_t>>, Blob16KeyHash> tl_targets;
     tl_targets.reserve(req_indices.size() * 320);
 
     // Pre-prepare statements reused across all requests in this .db file
@@ -131,6 +165,14 @@ void load_db_group(
         "INNER JOIN track AS t ON t.token = lb.track_token "
         "INNER JOIN category AS c ON c.token = t.category_token "
         "WHERE lb.lidar_pc_token = ?");
+    SqliteStmt st_past_ego(conn,
+        "SELECT lp.timestamp, ep.x, ep.y, ep.qw, ep.qx, ep.qy, ep.qz, "
+        "       ep.vx, ep.vy, ep.acceleration_x, ep.acceleration_y "
+        "FROM lidar_pc AS lp "
+        "INNER JOIN ego_pose AS ep ON lp.ego_pose_token = ep.token "
+        "WHERE lp.lidar_token = ? AND lp.timestamp <= ? "
+        "ORDER BY lp.timestamp DESC "
+        "LIMIT ?");
 
     for (size_t ri : req_indices) {
         const auto& req = requests[ri];
@@ -195,7 +237,7 @@ void load_db_group(
                 if (tb && nb > 0) {
                     const size_t fidx = out.lidar_tokens.size();
                     if (fidx == 0) first_tok_bytes.assign(tb, tb + nb);
-                    tl_targets[blob8_key(tb, nb)].emplace_back(ri, fidx);
+                    tl_targets[make_blob16_key(tb, nb)].emplace_back(ri, fidx);
                     out.lidar_tokens.push_back(bytes_to_hex(tb, nb));
                     const int64_t ts = st_timeline.col_i64(1);
                     out.timestamps_us.push_back(ts);
@@ -247,6 +289,50 @@ void load_db_group(
             obj.vy = st_boxes.col_f64(10);
             out.frame0_objects.push_back(std::move(obj));
         }
+
+        // 4b. Optional past ego trajectory before frame 0 (exact match to NuPlanScenario.get_ego_past_trajectory)
+        if (req.past_ego_buffer_size > 0 && !out.timestamps_us.empty()) {
+            const int num_samples = req.past_ego_buffer_size;
+            const double time_horizon = static_cast<double>(num_samples) * out.database_interval;
+            const int num_intervals = static_cast<int>(time_horizon / 0.05) + 1;
+            const int step_size = std::max(1, num_intervals / num_samples);
+            std::vector<int> sample_indices;
+            sample_indices.reserve(static_cast<size_t>(num_samples));
+            for (int idx = step_size; idx <= num_intervals && static_cast<int>(sample_indices.size()) < num_samples; idx += step_size) {
+                sample_indices.push_back(idx);
+            }
+            if (!sample_indices.empty()) {
+                const int max_idx = sample_indices.back();
+                st_past_ego.reset();
+                conn.api.bind_blob(st_past_ego.stmt, 1, lidar_tok.data(), static_cast<int>(lidar_tok.size()), nullptr);
+                conn.api.bind_int64(st_past_ego.stmt, 2, out.timestamps_us[0]);
+                conn.api.bind_int64(st_past_ego.stmt, 3, static_cast<int64_t>(max_idx + 1));
+                std::vector<DbEgoPose> desc_poses;
+                desc_poses.reserve(sample_indices.size());
+                int row_i = 0;
+                size_t si = 0;
+                while (st_past_ego.step_row() && si < sample_indices.size()) {
+                    if (row_i == sample_indices[si]) {
+                        DbEgoPose ep{};
+                        ep.timestamp_us = st_past_ego.col_i64(0);
+                        ep.x = st_past_ego.col_f64(1);
+                        ep.y = st_past_ego.col_f64(2);
+                        ep.heading = quat_to_yaw(
+                            st_past_ego.col_f64(3), st_past_ego.col_f64(4), st_past_ego.col_f64(5), st_past_ego.col_f64(6));
+                        ep.vx = st_past_ego.col_f64(7);
+                        ep.vy = st_past_ego.col_f64(8);
+                        ep.ax = st_past_ego.col_f64(9);
+                        ep.ay = st_past_ego.col_f64(10);
+                        desc_poses.push_back(ep);
+                        ++si;
+                    }
+                    ++row_i;
+                }
+                // Reverse to ascending timestamp order
+                std::reverse(desc_poses.begin(), desc_poses.end());
+                out.past_ego = std::move(desc_poses);
+            }
+        }
     }
 
     // 5. Parallel rowid-sharded scan of traffic_light_status per DB file (exact deterministic merge!)
@@ -267,7 +353,7 @@ void load_db_group(
                 int nb = 0;
                 const uint8_t* tb = st_tl.col_blob(0, nb);
                 if (!tb || nb <= 0) continue;
-                auto it = tl_targets.find(blob8_key(tb, nb));
+                auto it = tl_targets.find(make_blob16_key(tb, nb));
                 if (it == tl_targets.end()) continue;
                 DbTrafficLight tl{};
                 tl.lane_connector_fid = st_tl.col_i64(1);
@@ -303,7 +389,7 @@ void load_db_group(
                         int nb = 0;
                         const uint8_t* tb = st_tl.col_blob(0, nb);
                         if (!tb || nb <= 0) continue;
-                        auto it = tl_targets.find(blob8_key(tb, nb));
+                        auto it = tl_targets.find(make_blob16_key(tb, nb));
                         if (it == tl_targets.end()) continue;
                         DbTrafficLight tl{};
                         tl.lane_connector_fid = st_tl.col_i64(1);
@@ -361,6 +447,135 @@ std::vector<BaseScenarioDbData> load_base_scenarios_parallel(
     }
     for (auto& th : threads) th.join();
     return results;
+}
+
+namespace {
+
+struct DbCacheKey {
+    std::string log_file;
+    uint64_t ino{0};
+    uint64_t size{0};
+    int64_t mtime_ns{0};
+    std::string tok;
+    int64_t ts{0};
+    uint64_t dur_bits{0};
+    uint64_t off_bits{0};
+    uint64_t sub_bits{0};
+    int past_buf{0};
+
+    bool operator==(const DbCacheKey& o) const noexcept {
+        return ino == o.ino && size == o.size && mtime_ns == o.mtime_ns &&
+               ts == o.ts && dur_bits == o.dur_bits && off_bits == o.off_bits &&
+               sub_bits == o.sub_bits && past_buf == o.past_buf &&
+               log_file == o.log_file && tok == o.tok;
+    }
+};
+
+struct DbCacheKeyHash {
+    size_t operator()(const DbCacheKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.log_file);
+        auto mix = [&](uint64_t v) {
+            h ^= std::hash<uint64_t>{}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(k.ino);
+        mix(k.size);
+        mix(static_cast<uint64_t>(k.mtime_ns));
+        mix(std::hash<std::string>{}(k.tok));
+        mix(static_cast<uint64_t>(k.ts));
+        mix(k.dur_bits);
+        mix(k.off_bits);
+        mix(k.sub_bits);
+        mix(static_cast<uint64_t>(k.past_buf));
+        return h;
+    }
+};
+
+inline uint64_t f64_bits(double v) noexcept {
+    uint64_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+inline bool make_db_cache_key(const BaseScenarioRequest& r, DbCacheKey& out) {
+#if defined(_WIN32)
+    struct _stat64 st {};
+    if (_stat64(r.log_file.c_str(), &st) != 0) return false;
+    out.log_file = r.log_file;
+    out.ino = static_cast<uint64_t>(st.st_ino);
+    out.size = static_cast<uint64_t>(st.st_size);
+    out.mtime_ns = static_cast<int64_t>(st.st_mtime) * 1000000000LL;
+#else
+    struct stat st {};
+    if (stat(r.log_file.c_str(), &st) != 0) return false;
+    out.log_file = r.log_file;
+    out.ino = static_cast<uint64_t>(st.st_ino);
+    out.size = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+    out.mtime_ns = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    out.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+#endif
+    out.tok = r.initial_lidar_token;
+    out.ts = r.initial_lidar_timestamp;
+    out.dur_bits = f64_bits(r.duration_s);
+    out.off_bits = f64_bits(r.extraction_offset_s);
+    out.sub_bits = f64_bits(r.subsample_ratio);
+    out.past_buf = r.past_ego_buffer_size;
+    return true;
+}
+
+std::mutex g_db_cache_mu;
+std::unordered_map<DbCacheKey, std::shared_ptr<const BaseScenarioDbData>, DbCacheKeyHash> g_db_cache;
+constexpr size_t kMaxDbCacheEntries = 256;
+
+}  // namespace
+
+std::vector<std::shared_ptr<const BaseScenarioDbData>> load_base_scenarios_cached(
+    const std::vector<BaseScenarioRequest>& requests, int num_threads) {
+    const size_t n = requests.size();
+    std::vector<std::shared_ptr<const BaseScenarioDbData>> out(n);
+    if (n == 0) return out;
+
+    std::vector<DbCacheKey> keys(n);
+    std::vector<bool> key_ok(n, false);
+    std::vector<size_t> miss_indices;
+    std::vector<BaseScenarioRequest> miss_reqs;
+    miss_indices.reserve(n);
+    miss_reqs.reserve(n);
+
+    {
+        std::lock_guard<std::mutex> lk(g_db_cache_mu);
+        for (size_t i = 0; i < n; ++i) {
+            if (make_db_cache_key(requests[i], keys[i])) {
+                key_ok[i] = true;
+                auto it = g_db_cache.find(keys[i]);
+                if (it != g_db_cache.end()) {
+                    out[i] = it->second;
+                    continue;
+                }
+            }
+            miss_indices.push_back(i);
+            miss_reqs.push_back(requests[i]);
+        }
+    }
+
+    if (!miss_reqs.empty()) {
+        auto loaded = load_base_scenarios_parallel(miss_reqs, num_threads);
+        std::lock_guard<std::mutex> lk(g_db_cache_mu);
+        if (g_db_cache.size() + loaded.size() > kMaxDbCacheEntries) {
+            g_db_cache.clear();
+        }
+        for (size_t k = 0; k < miss_indices.size(); ++k) {
+            const size_t idx = miss_indices[k];
+            auto sp = std::make_shared<const BaseScenarioDbData>(std::move(loaded[k]));
+            out[idx] = sp;
+            if (key_ok[idx]) {
+                g_db_cache.emplace(keys[idx], sp);
+            }
+        }
+    }
+    return out;
 }
 
 }  // namespace interplan_fast
