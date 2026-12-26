@@ -73,6 +73,17 @@ def _snapshot_ego_state(ego: EgoState) -> Tuple[Any, ...]:
     dcs = ego.dynamic_car_state
     vel = dcs.rear_axle_velocity_2d
     acc = dcs.rear_axle_acceleration_2d
+    evp = ego.car_footprint.vehicle_parameters
+    vp_snap = (
+        float(evp.width),
+        float(evp.front_length),
+        float(evp.rear_length),
+        float(evp.cog_position_from_rear_axle),
+        float(evp.wheel_base),
+        str(evp.vehicle_name),
+        str(evp.vehicle_type),
+        None if evp.height is None else float(evp.height),
+    )
     return (
         float(ra.x),
         float(ra.y),
@@ -87,17 +98,19 @@ def _snapshot_ego_state(ego: EgoState) -> Tuple[Any, ...]:
         float(dcs.angular_velocity),
         float(dcs.angular_acceleration),
         float(dcs.tire_steering_rate),
+        vp_snap,
     )
 
 
 def _restore_ego_state(snap: Tuple[Any, ...], vp: VehicleParameters) -> EgoState:
+    restored_vp = VehicleParameters(*snap[13]) if len(snap) > 13 else vp
     return EgoState.build_from_rear_axle(
         rear_axle_pose=_StateSE2(snap[0], snap[1], snap[2]),
         rear_axle_velocity_2d=StateVector2D(snap[3], snap[4]),
         rear_axle_acceleration_2d=StateVector2D(snap[5], snap[6]),
         tire_steering_angle=snap[7],
         time_point=TimePoint(snap[8]),
-        vehicle_parameters=vp,
+        vehicle_parameters=restored_vp,
         is_in_auto_mode=snap[9],
         angular_vel=snap[10],
         angular_accel=snap[11],

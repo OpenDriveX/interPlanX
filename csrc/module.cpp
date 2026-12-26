@@ -1880,6 +1880,156 @@ PyObject* py_session_materialize_obs(PyObject* /*self*/, PyObject* args) {
     return py_to;
 }
 
+// Export raw observation frames as compact C-contiguous PyBytes (zero Python Agent/TrackedObjects allocation!).
+// frame_specs: sequence of (frame_kind: int, frame_idx: int) 2-tuples.
+// Returns (total_m, b_offsets_i32, b_otypes_u8, b_tlo_u64, b_thi_u64, b_boxes_f64_m7).
+PyObject* py_session_export_obs_frames_raw(PyObject* /*self*/, PyObject* args) {
+    PyObject* cap = nullptr;
+    PyObject* specs_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OO", &cap, &specs_obj)) return nullptr;
+    auto* holder = static_cast<SessionHolder*>(PyCapsule_GetPointer(cap, kSessionCapsuleName));
+    if (!holder) return nullptr;
+
+    PyObject* seq = PySequence_Fast(specs_obj, "frame_specs must be a sequence");
+    if (!seq) return nullptr;
+    const Py_ssize_t n_frames = PySequence_Fast_GET_SIZE(seq);
+    std::vector<std::pair<int, size_t>> specs;
+    specs.reserve(static_cast<size_t>(n_frames));
+    for (Py_ssize_t i = 0; i < n_frames; ++i) {
+        PyObject* item = PySequence_Fast_GET_ITEM(seq, i);
+        if (!PyTuple_Check(item) || PyTuple_GET_SIZE(item) != 2) {
+            Py_DECREF(seq);
+            PyErr_SetString(PyExc_TypeError, "each frame_spec must be a (frame_kind, frame_idx) 2-tuple");
+            return nullptr;
+        }
+        const int fk = static_cast<int>(PyLong_AsLong(PyTuple_GET_ITEM(item, 0)));
+        const Py_ssize_t fi = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 1));
+        if (PyErr_Occurred()) {
+            Py_DECREF(seq);
+            return nullptr;
+        }
+        specs.emplace_back(fk, static_cast<size_t>(std::max<Py_ssize_t>(0, fi)));
+    }
+    Py_DECREF(seq);
+
+    size_t total_m = 0;
+    for (const auto& [fk, fi] : specs) {
+        total_m += holder->session.get_obs_frame(fk, fi).size();
+    }
+
+    PyObject* b_off = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>((specs.size() + 1) * sizeof(int32_t)));
+    PyObject* b_ot = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(total_m * sizeof(uint8_t)));
+    PyObject* b_tlo = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(total_m * sizeof(uint64_t)));
+    PyObject* b_thi = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(total_m * sizeof(uint64_t)));
+    PyObject* b_box = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(total_m * 7U * sizeof(double)));
+    if (!b_off || !b_ot || !b_tlo || !b_thi || !b_box) {
+        Py_XDECREF(b_off); Py_XDECREF(b_ot); Py_XDECREF(b_tlo); Py_XDECREF(b_thi); Py_XDECREF(b_box);
+        return nullptr;
+    }
+
+    auto* off_p = reinterpret_cast<int32_t*>(PyBytes_AS_STRING(b_off));
+    auto* ot_p = reinterpret_cast<uint8_t*>(PyBytes_AS_STRING(b_ot));
+    auto* tlo_p = reinterpret_cast<uint64_t*>(PyBytes_AS_STRING(b_tlo));
+    auto* thi_p = reinterpret_cast<uint64_t*>(PyBytes_AS_STRING(b_thi));
+    auto* box_p = reinterpret_cast<double*>(PyBytes_AS_STRING(b_box));
+
+    size_t cursor = 0;
+    off_p[0] = 0;
+    for (size_t f = 0; f < specs.size(); ++f) {
+        const auto& objs = holder->session.get_obs_frame(specs[f].first, specs[f].second);
+        const size_t nf = objs.size();
+        std::array<size_t, 7> bcounts{};
+        for (size_t i = 0; i < nf; ++i) {
+            ++bcounts[std::min<size_t>(static_cast<size_t>(objs[i].type), 6)];
+        }
+        std::array<size_t, 7> boff{};
+        size_t acc = cursor;
+        for (size_t b = 0; b < 7; ++b) {
+            boff[b] = acc;
+            acc += bcounts[b];
+        }
+        for (size_t i = 0; i < nf; ++i) {
+            const auto& o = objs[i];
+            const size_t ti = std::min<size_t>(static_cast<size_t>(o.type), 6);
+            const size_t pos = boff[ti]++;
+            ot_p[pos] = static_cast<uint8_t>(ti);
+            if (o.tok_idx >= 0) {
+                thi_p[pos] = 0ULL;
+                tlo_p[pos] = static_cast<uint64_t>(o.tok_idx);
+            } else {
+                thi_p[pos] = 1ULL;
+                tlo_p[pos] = static_cast<uint64_t>(static_cast<int64_t>(o.track_id));
+            }
+            double* bp = box_p + pos * 7U;
+            bp[0] = o.box.cx;
+            bp[1] = o.box.cy;
+            bp[2] = o.box.heading;
+            bp[3] = o.is_agent ? o.vx : 0.0;
+            bp[4] = o.is_agent ? o.vy : 0.0;
+            bp[5] = o.box.width;
+            bp[6] = o.box.length;
+        }
+        cursor += nf;
+        off_p[f + 1] = static_cast<int32_t>(cursor);
+    }
+
+    PyObject* py_m = PyLong_FromSize_t(total_m);
+    if (!py_m) {
+        Py_DECREF(b_off); Py_DECREF(b_ot); Py_DECREF(b_tlo); Py_DECREF(b_thi); Py_DECREF(b_box);
+        return nullptr;
+    }
+    PyObject* ret = PyTuple_Pack(6, py_m, b_off, b_ot, b_tlo, b_thi, b_box);
+    Py_DECREF(py_m); Py_DECREF(b_off); Py_DECREF(b_ot); Py_DECREF(b_tlo); Py_DECREF(b_thi); Py_DECREF(b_box);
+    return ret;
+}
+
+// Export single observation frame boxes (cx, cy, heading, width, length) as float64[N, 5] PyBytes.
+// Preserves exact 7-bucket type sort order matching TrackedObjects.__init__.
+PyObject* py_session_export_single_obs_boxes_raw(PyObject* /*self*/, PyObject* args) {
+    PyObject* cap = nullptr;
+    int frame_kind = 1;
+    Py_ssize_t frame_idx = 0;
+    if (!PyArg_ParseTuple(args, "Oin", &cap, &frame_kind, &frame_idx)) return nullptr;
+    auto* holder = static_cast<SessionHolder*>(PyCapsule_GetPointer(cap, kSessionCapsuleName));
+    if (!holder) return nullptr;
+
+    const auto& objs = holder->session.get_obs_frame(
+        frame_kind, static_cast<size_t>(std::max<Py_ssize_t>(0, frame_idx)));
+    const size_t n = objs.size();
+    PyObject* b_box = PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(n * 5U * sizeof(double)));
+    if (!b_box) return nullptr;
+    auto* box_p = reinterpret_cast<double*>(PyBytes_AS_STRING(b_box));
+
+    std::array<size_t, 7> bcounts{};
+    for (size_t i = 0; i < n; ++i) {
+        ++bcounts[std::min<size_t>(static_cast<size_t>(objs[i].type), 6)];
+    }
+    std::array<size_t, 7> boff{};
+    size_t acc = 0;
+    for (size_t b = 0; b < 7; ++b) {
+        boff[b] = acc;
+        acc += bcounts[b];
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const auto& o = objs[i];
+        const size_t ti = std::min<size_t>(static_cast<size_t>(o.type), 6);
+        const size_t pos = boff[ti]++;
+        double* bp = box_p + pos * 5U;
+        bp[0] = o.box.cx;
+        bp[1] = o.box.cy;
+        bp[2] = o.box.heading;
+        bp[3] = o.box.width;
+        bp[4] = o.box.length;
+    }
+
+    PyObject* py_n = PyLong_FromSize_t(n);
+    if (!py_n) { Py_DECREF(b_box); return nullptr; }
+    PyObject* ret = PyTuple_Pack(2, py_n, b_box);
+    Py_DECREF(py_n);
+    Py_DECREF(b_box);
+    return ret;
+}
+
 PyObject* build_tl_list_from_session(
     SessionHolder* holder,
     size_t iter_idx,
@@ -2554,6 +2704,8 @@ PyMethodDef kMethods[] = {
     {"session_step_build_fast", py_session_step_build_fast, METH_VARARGS, "Fused GIL-free step + direct C EgoState and traffic light list builder."},
     {"session_batch_step_build_fast", py_session_batch_step_build_fast, METH_VARARGS, "Fused parallel C++20 wave step + direct C EgoState and traffic light builders."},
     {"session_materialize_obs", py_session_materialize_obs, METH_VARARGS, "Materialize TrackedObjects directly in C from a NativeSimSession frame."},
+    {"session_export_obs_frames_raw", py_session_export_obs_frames_raw, METH_VARARGS, "Export raw multi-frame observation buffers as compact C-contiguous bytes."},
+    {"session_export_single_obs_boxes_raw", py_session_export_single_obs_boxes_raw, METH_VARARGS, "Export single-frame observation (cx,cy,h,w,l) boxes as float64 bytes."},
     {"session_compute_metrics_blob", py_session_compute_metrics_blob, METH_VARARGS, "Compute all benchmark metrics for a finished NativeSimSession (GIL-free)."},
     {"pack_metric_blobs_to_py", py_pack_metric_blobs_to_py, METH_VARARGS, "Pack serialized metric blobs into PyArrow columnar dicts or per-scenario records."},
     {nullptr, nullptr, 0, nullptr},

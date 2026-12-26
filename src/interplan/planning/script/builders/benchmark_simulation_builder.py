@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from typing import List, Optional
 
 from hydra.utils import instantiate
@@ -106,6 +107,107 @@ def _build_simulations_impl(
         distributed_mode=DistributedMode[cfg.distributed_mode],
     )
     scenarios = scenario_filter.get_scenarios()
+
+    # Non-blocking prewarm of the 1-thread C++20 CoW zygote right after scenario discovery
+    # so Python + torch + BOTH interPlan/nuPlan C++20 city-map preloads overlap concurrently
+    # with metric engine & simulation runner construction!
+    if (
+        len(scenarios) >= 2
+        and is_fast_enabled()
+        and sys.platform == "linux"
+        and os.environ.get("INTERPLAN_CPP", "1") != "0"
+        and os.environ.get("INTERPLAN_EXEC_MODE", "").strip().lower()
+        not in ("sequential", "thread_pool", "forkserver", "gpu_pipeline", "ray_worker_native")
+        and type(worker).__name__ not in ("Sequential", "RayDistributed", "RayDistributedWithTempDir")
+        and not type(worker).__name__.startswith("Ray")
+    ):
+        try:
+            from nuplan._fast.native_eval import _resolve_local_gpkg_path
+
+            from interplan._fast._cow_zygote import prewarm_cow_zygote
+            from interplan._fast.custom_native_runner import _planner_may_use_map
+            from interplan._fast.hardware_autotune import (
+                _planner_uses_cuda,
+                is_fork_safe,
+                is_torch_cuda_initialized,
+            )
+
+            want_proc = getattr(worker, "use_process_pool", True)
+            wplan = getattr(worker, "worker_plan", None)
+            mp_start = (getattr(wplan, "mp_start_method", None) or "auto") if wplan is not None else "auto"
+            if (
+                want_proc
+                and mp_start in ("auto", "fork", "forkserver")
+                and not is_fork_safe()
+                and not is_torch_cuda_initialized()
+            ):
+                should_prewarm = False
+                preload_mods: List[str] = []
+                preload_torch = False
+                want_nuplan_map = False
+                if pre_built_planners:
+                    if not any(_planner_uses_cuda(p) for p in pre_built_planners):
+                        non_builtin = [
+                            p
+                            for p in pre_built_planners
+                            if type(p).__name__ not in ("IDMMobilPlanner", "SimplePlanner")
+                        ]
+                        if non_builtin:
+                            should_prewarm = True
+                            for p in non_builtin:
+                                pm = type(p).__module__
+                                if pm and pm not in ("__main__", "builtins"):
+                                    preload_mods.append(pm)
+                                ml = getattr(p, "_model_loader", None)
+                                mdl = getattr(ml, "_model", None) if ml is not None else None
+                                if mdl is not None:
+                                    preload_torch = True
+                                    mm = type(mdl).__module__
+                                    if mm and mm not in ("__main__", "builtins"):
+                                        preload_mods.append(mm)
+                            if not preload_torch and "torch" in sys.modules:
+                                preload_torch = any(getattr(p, "_model_loader", None) is not None for p in non_builtin)
+
+                            class _PlannerHolder:
+                                __slots__ = ("planner",)
+
+                                def __init__(self, pl: AbstractPlanner) -> None:
+                                    self.planner = pl
+
+                            want_nuplan_map = _planner_may_use_map(
+                                [_PlannerHolder(p) for p in non_builtin]  # type: ignore[list-item]
+                            )
+                elif "planner" in cfg.keys():
+                    for p_cfg in cfg.planner.values():
+                        if _is_ml_planner_config(p_cfg):
+                            should_prewarm = True
+                            preload_torch = True
+                            want_nuplan_map = True
+                            break
+                if should_prewarm:
+                    seen_gkey: set = set()
+                    unique_gpkgs: List[str] = []
+                    for sc in scenarios:
+                        mr = getattr(sc, "_map_root", None)
+                        mv = getattr(sc, "_map_version", None)
+                        mn = getattr(sc, "_map_name", None)
+                        if mr and mv and mn:
+                            gk = (mr, mv, mn)
+                            if gk not in seen_gkey:
+                                seen_gkey.add(gk)
+                                gp = _resolve_local_gpkg_path(mr, mv, mn)
+                                if gp:
+                                    unique_gpkgs.append(gp)
+                    n_cpu = os.cpu_count() or 8
+                    prewarm_cow_zygote(
+                        preload_torch=preload_torch,
+                        preload_modules=sorted(set(preload_mods)),
+                        gpkg_paths=unique_gpkgs,
+                        preload_nuplan_map=bool(want_nuplan_map and unique_gpkgs),
+                        cpp_threads=min(16, max(4, n_cpu // 2)),
+                    )
+        except Exception:
+            pass
 
     metric_engines_map = {}
     if cfg.run_metric:

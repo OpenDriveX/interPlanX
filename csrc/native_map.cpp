@@ -109,7 +109,15 @@ struct UtmProjector {
         return u;
     }
 
-    inline Vec2 project(double lon_deg, double lat_deg) const noexcept {
+    bool poly_valid{false};
+    double lon_min{0.0}, lon_max{0.0}, lat_min{0.0}, lat_max{0.0};
+    double lon_c{0.0}, inv_half_lon{0.0}, lat_c{0.0}, inv_half_lat{0.0};
+    static constexpr int kDeg = 5;
+    static constexpr int kN = kDeg + 1;
+    double ce[kN][kN]{};
+    double cn[kN][kN]{};
+
+    inline Vec2 project_karney(double lon_deg, double lat_deg) const noexcept {
         constexpr double kDeg2Rad = kPi / 180.0;
         const double phi = lat_deg * kDeg2Rad;
         const double lam = (lon_deg - lon0_deg) * kDeg2Rad;
@@ -142,6 +150,145 @@ struct UtmProjector {
         const double xi = xi_p + (s_r * hr - s_i * hi);
         const double eta = eta_p + (s_r * hi + s_i * hr);
         return {false_easting + k0_A * eta, false_northing + k0_A * xi};
+    }
+
+    // Self-verified bivariate degree-5 Chebyshev/monomial UTM city-patch projector (< 1e-10 m vs Karney).
+    void init_for_bounds(double min_lon, double max_lon, double min_lat, double max_lat) noexcept {
+        poly_valid = false;
+        if (!active) return;
+        if (!std::isfinite(min_lon) || !std::isfinite(max_lon) || !std::isfinite(min_lat) || !std::isfinite(max_lat)) {
+            return;
+        }
+        if (min_lon < -180.0 || max_lon > 180.0 || min_lat < -80.0 || max_lat > 84.0) return;
+        if (max_lon < min_lon || max_lat < min_lat) return;
+        const double dlon = max_lon - min_lon;
+        const double dlat = max_lat - min_lat;
+        if (dlon > 5.0 || dlat > 5.0) return;
+
+        const double pad_lon = std::max(0.002, dlon * 0.02);
+        const double pad_lat = std::max(0.002, dlat * 0.02);
+        lon_min = std::max(-180.0, min_lon - pad_lon);
+        lon_max = std::min(180.0, max_lon + pad_lon);
+        lat_min = std::max(-80.0, min_lat - pad_lat);
+        lat_max = std::min(84.0, max_lat + pad_lat);
+        lon_c = 0.5 * (lon_min + lon_max);
+        lat_c = 0.5 * (lat_min + lat_max);
+        const double hl = 0.5 * (lon_max - lon_min);
+        const double hb = 0.5 * (lat_max - lat_min);
+        if (hl <= 0.0 || hb <= 0.0) return;
+        inv_half_lon = 1.0 / hl;
+        inv_half_lat = 1.0 / hb;
+
+        double nodes[kN];
+        double Tval[kN][kN];
+        for (int k = 0; k < kN; ++k) {
+            const double theta = kPi * (static_cast<double>(k) + 0.5) / static_cast<double>(kN);
+            nodes[k] = std::cos(theta);
+            for (int p = 0; p < kN; ++p) {
+                Tval[p][k] = std::cos(static_cast<double>(p) * theta);
+            }
+        }
+        double fe[kN][kN]{};
+        double fn[kN][kN]{};
+        for (int kx = 0; kx < kN; ++kx) {
+            const double lon = lon_c + hl * nodes[kx];
+            for (int ky = 0; ky < kN; ++ky) {
+                const double lat = lat_c + hb * nodes[ky];
+                const Vec2 pt = project_karney(lon, lat);
+                fe[kx][ky] = pt.x;
+                fn[kx][ky] = pt.y;
+            }
+        }
+
+        double te[kN][kN]{};
+        double tn[kN][kN]{};
+        constexpr double kInvN = 2.0 / static_cast<double>(kN);
+        for (int p = 0; p < kN; ++p) {
+            const double sp = (p == 0) ? (0.5 * kInvN) : kInvN;
+            for (int q = 0; q < kN; ++q) {
+                const double sq = (q == 0) ? (0.5 * kInvN) : kInvN;
+                double se = 0.0, sn = 0.0;
+                for (int kx = 0; kx < kN; ++kx) {
+                    const double tx = Tval[p][kx];
+                    for (int ky = 0; ky < kN; ++ky) {
+                        const double w = tx * Tval[q][ky];
+                        se += w * fe[kx][ky];
+                        sn += w * fn[kx][ky];
+                    }
+                }
+                te[p][q] = se * sp * sq;
+                tn[p][q] = sn * sp * sq;
+            }
+        }
+
+        static constexpr double kChebMono[kN][kN] = {
+            {1.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+            {0.0, 1.0, 0.0, 0.0, 0.0, 0.0},
+            {-1.0, 0.0, 2.0, 0.0, 0.0, 0.0},
+            {0.0, -3.0, 0.0, 4.0, 0.0, 0.0},
+            {1.0, 0.0, -8.0, 0.0, 8.0, 0.0},
+            {0.0, 5.0, 0.0, -20.0, 0.0, 16.0},
+        };
+        for (int i = 0; i < kN; ++i) {
+            for (int j = 0; j < kN; ++j) {
+                ce[i][j] = 0.0;
+                cn[i][j] = 0.0;
+            }
+        }
+        for (int p = 0; p < kN; ++p) {
+            for (int q = 0; q < kN; ++q) {
+                const double e_pq = te[p][q];
+                const double n_pq = tn[p][q];
+                for (int i = 0; i <= p; ++i) {
+                    const double ci = kChebMono[p][i];
+                    if (ci == 0.0) continue;
+                    for (int j = 0; j <= q; ++j) {
+                        const double cj = kChebMono[q][j];
+                        if (cj == 0.0) continue;
+                        const double m = ci * cj;
+                        ce[i][j] += e_pq * m;
+                        cn[i][j] += n_pq * m;
+                    }
+                }
+            }
+        }
+
+        poly_valid = true;
+        double max_err = 0.0;
+        for (int ix = 0; ix <= 10; ++ix) {
+            const double lon = lon_min + (lon_max - lon_min) * (static_cast<double>(ix) / 10.0);
+            for (int iy = 0; iy <= 10; ++iy) {
+                const double lat = lat_min + (lat_max - lat_min) * (static_cast<double>(iy) / 10.0);
+                const Vec2 p = project(lon, lat);
+                const Vec2 k = project_karney(lon, lat);
+                max_err = std::max(max_err, std::max(std::fabs(p.x - k.x), std::fabs(p.y - k.y)));
+            }
+        }
+        if (!(max_err < 1e-10)) {
+            poly_valid = false;
+        }
+    }
+
+    inline Vec2 project(double lon_deg, double lat_deg) const noexcept {
+        if (poly_valid && lon_deg >= lon_min && lon_deg <= lon_max &&
+            lat_deg >= lat_min && lat_deg <= lat_max) {
+            const double u = (lon_deg - lon_c) * inv_half_lon;
+            const double v = (lat_deg - lat_c) * inv_half_lat;
+            double e_res = 0.0;
+            double n_res = 0.0;
+            for (int i = kDeg; i >= 0; --i) {
+                double re = ce[i][kDeg];
+                double rn = cn[i][kDeg];
+                for (int j = kDeg - 1; j >= 0; --j) {
+                    re = re * v + ce[i][j];
+                    rn = rn * v + cn[i][j];
+                }
+                e_res = e_res * u + re;
+                n_res = n_res * u + rn;
+            }
+            return {e_res, n_res};
+        }
+        return project_karney(lon_deg, lat_deg);
     }
 };
 
@@ -708,6 +855,16 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
             const std::string crs_str = mst.col_str(0);
             proj = UtmProjector::from_epsg_str(crs_str);
             if (!proj.active) return nullptr;  // unsupported non-UTM projection -> clean fallback
+        }
+    }
+    if (proj.active) {
+        SqliteStmt gst(
+            conn,
+            "SELECT MIN(min_x), MAX(max_x), MIN(min_y), MAX(max_y) FROM gpkg_contents "
+            "WHERE srs_id = 4326 AND min_x IS NOT NULL AND max_x IS NOT NULL "
+            "AND min_y IS NOT NULL AND max_y IS NOT NULL");
+        if (gst.step_row() && !gst.is_null(0) && !gst.is_null(1) && !gst.is_null(2) && !gst.is_null(3)) {
+            proj.init_for_bounds(gst.col_f64(0), gst.col_f64(1), gst.col_f64(2), gst.col_f64(3));
         }
     }
 

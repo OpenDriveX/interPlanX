@@ -9,6 +9,7 @@ Python's ``forkserver`` zygote keeps the zygote strictly single-threaded
 
 from __future__ import annotations
 
+import os
 import time
 import traceback
 from collections import deque
@@ -78,7 +79,7 @@ _PY_EGO_TYPES_FAST: Tuple[Any, ...] = (
 
 # Populated lazily INSIDE each forked child worker (AFTER fork!), never in the zygote!
 _WORKER_IMPORTS: Optional[Dict[str, Any]] = None
-_WORKER_MAP_CACHE: Dict[Tuple[str, str, str], Any] = {}
+_WORKER_MAP_CACHE: Dict[Tuple[str, str, str, Optional[str], bool], Any] = {}
 
 
 def _get_worker_imports() -> Dict[str, Any]:
@@ -112,23 +113,60 @@ def _get_worker_imports() -> Dict[str, Any]:
         )
 
         class _WorkerLazyMapProxy(AbstractMap):
-            """Zero-cost AbstractMap proxy exposing .map_name and lazily loading NuPlanMap on demand."""
+            """Zero-cost AbstractMap proxy exposing .map_name and lazily loading C++20 NativeCityMap/NuPlanMap."""
 
-            def __init__(self, map_root: str, map_version: str, map_name: str) -> None:
+            def __init__(
+                self,
+                map_root: str,
+                map_version: str,
+                map_name: str,
+                gpkg_path: Optional[str] = None,
+            ) -> None:
                 self._map_root = map_root
                 self._map_version = map_version
                 self._map_name = map_name
+                self._native_gpkg_path = gpkg_path
                 self._real_map: Any = None
 
             def _ensure_real(self) -> Any:
                 rm = self._real_map
                 if rm is None:
-                    key = (self._map_root, self._map_version, self._map_name)
+                    use_native = (
+                        bool(self._native_gpkg_path)
+                        and os.environ.get("NUPLAN_FAST", "1") != "0"
+                        and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
+                        and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
+                        and os.environ.get("INTERPLAN_CPP", "1") != "0"
+                    )
+                    key = (
+                        self._map_root,
+                        self._map_version,
+                        self._map_name,
+                        self._native_gpkg_path,
+                        use_native,
+                    )
                     rm = _WORKER_MAP_CACHE.get(key)
                     if rm is None:
-                        from nuplan.common.maps.nuplan_map.map_factory import get_maps_api
+                        if use_native and self._native_gpkg_path:
+                            try:
+                                from nuplan._fast.native_map_api import (
+                                    get_native_backed_map_api,
+                                )
 
-                        rm = get_maps_api(self._map_root, self._map_version, self._map_name)
+                                rm = get_native_backed_map_api(
+                                    self._native_gpkg_path,
+                                    self._map_root,
+                                    self._map_version,
+                                    self._map_name,
+                                )
+                            except Exception:
+                                rm = None
+                        if rm is None:
+                            from nuplan.common.maps.nuplan_map.map_factory import (
+                                get_maps_api,
+                            )
+
+                            rm = get_maps_api(self._map_root, self._map_version, self._map_name)
                         _WORKER_MAP_CACHE[key] = rm
                     self._real_map = rm
                 return rm
@@ -365,7 +403,7 @@ def run_forkserver_city_chunk(
     uniq_reqs = list(dict.fromkeys(it[2] for it in items))
     cpp.preload_native_resources([gpkg_path], uniq_reqs, map_load_threads)
 
-    map_proxy = LazyMap(map_root, map_version, map_name)
+    map_proxy = LazyMap(map_root, map_version, map_name, gpkg_path=gpkg_path)
     out: List[Tuple[int, bool, Optional[str], float, List[float], Optional[bytes]]] = []
 
     for orig_idx, item_planner, base_db_req, spec in items:

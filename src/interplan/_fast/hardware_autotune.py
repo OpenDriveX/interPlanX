@@ -282,6 +282,22 @@ def _has_external_shm_gpu_server() -> bool:
     return bool(os.environ.get("PASFLOW_GPU_SERVER_SOCK", "").strip())
 
 
+def _compute_conservative_cow_workers(num_scenarios: int, num_cpus: Optional[int]) -> int:
+    """Conservative CoW worker count keeping >=15% CPU and >=20% RAM headroom (matches nuplan-devkitX)."""
+    profile = detect_hardware_profile()
+    eff_phys = max(1, int(profile.effective_physical_cpus))
+    if num_cpus is not None and num_cpus > 1:
+        eff_phys = max(1, eff_phys // int(num_cpus))
+    cpu_cap = max(1, min(48, int(eff_phys * 0.85)))
+    ram_avail = float(profile.available_ram_gib)
+    if ram_avail > 0.0:
+        usable_ram = max(0.5, ram_avail * 0.80 - 1.5)
+        ram_cap = max(1, int(usable_ram / 0.25))
+    else:
+        ram_cap = cpu_cap
+    return max(1, min(num_scenarios, cpu_cap, ram_cap))
+
+
 def _resolve_worker_budget(worker: Any, num_scenarios: int, num_cpus: Optional[int]) -> Tuple[int, bool]:
     """Return ``(workers, is_manual)`` honoring worker manual overrides and env overrides."""
     env_w = os.environ.get("INTERPLAN_NATIVE_WORKERS", "").strip()
@@ -409,12 +425,17 @@ def resolve_custom_execution_plan(
 
     if want_proc_pool and n_sc >= 2:
         eff_w = max(1, min(workers, n_sc))
+        cow_w = (
+            max(eff_w, _compute_conservative_cow_workers(n_sc, num_cpus))
+            if (not manual_w and isinstance(worker, SingleMachineParallelExecutor))
+            else eff_w
+        )
         # Direct fork() is ONLY permitted when OS thread count == 1 (zero jemalloc/OpenBLAS/Arrow threads).
         if mp_start in ("auto", "fork") and is_fork_safe():
             return CustomExecutionPlan(
                 backend="fork_cow",
-                num_workers=eff_w,
-                cpp_threads=max(1, min(32, eff_w)),
+                num_workers=cow_w,
+                cpp_threads=max(1, min(32, cow_w)),
                 batch_size=1,
                 device="cpu",
                 manual_override=manual_w,
@@ -423,8 +444,8 @@ def resolve_custom_execution_plan(
         if mp_start in ("auto", "fork", "forkserver") and is_cow_zygote_safe(runners):
             return CustomExecutionPlan(
                 backend="cow_zygote",
-                num_workers=eff_w,
-                cpp_threads=max(1, min(32, eff_w)),
+                num_workers=cow_w,
+                cpp_threads=max(1, min(32, cow_w)),
                 batch_size=1,
                 device="cpu",
                 manual_override=manual_w,

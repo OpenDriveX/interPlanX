@@ -42,7 +42,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ml = [
-    "torch>=2.1",
+    "torch>=2.16.0",
     "torchmetrics>=1.2",
 ]
 trackio = [

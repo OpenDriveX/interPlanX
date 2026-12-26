@@ -197,17 +197,42 @@ def is_verified_noop_log_callback(cb: Any) -> bool:
 
 
 class _LazyNativeMapProxy(AbstractMap):
-    """Lightweight AbstractMap proxy exposing .map_name at zero cost and loading NuPlanMap lazily."""
+    """Lightweight AbstractMap proxy exposing .map_name at zero cost and loading C++20 NativeCityMap/NuPlanMap lazily."""
 
-    def __init__(self, map_name: str, scenario: ModifiedNuPlanScenario) -> None:
+    def __init__(
+        self,
+        map_name: str,
+        scenario: ModifiedNuPlanScenario,
+        gpkg_path: Optional[str] = None,
+    ) -> None:
         self._map_name = str(map_name)
         self._scenario = scenario
+        self._native_gpkg_path: Optional[str] = gpkg_path
         self._real_map: Optional[AbstractMap] = None
 
     def _ensure_real(self) -> AbstractMap:
         rm = self._real_map
         if rm is None:
-            rm = self._scenario.map_api
+            if (
+                self._native_gpkg_path
+                and getattr(self._scenario, "_map_api", None) is None
+                and os.environ.get("NUPLAN_FAST", "1") != "0"
+                and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
+                and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
+                and os.environ.get("INTERPLAN_CPP", "1") != "0"
+            ):
+                try:
+                    from nuplan._fast.native_map_api import get_native_backed_map_api
+
+                    map_root = str(getattr(self._scenario, "_map_root", "") or "")
+                    map_version = str(getattr(self._scenario, "_map_version", "") or "")
+                    rm = get_native_backed_map_api(
+                        self._native_gpkg_path, map_root, map_version, self._map_name
+                    )
+                except Exception:
+                    rm = None
+            if rm is None:
+                rm = self._scenario.map_api
             self._real_map = rm
         return rm
 
@@ -713,6 +738,86 @@ def _build_tl_list(cpp: Any, cap: Any, iter_idx: int, ts_us: int) -> List[Traffi
     return cpp.session_get_traffic_lights_py(cap, iter_idx, ts_us, TrafficLightStatusData, _TL_ENUMS)
 
 
+_MAP_USAGE_NAMES = frozenset(
+    {
+        "map_api",
+        "_map_api",
+        "get_proximal_map_objects",
+        "get_map_object",
+        "get_all_map_objects",
+        "get_one_map_object",
+        "is_in_layer",
+        "get_distance_to_nearest_map_object",
+        "feature_builders",
+        "_feature_builders",
+        "get_features_from_simulation",
+        "_model_loader",
+    }
+)
+
+
+def _planner_may_use_map(runners: List[SimulationRunner]) -> bool:
+    """Return True if any runner's planner is likely to query map_api or nuPlan feature builders."""
+    override = os.environ.get("INTERPLAN_PRELOAD_NUPLAN_MAP", "").strip().lower()
+    if override in ("0", "false", "no", "off"):
+        return False
+    if override in ("1", "true", "yes", "on"):
+        return True
+    seen_cls: set[type] = set()
+
+    def _cls_uses_map(cls: type) -> bool:
+        if cls in seen_cls:
+            return False
+        seen_cls.add(cls)
+        for base in cls.__mro__:
+            if base is AbstractPlanner or base is object:
+                break
+            for attr in base.__dict__.values():
+                code = getattr(attr, "__code__", None)
+                if code is not None and _MAP_USAGE_NAMES.intersection(code.co_names):
+                    return True
+        return False
+
+    for r in runners:
+        p = r.planner
+        if (
+            hasattr(p, "_model_loader")
+            or hasattr(p, "_feature_builders")
+            or hasattr(p, "feature_builders")
+        ):
+            return True
+        if _cls_uses_map(type(p)):
+            return True
+        # Inspect 1-level-deep custom helper objects (e.g., self._helper.plan(init.map_api))
+        pdict = getattr(p, "__dict__", None)
+        if isinstance(pdict, dict):
+            for val in pdict.values():
+                vcls = type(val)
+                vmod = getattr(vcls, "__module__", "")
+                if vmod and vmod != "builtins" and not vmod.startswith(("numpy", "torch", "scipy")):
+                    if _cls_uses_map(vcls):
+                        return True
+    return False
+
+
+def _preload_nuplan_native_maps_if_enabled(gpkg_paths: List[str], cpp_threads: int) -> None:
+    if (
+        not gpkg_paths
+        or os.environ.get("NUPLAN_FAST", "1") == "0"
+        or os.environ.get("NUPLAN_FAST_CPP", "1") == "0"
+        or os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") == "0"
+        or os.environ.get("INTERPLAN_CPP", "1") == "0"
+    ):
+        return
+    try:
+        from nuplan._fast import _fast_sim_cpp as _np_cpp  # type: ignore[attr-defined]
+
+        if hasattr(_np_cpp, "preload_native_city_maps_c"):
+            _np_cpp.preload_native_city_maps_c(gpkg_paths, max(1, int(cpp_threads)), True)
+    except Exception:
+        pass
+
+
 def _run_single_custom_session(
     cpp: Any,
     runner: SimulationRunner,
@@ -743,7 +848,7 @@ def _run_single_custom_session(
 
         mg = info["mission_goal"]
         mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-        map_proxy = _LazyNativeMapProxy(spec["map_name"], sim.scenario)
+        map_proxy = _LazyNativeMapProxy(spec["map_name"], sim.scenario, gpkg_path=gpkg_path)
         p_init = PlannerInitialization(
             route_roadblock_ids=info["route_roadblock_ids"],
             mission_goal=mission_goal,  # type: ignore[arg-type]
@@ -927,7 +1032,9 @@ def _run_gpu_pipeline_batch(
                         hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
                         mg = info["mission_goal"]
                         mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-                        map_proxy = _LazyNativeMapProxy(sp["map_name"], sim.scenario)
+                        map_proxy = _LazyNativeMapProxy(
+                            sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
+                        )
                         planner.initialize(
                             PlannerInitialization(
                                 route_roadblock_ids=info["route_roadblock_ids"],
@@ -1115,7 +1222,9 @@ def _run_gpu_pipeline_batch(
                     history_buf, cur_ego_py = _build_history_buffer_from_session(cpp, cap, info, vp)
                     mg = info["mission_goal"]
                     mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-                    map_proxy = _LazyNativeMapProxy(sp["map_name"], sim.scenario)
+                    map_proxy = _LazyNativeMapProxy(
+                        sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
+                    )
                     planner.initialize(
                         PlannerInitialization(
                             route_roadblock_ids=info["route_roadblock_ids"],
@@ -1206,7 +1315,9 @@ def _run_gpu_pipeline_batch(
                         hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
                         mg = info["mission_goal"]
                         mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-                        map_proxy = _LazyNativeMapProxy(sp["map_name"], sim.scenario)
+                        map_proxy = _LazyNativeMapProxy(
+                            sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
+                        )
                         p_init = PlannerInitialization(
                             route_roadblock_ids=info["route_roadblock_ids"],
                             mission_goal=mission_goal,  # type: ignore[arg-type]
@@ -1600,9 +1711,12 @@ def execute_native_custom_batch(
     t_all0 = time.perf_counter()
 
     # Preload all unique NativeMaps & BaseScenarioDbData ONCE in C++20 threads (for in-process / fork_cow backends)
+    needs_nuplan_map = _planner_may_use_map(runners)
     load_ms = 0.0
     if plan.backend not in ("ray_worker_native", "forkserver", "cow_zygote"):
         load_ms = float(cpp.preload_native_resources(gpkg_paths, base_db_reqs, plan.cpp_threads))
+        if needs_nuplan_map:
+            _preload_nuplan_native_maps_if_enabled(gpkg_paths, plan.cpp_threads)
 
     raw_results: List[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]
 
@@ -1613,7 +1727,7 @@ def execute_native_custom_batch(
         order = _lpt_order_indices(specs)
         n_w = max(1, min(plan.num_workers, n))
 
-        # Deduplicate pickled planners by exact bytes (e.g., 335 identical VNextPlanners -> 1 entry!)
+        # Deduplicate pickled planners by exact bytes (or identical MLPlanner sharing the same model!)
         # and VehicleParameters by geometry tuple.
         uniq_p_ids = {id(r.planner) for r in runners}
         planner_table: List[bytes] = []
@@ -1624,24 +1738,58 @@ def execute_native_custom_batch(
             planner_table.append(pb0)
             planner_bytes_to_idx[pb0] = 0
             shared_planner_idx = 0
+        else:
+            p0 = runners[0].planner
+            if type(p0).__name__ == "MLPlanner" and type(p0).__module__ == "nuplan.planning.simulation.planner.ml_planner.ml_planner":
+                ml0 = getattr(p0, "_model_loader", None)
+                m0 = getattr(ml0, "_model", None) if ml0 is not None else None
+                d0 = getattr(ml0, "_device_spec", None) if ml0 is not None else None
+                p0_keys = set(p0.__dict__.keys())
+                ml0_type = type(ml0)
+                fh0 = getattr(p0, "_future_horizon", None)
+                si0 = getattr(p0, "_step_interval", None)
+                nod0 = getattr(p0, "_num_output_dim", None)
+                init0 = getattr(p0, "_initialization", None)
+                if (
+                    m0 is not None
+                    and init0 is None
+                    and all(
+                        type(r.planner) is type(p0)
+                        and set(r.planner.__dict__.keys()) == p0_keys
+                        and getattr(r.planner, "_future_horizon", None) == fh0
+                        and getattr(r.planner, "_step_interval", None) == si0
+                        and getattr(r.planner, "_num_output_dim", None) == nod0
+                        and getattr(r.planner, "_initialization", None) is None
+                        and type(getattr(r.planner, "_model_loader", None)) is ml0_type
+                        and getattr(getattr(r.planner, "_model_loader", None), "_model", None) is m0
+                        and getattr(getattr(r.planner, "_model_loader", None), "_device_spec", None) == d0
+                        and not getattr(r.planner, "_compute_trajectory_runtimes", None)
+                        and not getattr(r.planner, "_feature_building_runtimes", None)
+                        and not getattr(r.planner, "_inference_runtimes", None)
+                        for r in runners
+                    )
+                ):
+                    pb0 = pickle.dumps(p0, protocol=pickle.HIGHEST_PROTOCOL)
+                    planner_table.append(pb0)
+                    planner_bytes_to_idx[pb0] = 0
+                    shared_planner_idx = 0
 
         vp_table: List[Tuple[Any, float, float, float, float]] = []
         vp_key_to_idx: Dict[Tuple[float, float, float, float], int] = {}
 
-        uses_main_cls = any(type(r.planner).__module__ == "__main__" for r in runners)
-        main_mod = sys.modules.get("__main__")
-        planner_main_file = (
-            str(getattr(main_mod, "__file__", ""))
-            if (uses_main_cls and main_mod is not None and getattr(main_mod, "__file__", None))
-            else None
-        )
-        preload_modules = sorted(
-            {
-                type(r.planner).__module__
-                for r in runners
-                if type(r.planner).__module__ not in ("__main__", "builtins")
-            }
-        )
+        preload_mod_set = {
+            type(r.planner).__module__
+            for r in runners
+            if type(r.planner).__module__ not in ("__main__", "builtins")
+        }
+        for r in runners:
+            ml = getattr(r.planner, "_model_loader", None)
+            mdl = getattr(ml, "_model", None) if ml is not None else None
+            if mdl is not None:
+                mmod = type(mdl).__module__
+                if mmod not in ("__main__", "builtins"):
+                    preload_mod_set.add(mmod)
+        preload_modules = sorted(preload_mod_set)
 
         task_meta: List[Tuple[int, int, int, int, int, str, str, str, Dict[str, Any]]] = []
         city_queues: Dict[int, List[int]] = defaultdict(list)
@@ -1690,6 +1838,13 @@ def execute_native_custom_batch(
                 )
             )
             city_queues[sp["map_idx"]].append(tpos)
+
+        uses_main_cls = any(type(r.planner).__module__ == "__main__" for r in runners) or any(
+            b"__main__" in pb for pb in planner_table
+        )
+        main_mod = sys.modules.get("__main__")
+        _raw_main_file = str(getattr(main_mod, "__file__", "")) if (uses_main_cls and main_mod is not None) else ""
+        planner_main_file = _raw_main_file if (_raw_main_file and os.path.isfile(_raw_main_file)) else None
 
         env_updates = {
             k: v
@@ -1744,6 +1899,7 @@ def execute_native_custom_batch(
             "sys_path": [p for p in sys.path if p],
             "env_updates": env_updates,
             "preload_torch": preload_torch,
+            "preload_nuplan_map": needs_nuplan_map,
             "preload_modules": preload_modules,
             "affinity": affinity,
         }
@@ -1757,6 +1913,8 @@ def execute_native_custom_batch(
                 "thread_pool" if len({id(r.planner) for r in runners}) == n else "sequential"
             )
             load_ms = float(cpp.preload_native_resources(gpkg_paths, base_db_reqs, plan.cpp_threads))
+            if needs_nuplan_map:
+                _preload_nuplan_native_maps_if_enabled(gpkg_paths, plan.cpp_threads)
         else:
             ordered_cz: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
             for idx, ok, err, elapsed_s, runtimes, blob in rows:

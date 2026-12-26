@@ -29,10 +29,11 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import deque
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _HDR = struct.Struct("<Q")
 _TASK_I32 = struct.Struct("<i")
@@ -126,6 +127,7 @@ def _run_child_worker(
     vp_table: List[Tuple[Any, float, float, float, float]],
     planner_table: List[bytes],
     shared_planner_idx: Optional[int],
+    preloaded_shared_planner: Optional[Any],
     planner_main_file: Optional[str],
     task_meta: List[Tuple[int, int, int, int, int, str, str, str, Dict[str, Any]]],
     worker_sys_path: List[str],
@@ -175,9 +177,13 @@ def _run_child_worker(
         step_build = cpp.session_step_build_fast
 
         shared_planner = (
-            pickle.loads(planner_table[shared_planner_idx])
-            if shared_planner_idx is not None
-            else None
+            preloaded_shared_planner
+            if preloaded_shared_planner is not None
+            else (
+                pickle.loads(planner_table[shared_planner_idx])
+                if shared_planner_idx is not None
+                else None
+            )
         )
         map_proxies: Dict[Tuple[str, str, str], Any] = {}
 
@@ -215,10 +221,10 @@ def _run_child_worker(
                 mg = info["mission_goal"]
                 mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
 
-                mkey = (map_root, map_version, map_name)
+                mkey = (map_root, map_version, map_name, gpkg_path)
                 mproxy = map_proxies.get(mkey)
                 if mproxy is None:
-                    mproxy = LazyMap(map_root, map_version, map_name)
+                    mproxy = LazyMap(map_root, map_version, map_name, gpkg_path=gpkg_path)
                     map_proxies[mkey] = mproxy
 
                 planner.initialize(
@@ -331,16 +337,160 @@ def _pop_next_task(city_queues: Dict[int, deque[int]], pref_city: int) -> Option
     return None
 
 
+def _wait_single_thread(timeout_s: float = 0.15) -> int:
+    """Wait briefly for kernel reaping of a cleanly joined helper thread before os.fork()."""
+    n_th = _os_thread_count()
+    if n_th <= 1:
+        return n_th
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.0005)
+        n_th = _os_thread_count()
+        if n_th <= 1:
+            return n_th
+    return n_th
+
+
 def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
     """Main loop of the strictly single-threaded C++20 CoW zygote process."""
     from interplan._fast._forkserver_worker import _CPP, _get_worker_imports
+
+    loaded_main_files: Dict[str, Tuple[int, int]] = {}
+    injected_main_keys: set[str] = set()
+    active_main_file: Optional[str] = None
+    preloaded_ip_gpkgs: set[str] = set()
+    preloaded_np_gpkgs: set[str] = set()
+
+    def _get_np_cpp_if_enabled(want: bool, gpkgs: Sequence[str]) -> Any:
+        if (
+            not want
+            or not gpkgs
+            or os.environ.get("NUPLAN_FAST", "1") == "0"
+            or os.environ.get("NUPLAN_FAST_CPP", "1") == "0"
+            or os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") == "0"
+            or os.environ.get("INTERPLAN_CPP", "1") == "0"
+        ):
+            return None
+        try:
+            from nuplan._fast import _fast_sim_cpp as _np_cpp  # type: ignore[attr-defined]
+
+            if hasattr(_np_cpp, "preload_native_city_maps_c"):
+                return _np_cpp
+        except Exception:
+            pass
+        return None
+
+    def _start_parallel_native_preloads(
+        ip_gpkgs: List[str],
+        db_reqs: Any,
+        np_gpkgs: List[str],
+        np_cpp_mod: Any,
+        cpp_threads: int,
+    ) -> Tuple[List[threading.Thread], List[float], List[BaseException]]:
+        threads: List[threading.Thread] = []
+        load_ms_box: List[float] = [0.0]
+        load_exc: List[BaseException] = []
+        need_ip = bool(ip_gpkgs or db_reqs)
+        need_np = bool(np_cpp_mod is not None and np_gpkgs)
+        t_each = max(1, cpp_threads // 2) if (need_ip and need_np) else max(1, cpp_threads)
+
+        if need_ip:
+            def _load_ip() -> None:
+                try:
+                    load_ms_box[0] = float(_CPP.preload_native_resources(ip_gpkgs, db_reqs, t_each))
+                    preloaded_ip_gpkgs.update(ip_gpkgs)
+                except BaseException as exc:
+                    load_exc.append(exc)
+
+            th_ip = threading.Thread(target=_load_ip, daemon=False)
+            th_ip.start()
+            threads.append(th_ip)
+
+        if need_np:
+            def _load_np() -> None:
+                try:
+                    if np_cpp_mod.preload_native_city_maps_c(np_gpkgs, t_each, True):
+                        preloaded_np_gpkgs.update(np_gpkgs)
+                except Exception:
+                    pass
+
+            th_np = threading.Thread(target=_load_np, daemon=False)
+            th_np.start()
+            threads.append(th_np)
+
+        return threads, load_ms_box, load_exc
 
     while True:
         raw_req = _read_frame_fd(req_fd)
         if raw_req is None:
             break
         try:
-            req = pickle.loads(raw_req)
+            msg = pickle.loads(raw_req)
+            if isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "prewarm":
+                pw = msg[1]
+                pw_aff: Optional[List[int]] = pw.get("affinity")
+                if pw_aff and hasattr(os, "sched_setaffinity"):
+                    try:
+                        os.sched_setaffinity(0, pw_aff)
+                    except OSError:
+                        pass
+                _sync_child_env(pw.get("env_updates", {}))
+                existing_sp = set(sys.path)
+                for p in pw.get("sys_path", ()):
+                    if p not in existing_sp:
+                        sys.path.append(p)
+                        existing_sp.add(p)
+
+                pw_gpkgs = [g for g in pw.get("gpkg_paths", ()) if g]
+                pw_ip_gpkgs = [g for g in pw_gpkgs if g not in preloaded_ip_gpkgs]
+                pw_want_np = bool(pw.get("preload_nuplan_map", False))
+                pw_np_gpkgs = [g for g in pw_gpkgs if g not in preloaded_np_gpkgs] if pw_want_np else []
+                pw_np_cpp = _get_np_cpp_if_enabled(pw_want_np, pw_np_gpkgs)
+                pw_threads = max(1, int(pw.get("cpp_threads", 8)))
+
+                # Overlap BOTH interPlan C++ map preload AND nuPlan C++ map+feature preload
+                # concurrently with Python/PyTorch/user-module imports!
+                pw_loaders, _, _ = _start_parallel_native_preloads(
+                    pw_ip_gpkgs,
+                    [],
+                    pw_np_gpkgs,
+                    pw_np_cpp,
+                    pw_threads,
+                )
+
+                _get_worker_imports()
+                if bool(pw.get("preload_torch", False)) and "torch" not in sys.modules:
+                    try:
+                        import torch as _torch
+
+                        if hasattr(_torch, "set_num_threads"):
+                            _torch.set_num_threads(1)
+                        if hasattr(_torch, "set_num_interop_threads"):
+                            try:
+                                _torch.set_num_interop_threads(1)
+                            except RuntimeError:
+                                pass
+                    except Exception:
+                        pass
+                for mname in pw.get("preload_modules", ()):
+                    if mname and mname != "__main__" and mname not in sys.modules:
+                        try:
+                            importlib.import_module(mname)
+                        except Exception:
+                            pass
+                for th in pw_loaders:
+                    th.join()
+                try:
+                    _write_frame_fd(
+                        resp_fd,
+                        pickle.dumps(("prewarm_ok", _os_thread_count()), protocol=pickle.HIGHEST_PROTOCOL),
+                    )
+                except OSError:
+                    # Parent closed pipe during shutdown while prewarm was in flight -> exit cleanly.
+                    break
+                continue
+
+            req = msg[1] if (isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "batch") else msg
             gpkg_paths: List[str] = req["gpkg_paths"]
             base_db_reqs = req["base_db_reqs"]
             cpp_threads: int = int(req["cpp_threads"])
@@ -355,6 +505,7 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             worker_sys_path: List[str] = req["sys_path"]
             worker_env_updates: Dict[str, str] = req["env_updates"]
             preload_torch: bool = bool(req.get("preload_torch", False))
+            preload_nuplan_map: bool = bool(req.get("preload_nuplan_map", False))
             preload_modules: List[str] = list(req.get("preload_modules", ()))
             affinity: Optional[List[int]] = req.get("affinity")
 
@@ -364,11 +515,27 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                 except OSError:
                     pass
 
+            _sync_child_env(worker_env_updates)
+
             existing_sp = set(sys.path)
             for p in worker_sys_path:
                 if p not in existing_sp:
                     sys.path.append(p)
                     existing_sp.add(p)
+
+            ip_gpkgs_todo = [g for g in gpkg_paths if g not in preloaded_ip_gpkgs]
+            np_gpkgs_todo = [g for g in gpkg_paths if g not in preloaded_np_gpkgs] if preload_nuplan_map else []
+            np_cpp_mod = _get_np_cpp_if_enabled(preload_nuplan_map, np_gpkgs_todo)
+
+            # Launch BOTH interPlan C++ map/DB preload AND nuPlan C++ map+feature preload in parallel
+            # alongside any remaining Python/PyTorch/user-module imports!
+            batch_loaders, load_ms_box, load_exc = _start_parallel_native_preloads(
+                ip_gpkgs_todo,
+                base_db_reqs,
+                np_gpkgs_todo,
+                np_cpp_mod,
+                cpp_threads,
+            )
 
             # 1. Preload thread-free Python & user planner modules ONCE before fork() (CoW shared!).
             _get_worker_imports()
@@ -392,11 +559,49 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                     except Exception:
                         pass
 
-            # 2. Preload ALL NativeMaps + BaseScenarioDbData ONCE in C++20 threads (joined cleanly!)
-            load_ms = float(_CPP.preload_native_resources(gpkg_paths, base_db_reqs, cpp_threads))
+            # Execute __main__ script ONCE before fork() (CoW-shared, avoids N-way re-imports & BrokenPipe!).
+            child_main_file: Optional[str] = None
+            if planner_main_file and os.path.isfile(planner_main_file):
+                try:
+                    st_mf = os.stat(planner_main_file)
+                    mf_sig = (int(st_mf.st_mtime_ns), int(st_mf.st_size))
+                except OSError:
+                    mf_sig = (-1, -1)
+                if active_main_file != planner_main_file or loaded_main_files.get(planner_main_file) != mf_sig:
+                    main_mod = sys.modules["__main__"]
+                    if active_main_file != planner_main_file and injected_main_keys:
+                        for old_k in injected_main_keys:
+                            if hasattr(main_mod, old_k):
+                                try:
+                                    delattr(main_mod, old_k)
+                                except Exception:
+                                    pass
+                        injected_main_keys.clear()
+                    ns = runpy.run_path(planner_main_file, run_name="__mp_main__")
+                    for k, v in ns.items():
+                        if not k.startswith("__"):
+                            setattr(main_mod, k, v)
+                            injected_main_keys.add(k)
+                    loaded_main_files[planner_main_file] = mf_sig
+                    active_main_file = planner_main_file
+
+            # 2. Join all overlapped native loader threads cleanly before fork()!
+            for th in batch_loaders:
+                th.join()
+            if load_exc:
+                raise load_exc[0]
+            load_ms = load_ms_box[0]
+
+            # 2c. Pre-fork unpickle shared planner ONCE so all CoW workers share PyTorch model weights!
+            preloaded_shared_planner: Optional[Any] = None
+            if shared_planner_idx is not None and task_meta and _wait_single_thread() <= 1:
+                try:
+                    preloaded_shared_planner = pickle.loads(planner_table[shared_planner_idx])
+                except Exception:
+                    preloaded_shared_planner = None
 
             # 3. Enforce strict single-threaded POSIX fork safety invariant!
-            n_th = _os_thread_count()
+            n_th = _wait_single_thread()
             if n_th > 1:
                 _write_frame_fd(
                     resp_fd,
@@ -449,7 +654,8 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                         vp_table,
                         planner_table,
                         shared_planner_idx,
-                        planner_main_file,
+                        preloaded_shared_planner,
+                        child_main_file,
                         task_meta,
                         worker_sys_path,
                         worker_env_updates,
@@ -467,11 +673,18 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                 first_pos = _pop_next_task(city_queues, pref_city_by_fd[p_fd])
                 if first_pos is not None:
                     inflight_by_fd[p_fd] = first_pos
-                    _send_all_sock(p_sock, _TASK_I32.pack(first_pos))
+                    try:
+                        _send_all_sock(p_sock, _TASK_I32.pack(first_pos))
+                    except OSError:
+                        # Child may have already written a ("fatal", tb) frame and closed; still register to read it!
+                        pass
                     p_sock.setblocking(False)
                     sel.register(p_sock, selectors.EVENT_READ)
                 else:
-                    _send_all_sock(p_sock, _TASK_I32.pack(-1))
+                    try:
+                        _send_all_sock(p_sock, _TASK_I32.pack(-1))
+                    except OSError:
+                        pass
                     p_sock.close()
                     sockets_by_fd.pop(p_fd, None)
 
@@ -524,7 +737,10 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                             if nxt is not None:
                                 inflight_by_fd[p_fd] = nxt
                                 p_sock.setblocking(True)
-                                _send_all_sock(p_sock, _TASK_I32.pack(nxt))
+                                try:
+                                    _send_all_sock(p_sock, _TASK_I32.pack(nxt))
+                                except OSError:
+                                    pass
                                 p_sock.setblocking(False)
                             else:
                                 p_sock.setblocking(True)
@@ -561,11 +777,26 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                     resp_fd,
                     pickle.dumps(("ok", load_ms, all_rows), protocol=pickle.HIGHEST_PROTOCOL),
                 )
+        except OSError:
+            # Parent closed pipe (BrokenPipeError / EPIPE / EBADF) -> exit quietly without stderr noise.
+            break
         except Exception:
-            _write_frame_fd(
-                resp_fd,
-                pickle.dumps(("error", traceback.format_exc()), protocol=pickle.HIGHEST_PROTOCOL),
-            )
+            try:
+                _write_frame_fd(
+                    resp_fd,
+                    pickle.dumps(("error", traceback.format_exc()), protocol=pickle.HIGHEST_PROTOCOL),
+                )
+            except OSError:
+                break
+        finally:
+            # Drop per-batch references so an idle zygote does not pin large planners or metric blobs.
+            raw_req = None
+            msg = None
+            req = None
+            planner_table = []
+            task_meta = []
+            preloaded_shared_planner = None
+            all_rows = []
 
 
 class CowZygoteClient:
@@ -576,8 +807,37 @@ class CowZygoteClient:
         self._req_w: Optional[int] = None
         self._resp_r: Optional[int] = None
         self._owner_pid: int = os.getpid()
+        self._pending_prewarms: int = 0
+
+    @property
+    def _prewarm_pending(self) -> bool:
+        return self._pending_prewarms > 0
+
+    def _reset_if_forked_child(self) -> bool:
+        """If called inside a forked child, detach inherited parent pipes without signaling parent's zygote."""
+        cur_pid = os.getpid()
+        if self._owner_pid == cur_pid:
+            return False
+        self._pending_prewarms = 0
+        if self._req_w is not None:
+            try:
+                os.close(self._req_w)
+            except OSError:
+                pass
+            self._req_w = None
+        if self._resp_r is not None:
+            try:
+                os.close(self._resp_r)
+            except OSError:
+                pass
+            self._resp_r = None
+        # Never wait()/terminate()/kill() the parent's zygote process from a forked child!
+        self._proc = None
+        self._owner_pid = cur_pid
+        return True
 
     def _ensure_started(self) -> None:
+        self._reset_if_forked_child()
         if (
             self._proc is not None
             and self._owner_pid == os.getpid()
@@ -605,9 +865,16 @@ class CowZygoteClient:
             py_paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(py_paths))
 
+        # Launch script directly instead of `-m interplan._fast._cow_zygote` to skip eager package __init__ imports!
+        script_path = os.path.abspath(__file__)
+        cmd = (
+            [sys.executable, script_path, str(req_r), str(resp_w)]
+            if os.path.isfile(script_path)
+            else [sys.executable, "-m", "interplan._fast._cow_zygote", str(req_r), str(resp_w)]
+        )
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "interplan._fast._cow_zygote", str(req_r), str(resp_w)],
+                cmd,
                 env=env,
                 pass_fds=(req_r, resp_w),
                 close_fds=True,
@@ -625,6 +892,37 @@ class CowZygoteClient:
         self._req_w = req_w
         self._resp_r = resp_r
         self._owner_pid = os.getpid()
+        self._pending_prewarms = 0
+
+    def _drain_prewarm(self) -> None:
+        self._reset_if_forked_child()
+        while self._pending_prewarms > 0:
+            self._pending_prewarms -= 1
+            if self._resp_r is None:
+                self._pending_prewarms = 0
+                return
+            raw_resp = _read_frame_fd(self._resp_r)
+            if raw_resp is None:
+                self.close()
+                return
+            resp = pickle.loads(raw_resp)
+            if resp[0] != "prewarm_ok":
+                self.close()
+                return
+
+    def prewarm(self, pw_req: Dict[str, Any]) -> None:
+        """Start the CoW zygote asynchronously to preload torch & planner modules while parent builds scenarios."""
+        self._reset_if_forked_child()
+        self._ensure_started()
+        assert self._req_w is not None
+        try:
+            _write_frame_fd(
+                self._req_w,
+                pickle.dumps(("prewarm", pw_req), protocol=pickle.HIGHEST_PROTOCOL),
+            )
+            self._pending_prewarms += 1
+        except OSError:
+            self.close()
 
     def execute_batch(
         self, req: Dict[str, Any]
@@ -635,8 +933,13 @@ class CowZygoteClient:
         preloading a user module spawned an unexpected background OS thread (caller falls back).
         """
         self._ensure_started()
+        self._drain_prewarm()
+        self._ensure_started()
         assert self._req_w is not None and self._resp_r is not None
-        _write_frame_fd(self._req_w, pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL))
+        _write_frame_fd(
+            self._req_w,
+            pickle.dumps(("batch", req), protocol=pickle.HIGHEST_PROTOCOL),
+        )
         raw_resp = _read_frame_fd(self._resp_r)
         if raw_resp is None:
             self.close()
@@ -650,6 +953,10 @@ class CowZygoteClient:
         return "ok", float(resp[1]), resp[2]
 
     def close(self) -> None:
+        if self._reset_if_forked_child():
+            return
+        had_pending_prewarm = self._pending_prewarms > 0
+        self._pending_prewarms = 0
         if self._req_w is not None:
             try:
                 os.close(self._req_w)
@@ -663,8 +970,9 @@ class CowZygoteClient:
                 pass
             self._resp_r = None
         if self._proc is not None:
+            wait_s = 0.05 if had_pending_prewarm else 2.0
             try:
-                self._proc.wait(timeout=2.0)
+                self._proc.wait(timeout=wait_s)
             except Exception:
                 try:
                     self._proc.terminate()
@@ -672,6 +980,7 @@ class CowZygoteClient:
                 except Exception:
                     try:
                         self._proc.kill()
+                        self._proc.wait(timeout=0.5)
                     except Exception:
                         pass
             self._proc = None
@@ -689,6 +998,41 @@ def get_cow_zygote_client() -> CowZygoteClient:
     return _GLOBAL_CLIENT
 
 
+def prewarm_cow_zygote(
+    *,
+    preload_torch: bool = False,
+    preload_modules: Sequence[str] = (),
+    gpkg_paths: Sequence[str] = (),
+    preload_nuplan_map: bool = False,
+    cpp_threads: int = 8,
+) -> None:
+    """Non-blocking prewarm of the CoW zygote (overlaps torch/module import + C++ map preloads with build_simulations)."""
+    if sys.platform != "linux":
+        return
+    env_updates = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith(_SYNCED_ENV_PREFIXES)
+    }
+    affinity: Optional[List[int]] = None
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = sorted(os.sched_getaffinity(0))
+        except OSError:
+            affinity = None
+    pw_req = {
+        "sys_path": [p for p in sys.path if p],
+        "env_updates": env_updates,
+        "preload_torch": bool(preload_torch),
+        "preload_modules": [m for m in preload_modules if m and m not in ("__main__", "builtins")],
+        "gpkg_paths": [str(g) for g in gpkg_paths if g],
+        "preload_nuplan_map": bool(preload_nuplan_map),
+        "cpp_threads": max(1, int(cpp_threads)),
+        "affinity": affinity,
+    }
+    get_cow_zygote_client().prewarm(pw_req)
+
+
 def shutdown_cow_zygote_client() -> None:
     """Explicitly stop the background CoW zygote subprocess."""
     global _GLOBAL_CLIENT
@@ -701,3 +1045,9 @@ if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise SystemExit("Usage: python -m interplan._fast._cow_zygote <req_fd> <resp_fd>")
     _zygote_server_loop(int(sys.argv[1]), int(sys.argv[2]))
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(0)

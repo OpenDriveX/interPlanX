@@ -731,7 +731,7 @@ requires-dist = [
     { name = "scalene", marker = "extra == 'dev'", specifier = ">=1.5" },
     { name = "scipy", specifier = ">=1.11" },
     { name = "shapely", specifier = ">=2.0" },
-    { name = "torch", marker = "extra == 'ml'", specifier = ">=2.1" },
+    { name = "torch", marker = "extra == 'ml'", specifier = ">=2.16.0" },
     { name = "torchmetrics", marker = "extra == 'ml'", specifier = ">=1.2" },
     { name = "tqdm", specifier = ">=4.65" },
     { name = "trackio", marker = "extra == 'trackio'", specifier = ">=0.47.1" },
