@@ -1264,7 +1264,7 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
     m->edges.resize(static_cast<size_t>(m->num_lanes + m->num_lane_connectors));
     m->lane_fid_to_idx.reserve(lane_rows.size() * 2);
     m->lc_fid_to_idx.reserve(lc_rows.size() * 2);
-    auto attach_bnds = [&](MapEdge& e, int64_t left_bnd, int64_t right_bnd) {
+    auto attach_bnds = [&](NativeEdge& e, int64_t left_bnd, int64_t right_bnd) {
         if (auto it = bnd_map.find(left_bnd); it != bnd_map.end()) {
             e.left_bnd_start = bnd_rows[it->second].p0;
             e.left_bnd_end = bnd_rows[it->second].p1;

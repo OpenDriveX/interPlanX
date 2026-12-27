@@ -2627,7 +2627,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             return
         if fast_mode is None:
             fast_mode = is_fast_enabled()
-        if fast_mode:
+        if fast_mode and not any(k.startswith(f"{self._red_light_token}_") for k in occupancy_map.get_all_ids()):
             self._fast_collect_red_entries(traffic_light_data)
             for tok, poly in self._step_red_entries:
                 occupancy_map.insert(tok, poly)

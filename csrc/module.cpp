@@ -236,7 +236,8 @@ bool parse_py_seq_list(PyObject* d, const char* key, Py_ssize_t need, const char
     return true;
 }
 
-bool parse_pose2d_list(PyObject* d, const char* key, const char* msg, std::vector<Pose2D>& out) {
+template <typename T>
+bool parse_xyh_list(PyObject* d, const char* key, const char* msg, std::vector<T>& out) {
     return parse_py_seq_list(d, key, 3, msg, [&](PyObject** items) {
         out.push_back({PyFloat_AsDouble(items[0]), PyFloat_AsDouble(items[1]), PyFloat_AsDouble(items[2])});
     });
@@ -322,37 +323,6 @@ void run_parallel_lpt_scenarios(
     run_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
 }
 
-inline std::array<size_t, 7> compute_obs_bucket_offsets(const std::vector<SimObj>& objs, size_t base_offset) {
-    std::array<size_t, 7> bcounts{};
-    for (const auto& o : objs) ++bcounts[std::min<size_t>(static_cast<size_t>(o.type), 6)];
-    std::array<size_t, 7> boff{};
-    size_t acc = base_offset;
-    for (size_t b = 0; b < 7; ++b) {
-        boff[b] = acc;
-        acc += bcounts[b];
-    }
-    return boff;
-}
-
-inline PyObject* resolve_obs_tok_str(SessionHolder* holder, const SimObj& o, bool& owned_tok) {
-    if (o.tok_idx >= 0 && static_cast<size_t>(o.tok_idx) < holder->py_tok_strs.size() &&
-        holder->py_tok_strs[static_cast<size_t>(o.tok_idx)]) {
-        owned_tok = false;
-        return holder->py_tok_strs[static_cast<size_t>(o.tok_idx)];
-    }
-    owned_tok = true;
-    const std::string fallback = std::to_string(o.track_id);
-    return PyUnicode_FromStringAndSize(fallback.data(), static_cast<Py_ssize_t>(fallback.size()));
-}
-
-inline PyObject* make_step_arrays_tuple(SessionHolder* holder, bool sr) {
-    PyObject* py_next_ego = sr ? ego_state_to_tuple(holder->session.current_ego()) : (Py_INCREF(Py_None), Py_None);
-    if (!py_next_ego) return nullptr;
-    PyObject* ret = Py_BuildValue("(OnO)", sr ? Py_True : Py_False, static_cast<Py_ssize_t>(holder->session.current_iter()), py_next_ego);
-    Py_DECREF(py_next_ego);
-    return ret;
-}
-
 // Parse one Python scenario spec dict into ScenarioSpec.
 bool parse_one_scenario_spec(PyObject* d, ScenarioSpec& s) {
     if (!PyDict_Check(d)) {
@@ -393,8 +363,8 @@ bool parse_one_scenario_spec(PyObject* d, ScenarioSpec& s) {
                     PyFloat_AsDouble(it[0]), PyFloat_AsDouble(it[1]), PyFloat_AsDouble(it[2]),
                     PyObject_IsTrue(it[3]) != 0, static_cast<AgentBehavior>(PyLong_AsLong(it[4]))});
             }) ||
-        !parse_pose2d_list(d, "stopped_vehicles", "stopped_vehicles item must have >= 3 elements", s.stopped_vehicles) ||
-        !parse_pose2d_list(d, "stopped_buses", "stopped_buses item must have >= 3 elements", s.stopped_buses) ||
+        !parse_xyh_list(d, "stopped_vehicles", "stopped_vehicles item must have >= 3 elements", s.stopped_vehicles) ||
+        !parse_xyh_list(d, "stopped_buses", "stopped_buses item must have >= 3 elements", s.stopped_buses) ||
         !parse_py_seq_list(d, "pedestrians", 5, "pedestrians item must have >= 5 elements",
             [&](PyObject** it) {
                 s.pedestrians.push_back({
@@ -402,7 +372,7 @@ bool parse_one_scenario_spec(PyObject* d, ScenarioSpec& s) {
                     PyFloat_AsDouble(it[2]), PyFloat_AsDouble(it[3]),
                     static_cast<int>(PyLong_AsLong(it[4]))});
             }) ||
-        !parse_pose2d_list(d, "cones", "cones item must have >= 3 elements", s.cones)) {
+        !parse_xyh_list(d, "cones", "cones item must have >= 3 elements", s.cones)) {
         return false;
     }
 
@@ -1169,6 +1139,37 @@ inline PyObject* ego_state_to_tuple(const SimEgoState& e) {
         e.vx, e.vy, e.ax, e.ay,
         e.angular_vel, e.angular_accel,
         e.steer_angle, e.steer_rate);
+}
+
+inline std::array<size_t, 7> compute_obs_bucket_offsets(const std::vector<SimObsObject>& objs, size_t base_offset) {
+    std::array<size_t, 7> bcounts{};
+    for (const auto& o : objs) ++bcounts[std::min<size_t>(static_cast<size_t>(o.type), 6)];
+    std::array<size_t, 7> boff{};
+    size_t acc = base_offset;
+    for (size_t b = 0; b < 7; ++b) {
+        boff[b] = acc;
+        acc += bcounts[b];
+    }
+    return boff;
+}
+
+inline PyObject* resolve_obs_tok_str(SessionHolder* holder, const SimObsObject& o, bool& owned_tok) {
+    if (o.tok_idx >= 0 && static_cast<size_t>(o.tok_idx) < holder->py_tok_strs.size() &&
+        holder->py_tok_strs[static_cast<size_t>(o.tok_idx)]) {
+        owned_tok = false;
+        return holder->py_tok_strs[static_cast<size_t>(o.tok_idx)];
+    }
+    owned_tok = true;
+    const std::string fallback = std::to_string(o.track_id);
+    return PyUnicode_FromStringAndSize(fallback.data(), static_cast<Py_ssize_t>(fallback.size()));
+}
+
+inline PyObject* make_step_arrays_tuple(SessionHolder* holder, bool sr) {
+    PyObject* py_next_ego = sr ? ego_state_to_tuple(holder->session.current_ego()) : (Py_INCREF(Py_None), Py_None);
+    if (!py_next_ego) return nullptr;
+    PyObject* ret = Py_BuildValue("(OnO)", sr ? Py_True : Py_False, static_cast<Py_ssize_t>(holder->session.current_iter()), py_next_ego);
+    Py_DECREF(py_next_ego);
+    return ret;
 }
 
 // Preload all unique NativeMap and BaseScenarioDbData objects in parallel C++20 threads (fork-safe!).

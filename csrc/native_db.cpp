@@ -166,19 +166,6 @@ inline bool read_box_row(
     return true;
 }
 
-template <typename TlTargets, typename EmitFn>
-void scan_tl_rows(SqliteStmt& st_tl, const TlTargets& tl_targets, EmitFn&& emit_hit) {
-    while (st_tl.step_row()) {
-        int nb = 0;
-        const uint8_t* tb = st_tl.col_blob(0, nb);
-        if (!tb || nb <= 0) continue;
-        auto it = tl_targets.find(make_blob16_key(tb, nb));
-        if (it == tl_targets.end()) continue;
-        DbTrafficLight tl{st_tl.col_i64(1), parse_tl_status(st_tl.col_str(2))};
-        for (const auto& [ri, fidx] : it->second) emit_hit(ri, fidx, tl);
-    }
-}
-
 inline Blob16Key make_blob16_key(const uint8_t* p, int n) noexcept {
     Blob16Key k{};
     if (n <= 0) return k;
@@ -191,6 +178,19 @@ inline Blob16Key make_blob16_key(const uint8_t* p, int n) noexcept {
         std::memcpy(&k.hi, p + 8, static_cast<size_t>(clamped - 8));
     }
     return k;
+}
+
+template <typename TlTargets, typename EmitFn>
+void scan_tl_rows(SqliteStmt& st_tl, const TlTargets& tl_targets, EmitFn&& emit_hit) {
+    while (st_tl.step_row()) {
+        int nb = 0;
+        const uint8_t* tb = st_tl.col_blob(0, nb);
+        if (!tb || nb <= 0) continue;
+        auto it = tl_targets.find(make_blob16_key(tb, nb));
+        if (it == tl_targets.end()) continue;
+        DbTrafficLight tl{st_tl.col_i64(1), parse_tl_status(st_tl.col_str(2))};
+        for (const auto& [ri, fidx] : it->second) emit_hit(ri, fidx, tl);
+    }
 }
 
 void load_db_group(
