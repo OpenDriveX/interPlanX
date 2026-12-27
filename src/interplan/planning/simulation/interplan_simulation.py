@@ -172,10 +172,15 @@ class Simulation:
         Hints on how to reconstruct the object when pickling.
         :return: Object type and constructor arguments to be used.
         """
+        buf_dur = (
+            self._raw_simulation_history_buffer_duration
+            if is_exact_math_mode()
+            else self._simulation_history_buffer_duration
+        )
         return self.__class__, (
             self._setup,
             self._callback,
-            self._simulation_history_buffer_duration,
+            buf_dur,
         )
 
     def is_simulation_running(self) -> bool:

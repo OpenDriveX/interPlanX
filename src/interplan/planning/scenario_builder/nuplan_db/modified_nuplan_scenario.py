@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import random
 import weakref
@@ -261,7 +262,9 @@ class ModifiedNuPlanScenario(NuPlanScenario):
         )
 
     def _init_modification_fields(self, modification: Optional[ModDict], lazy_init: bool = False) -> None:
-        if isinstance(modification, dict):
+        if modification is None:
+            modification = ModDict({})
+        elif isinstance(modification, dict):
             modification = ModDict(modification)
 
         # Set modification details dictionary for this specific token, this may include information like
@@ -311,7 +314,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             ):
                 # lookup table contains a goal location for the current goal modification
                 goal_coords = self.mod_details["goal"][command].split(",")
-                self.goal_location = Point2D(x=goal_coords[0], y=goal_coords[1])
+                self.goal_location = Point2D(x=float(goal_coords[0]), y=float(goal_coords[1]))
             else:
                 self.goal_location = None
         else:
@@ -541,6 +544,8 @@ class ModifiedNuPlanScenario(NuPlanScenario):
 
     def get_ego_state_at_iteration(self, iteration: int) -> EgoState:
         if "goal" not in self.modification:
+            if iteration == 0 and is_exact_math_mode():
+                return self.initial_ego_state
             return super().get_ego_state_at_iteration(iteration)
 
         if iteration == 0:
@@ -581,7 +586,11 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             self._log_file, self._lidarpc_tokens[0]
         )
         # Set the new speed that ego should have if it spawn among new spawned agents
-        if self.modified_initial_ego_speed:
+        if (
+            self.modified_initial_ego_speed is not None
+            if is_exact_math_mode()
+            else self.modified_initial_ego_speed
+        ):
             initial_ego_state.dynamic_car_state.rear_axle_velocity_2d.x = (
                 self.modified_initial_ego_speed
             )
@@ -626,6 +635,8 @@ class ModifiedNuPlanScenario(NuPlanScenario):
     ):
         # Search for route from multiple starting edges to account for lane change
         route_plan = None
+        any_found = False
+        _route_plan = None
         for start_edge in starting_roadblock.interior_edges:
             # Create graph search to find route
             graph_search = BreadthFirstSearch(start_edge, candidate_lane_edge_ids)
@@ -636,14 +647,16 @@ class ModifiedNuPlanScenario(NuPlanScenario):
 
             if path_found and not lane_change:
                 route_plan = _route_plan
+                any_found = True
                 break
             elif path_found:
                 route_plan = _route_plan
+                any_found = True
         else:
             if not route_plan:
                 route_plan = _route_plan
 
-        return route_plan, path_found
+        return route_plan, any_found
 
     def get_mission_goal(self) -> Optional[StateSE2]:
         if "goal" not in self.modification.keys():
@@ -818,6 +831,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                     else None
                 )
                 toks = self._lidarpc_tokens
+                vp = self.ego_vehicle_parameters
                 cache_key = (
                     self._log_file,
                     db_sig,
@@ -829,6 +843,9 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                     self.duration_s.time_us,
                     goal_cmd,
                     goal_xy,
+                    vp.rear_axle_to_center,
+                    vp.length,
+                    vp.width,
                     is_exact_math_mode(),
                 )
                 cached = route_subcache.get(cache_key)
@@ -924,16 +941,27 @@ class ModifiedNuPlanScenario(NuPlanScenario):
             for vehicle in vehicles
         ]
         fast_mode = is_fast_enabled()
-        exact_mode = is_exact_math_mode() if fast_mode else False
+        exact_mode = is_exact_math_mode()
         db_interval = self.database_interval
+        if num_samples is None:
+            num_samples = int(round(time_horizon / db_interval)) if db_interval > 0 else 0
         algo_cap_cache: Dict[int, Optional[Tuple[Any, Any, Any, float]]] = {}
         for sample_number in range(num_samples + 1):
             tracked_objects_list = []
-            step_mult = db_interval * (23 - sample_number)
+            step_mult = (
+                max(0.0, float(time_horizon) - sample_number * db_interval)
+                if exact_mode
+                else db_interval * (23 - sample_number)
+            )
             for agent, lane, progress in vehicles:
                 if lane:
                     # Update progress
-                    progress -= agent.velocity.x * step_mult + gauss(0, 0.1)
+                    along_speed = (
+                        math.hypot(float(agent.velocity.x), float(agent.velocity.y))
+                        if exact_mode
+                        else agent.velocity.x
+                    )
+                    progress -= along_speed * step_mult + gauss(0, 0.1)
                     # In case progress < 0: get previous lane
                     if progress < 0:
                         candidate_lane = next(iter(lane.incoming_edges), None)
@@ -942,6 +970,8 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                         else:
                             lane = candidate_lane
                             progress = lane.baseline_path.length + progress
+                            if exact_mode and progress < 0.0:
+                                progress = 0.0
                     # Get pose from progress
                     bl = lane.baseline_path
                     if fast_mode and not exact_mode:
@@ -1020,11 +1050,20 @@ def get_starting_segment(
             return None, None
 
     # Get segment with the closest heading to the agent
-    heading_diff = [
-        segment.baseline_path.get_nearest_pose_from_position(agent.center).heading
-        - agent.center.heading
-        for segment in segments
-    ]
+    if is_exact_math_mode():
+        heading_diff = [
+            principal_value(
+                segment.baseline_path.get_nearest_pose_from_position(agent.center).heading
+                - agent.center.heading
+            )
+            for segment in segments
+        ]
+    else:
+        heading_diff = [
+            segment.baseline_path.get_nearest_pose_from_position(agent.center).heading
+            - agent.center.heading
+            for segment in segments
+        ]
     closest_segment = segments[np.argmin(np.abs(heading_diff))]
 
     progress = closest_segment.baseline_path.get_nearest_arc_length_from_position(

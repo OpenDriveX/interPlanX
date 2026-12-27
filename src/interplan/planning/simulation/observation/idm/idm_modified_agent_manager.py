@@ -103,7 +103,7 @@ class IDMAgentManager:
         """Resolve ego roadblock ID without allocating ego_state.agent."""
         last_el = self._last_ego_lane
         ec = ego_state._car_footprint._center
-        if last_el is not None and isinstance(last_el, NuPlanLane):
+        if not exact_mode and last_el is not None and isinstance(last_el, NuPlanLane):
             if _CONTAINS_XY is not None:
                 el_poly, el_rb = self._get_lane_poly_and_rb(last_el)
                 if _CONTAINS_XY(el_poly, ecx, ecy):
@@ -145,7 +145,7 @@ class IDMAgentManager:
                             ph = n_fn(cap_c, ecx, ecy, float(bl._distance_for_heading_estimation))[2]
                 if ph is None:
                     ph = float(bl.get_nearest_pose_from_position(ec).heading)
-                diff = abs(ph - ech)
+                diff = abs(_angle_diff_exact(ph, ech)) if exact_mode else abs(ph - ech)
                 if diff < best_diff:
                     best_diff = diff
                     best_seg = seg
@@ -187,7 +187,7 @@ class IDMAgentManager:
         if _CONTAINS_XY is not None:
             agent_lane = None
             last = agent._fast_last_lane
-            if last is not None and last in agent._route:
+            if not exact_mode and last is not None and last in agent._route:
                 l_poly, l_rb = self._get_lane_poly_and_rb(last)
                 if _CONTAINS_XY(l_poly, ax, ay):
                     agent_lane = last
@@ -261,7 +261,7 @@ class IDMAgentManager:
         if _CONTAINS_XY is not None:
             agent_lane = None
             last = agent._fast_last_lane
-            if last is not None and last in agent._route:
+            if not exact_mode and last is not None and last in agent._route:
                 l_poly, l_rb = self._get_lane_poly_and_rb(last)
                 if _CONTAINS_XY(l_poly, ax, ay):
                     agent_lane = last
@@ -1122,6 +1122,7 @@ class IDMAgentManager:
                             and agent._full_agent_state is not None
                             and agent._fast_state_exact == exact_mode
                             and not (num_samples and sampling_time)
+                            and (agent._path is None or not agent._full_agent_state._predictions)
                         )
                         else agent.get_agent_with_planned_trajectory(num_samples, sampling_time)
                         for agent in self.agents.values()
@@ -1214,7 +1215,7 @@ class IDMAgentManager:
                         continue
                     d = hypot(dx, dy)
                     if exact_mode and abs(d - r_f) <= r_tol:
-                        m = max(abs(dx), abs(dy), r_f)
+                        m = max(abs(ax), abs(ay), abs(ex), abs(ey), r_f)
                         exp = 0
                         if math.isfinite(m) and (m > 1e140 or (0.0 < m < 1e-140)):
                             _, exp = math.frexp(m)

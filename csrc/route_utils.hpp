@@ -296,8 +296,10 @@ inline LaneGoalBfsResult bfs_to_lane_goal(
             if (candidate_edges.count(nxt)) {
                 q.push_back(nxt);
                 parent_map[key_of(nxt, depth + 1)] = cur_edge;
-                end_edge = nxt;
-                end_depth = depth + 1;
+                if (!path_found) {
+                    end_edge = nxt;
+                    end_depth = depth + 1;
+                }
             }
         }
     }

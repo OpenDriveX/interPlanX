@@ -270,11 +270,24 @@ def _run_child_worker(
                     metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
 
                 p_rep = planner.generate_planner_report()
-                runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
+                if (
+                    p_rep is not None
+                    and hasattr(p_rep, "feature_building_runtimes")
+                    and hasattr(p_rep, "inference_runtimes")
+                ):
+                    runtimes: Any = {
+                        "compute": list(p_rep.compute_trajectory_runtimes),
+                        "feature_building": list(p_rep.feature_building_runtimes),
+                        "inference": list(p_rep.inference_runtimes),
+                    }
+                else:
+                    runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
                 row = (orig_idx, True, None, time.perf_counter() - t_start, runtimes, metric_blob)
             except Exception:
-                if planner is not None and hasattr(planner, "_compute_trajectory_runtimes"):
-                    planner._compute_trajectory_runtimes = []
+                if planner is not None:
+                    for _attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
+                        if hasattr(planner, _attr):
+                            setattr(planner, _attr, [])
                 row = (orig_idx, False, traceback.format_exc(), time.perf_counter() - t_start, [], None)
 
             _send_frame_sock(sock, pickle.dumps(("row", row), protocol=pickle.HIGHEST_PROTOCOL))
@@ -358,8 +371,23 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
     loaded_main_files: Dict[str, Tuple[int, int]] = {}
     injected_main_keys: set[str] = set()
     active_main_file: Optional[str] = None
-    preloaded_ip_gpkgs: set[str] = set()
-    preloaded_np_gpkgs: set[str] = set()
+    preloaded_ip_gpkgs: Dict[str, Tuple[int, int, int]] = {}
+    preloaded_np_gpkgs: Dict[str, Tuple[int, int, int]] = {}
+
+    def _gpkg_sig(path: str) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = os.stat(path)
+            return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        except OSError:
+            return None
+
+    def _filter_unloaded(paths: Sequence[str], cache: Dict[str, Tuple[int, int, int]]) -> List[str]:
+        todo: List[str] = []
+        for g in paths:
+            sig = _gpkg_sig(g)
+            if sig is None or cache.get(g) != sig:
+                todo.append(g)
+        return todo
 
     def _get_np_cpp_if_enabled(want: bool, gpkgs: Sequence[str]) -> Any:
         if (
@@ -398,7 +426,13 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             def _load_ip() -> None:
                 try:
                     load_ms_box[0] = float(_CPP.preload_native_resources(ip_gpkgs, db_reqs, t_each))
-                    preloaded_ip_gpkgs.update(ip_gpkgs)
+                    # Only record files that actually exist; reset tracking if exceeding C++ 8-entry LRU cache.
+                    if len(preloaded_ip_gpkgs) + len(ip_gpkgs) > 8:
+                        preloaded_ip_gpkgs.clear()
+                    for g in ip_gpkgs:
+                        sig = _gpkg_sig(g)
+                        if sig is not None:
+                            preloaded_ip_gpkgs[g] = sig
                 except BaseException as exc:
                     load_exc.append(exc)
 
@@ -410,7 +444,10 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             def _load_np() -> None:
                 try:
                     if np_cpp_mod.preload_native_city_maps_c(np_gpkgs, t_each, True):
-                        preloaded_np_gpkgs.update(np_gpkgs)
+                        for g in np_gpkgs:
+                            sig = _gpkg_sig(g)
+                            if sig is not None:
+                                preloaded_np_gpkgs[g] = sig
                 except Exception:
                     pass
 
@@ -442,9 +479,9 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                         existing_sp.add(p)
 
                 pw_gpkgs = [g for g in pw.get("gpkg_paths", ()) if g]
-                pw_ip_gpkgs = [g for g in pw_gpkgs if g not in preloaded_ip_gpkgs]
+                pw_ip_gpkgs = _filter_unloaded(pw_gpkgs, preloaded_ip_gpkgs)
                 pw_want_np = bool(pw.get("preload_nuplan_map", False))
-                pw_np_gpkgs = [g for g in pw_gpkgs if g not in preloaded_np_gpkgs] if pw_want_np else []
+                pw_np_gpkgs = _filter_unloaded(pw_gpkgs, preloaded_np_gpkgs) if pw_want_np else []
                 pw_np_cpp = _get_np_cpp_if_enabled(pw_want_np, pw_np_gpkgs)
                 pw_threads = max(1, int(pw.get("cpp_threads", 8)))
 
@@ -523,8 +560,8 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                     sys.path.append(p)
                     existing_sp.add(p)
 
-            ip_gpkgs_todo = [g for g in gpkg_paths if g not in preloaded_ip_gpkgs]
-            np_gpkgs_todo = [g for g in gpkg_paths if g not in preloaded_np_gpkgs] if preload_nuplan_map else []
+            ip_gpkgs_todo = _filter_unloaded(gpkg_paths, preloaded_ip_gpkgs)
+            np_gpkgs_todo = _filter_unloaded(gpkg_paths, preloaded_np_gpkgs) if preload_nuplan_map else []
             np_cpp_mod = _get_np_cpp_if_enabled(preload_nuplan_map, np_gpkgs_todo)
 
             # Launch BOTH interPlan C++ map/DB preload AND nuPlan C++ map+feature preload in parallel
@@ -569,7 +606,7 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                     mf_sig = (-1, -1)
                 if active_main_file != planner_main_file or loaded_main_files.get(planner_main_file) != mf_sig:
                     main_mod = sys.modules["__main__"]
-                    if active_main_file != planner_main_file and injected_main_keys:
+                    if injected_main_keys:
                         for old_k in injected_main_keys:
                             if hasattr(main_mod, old_k):
                                 try:
@@ -628,45 +665,81 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             inflight_by_fd: Dict[int, Optional[int]] = {}
             recv_buf_by_fd: Dict[int, bytearray] = {}
 
-            for pref_city in worker_cities:
-                p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-                pid = os.fork()
-                if pid == 0:
-                    # Child: close parent control fds and all sibling sockets
-                    for fd_c in (req_fd, resp_fd):
+            try:
+                for pref_city in worker_cities:
+                    p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        pid = os.fork()
+                    except BaseException:
                         try:
-                            os.close(fd_c)
+                            p_sock.close()
                         except OSError:
                             pass
+                        try:
+                            c_sock.close()
+                        except OSError:
+                            pass
+                        raise
+                    if pid == 0:
+                        # Child: close parent control fds, selector fd, and all sibling sockets
+                        try:
+                            sel.close()
+                        except Exception:
+                            pass
+                        for fd_c in (req_fd, resp_fd):
+                            try:
+                                os.close(fd_c)
+                            except OSError:
+                                pass
+                        try:
+                            p_sock.close()
+                        except OSError:
+                            pass
+                        for s_other in sockets_by_fd.values():
+                            try:
+                                s_other.close()
+                            except OSError:
+                                pass
+                        _run_child_worker(
+                            c_sock,
+                            gpkg_paths,
+                            base_db_reqs,
+                            vp_table,
+                            planner_table,
+                            shared_planner_idx,
+                            preloaded_shared_planner,
+                            child_main_file,
+                            task_meta,
+                            worker_sys_path,
+                            worker_env_updates,
+                        )
+                    c_sock.close()
+                    p_fd = p_sock.fileno()
+                    pids[p_fd] = pid
+                    sockets_by_fd[p_fd] = p_sock
+                    pref_city_by_fd[p_fd] = pref_city
+                    inflight_by_fd[p_fd] = None
+                    recv_buf_by_fd[p_fd] = bytearray()
+            except BaseException:
+                for s_open in list(sockets_by_fd.values()):
                     try:
-                        p_sock.close()
+                        s_open.close()
                     except OSError:
                         pass
-                    for s_other in sockets_by_fd.values():
-                        try:
-                            s_other.close()
-                        except OSError:
-                            pass
-                    _run_child_worker(
-                        c_sock,
-                        gpkg_paths,
-                        base_db_reqs,
-                        vp_table,
-                        planner_table,
-                        shared_planner_idx,
-                        preloaded_shared_planner,
-                        child_main_file,
-                        task_meta,
-                        worker_sys_path,
-                        worker_env_updates,
-                    )
-                c_sock.close()
-                p_fd = p_sock.fileno()
-                pids[p_fd] = pid
-                sockets_by_fd[p_fd] = p_sock
-                pref_city_by_fd[p_fd] = pref_city
-                inflight_by_fd[p_fd] = None
-                recv_buf_by_fd[p_fd] = bytearray()
+                try:
+                    sel.close()
+                except Exception:
+                    pass
+                for cpid in pids.values():
+                    try:
+                        os.kill(cpid, 9)
+                    except OSError:
+                        pass
+                    try:
+                        os.waitpid(cpid, 0)
+                    except OSError:
+                        pass
+                raise
 
             # Prime every worker with its initial city-preferred LPT scenario
             for p_fd, p_sock in list(sockets_by_fd.items()):
@@ -803,6 +876,7 @@ class CowZygoteClient:
     """Parent-side client managing a persistent single-threaded C++20 CoW zygote subprocess."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[Any]] = None
         self._req_w: Optional[int] = None
         self._resp_r: Optional[int] = None
@@ -912,90 +986,95 @@ class CowZygoteClient:
 
     def prewarm(self, pw_req: Dict[str, Any]) -> None:
         """Start the CoW zygote asynchronously to preload torch & planner modules while parent builds scenarios."""
-        self._reset_if_forked_child()
-        self._ensure_started()
-        assert self._req_w is not None
-        try:
-            _write_frame_fd(
-                self._req_w,
-                pickle.dumps(("prewarm", pw_req), protocol=pickle.HIGHEST_PROTOCOL),
-            )
-            self._pending_prewarms += 1
-        except OSError:
-            self.close()
+        with self._lock:
+            self._reset_if_forked_child()
+            self._ensure_started()
+            assert self._req_w is not None
+            try:
+                _write_frame_fd(
+                    self._req_w,
+                    pickle.dumps(("prewarm", pw_req), protocol=pickle.HIGHEST_PROTOCOL),
+                )
+                self._pending_prewarms += 1
+            except OSError:
+                self.close()
 
     def execute_batch(
         self, req: Dict[str, Any]
-    ) -> Tuple[str, float, List[Tuple[int, bool, Optional[str], float, List[float], Optional[bytes]]]]:
+    ) -> Tuple[str, float, List[Tuple[int, bool, Optional[str], float, Any, Optional[bytes]]]]:
         """Execute a batch on the 1-thread CoW zygote.
 
         Returns ``("ok", load_ms, rows)`` on success, or ``("thread_unsafe", 0.0, [])`` if
         preloading a user module spawned an unexpected background OS thread (caller falls back).
         """
-        self._ensure_started()
-        self._drain_prewarm()
-        self._ensure_started()
-        assert self._req_w is not None and self._resp_r is not None
-        _write_frame_fd(
-            self._req_w,
-            pickle.dumps(("batch", req), protocol=pickle.HIGHEST_PROTOCOL),
-        )
-        raw_resp = _read_frame_fd(self._resp_r)
-        if raw_resp is None:
-            self.close()
-            raise RuntimeError("CoW zygote process terminated unexpectedly")
-        resp = pickle.loads(raw_resp)
-        if resp[0] == "thread_unsafe":
-            self.close()
-            return "thread_unsafe", 0.0, []
-        if resp[0] != "ok":
-            raise RuntimeError(f"CoW zygote batch error: {resp[1]}")
-        return "ok", float(resp[1]), resp[2]
+        with self._lock:
+            self._ensure_started()
+            self._drain_prewarm()
+            self._ensure_started()
+            assert self._req_w is not None and self._resp_r is not None
+            _write_frame_fd(
+                self._req_w,
+                pickle.dumps(("batch", req), protocol=pickle.HIGHEST_PROTOCOL),
+            )
+            raw_resp = _read_frame_fd(self._resp_r)
+            if raw_resp is None:
+                self.close()
+                raise RuntimeError("CoW zygote process terminated unexpectedly")
+            resp = pickle.loads(raw_resp)
+            if resp[0] == "thread_unsafe":
+                self.close()
+                return "thread_unsafe", 0.0, []
+            if resp[0] != "ok":
+                raise RuntimeError(f"CoW zygote batch error: {resp[1]}")
+            return "ok", float(resp[1]), resp[2]
 
     def close(self) -> None:
-        if self._reset_if_forked_child():
-            return
-        had_pending_prewarm = self._pending_prewarms > 0
-        self._pending_prewarms = 0
-        if self._req_w is not None:
-            try:
-                os.close(self._req_w)
-            except OSError:
-                pass
-            self._req_w = None
-        if self._resp_r is not None:
-            try:
-                os.close(self._resp_r)
-            except OSError:
-                pass
-            self._resp_r = None
-        if self._proc is not None:
-            wait_s = 0.05 if had_pending_prewarm else 2.0
-            try:
-                self._proc.wait(timeout=wait_s)
-            except Exception:
+        with self._lock:
+            if self._reset_if_forked_child():
+                return
+            had_pending_prewarm = self._pending_prewarms > 0
+            self._pending_prewarms = 0
+            if self._req_w is not None:
                 try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=1.0)
+                    os.close(self._req_w)
+                except OSError:
+                    pass
+                self._req_w = None
+            if self._resp_r is not None:
+                try:
+                    os.close(self._resp_r)
+                except OSError:
+                    pass
+                self._resp_r = None
+            if self._proc is not None:
+                wait_s = 0.05 if had_pending_prewarm else 2.0
+                try:
+                    self._proc.wait(timeout=wait_s)
                 except Exception:
                     try:
-                        self._proc.kill()
-                        self._proc.wait(timeout=0.5)
+                        self._proc.terminate()
+                        self._proc.wait(timeout=1.0)
                     except Exception:
-                        pass
-            self._proc = None
+                        try:
+                            self._proc.kill()
+                            self._proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
+                self._proc = None
 
 
 _GLOBAL_CLIENT: Optional[CowZygoteClient] = None
+_CLIENT_LOCK = threading.Lock()
 
 
 def get_cow_zygote_client() -> CowZygoteClient:
     """Return the process-local single-threaded CoW zygote client (cleaned up at exit)."""
     global _GLOBAL_CLIENT
-    if _GLOBAL_CLIENT is None:
-        _GLOBAL_CLIENT = CowZygoteClient()
-        atexit.register(_GLOBAL_CLIENT.close)
-    return _GLOBAL_CLIENT
+    with _CLIENT_LOCK:
+        if _GLOBAL_CLIENT is None:
+            _GLOBAL_CLIENT = CowZygoteClient()
+            atexit.register(_GLOBAL_CLIENT.close)
+        return _GLOBAL_CLIENT
 
 
 def prewarm_cow_zygote(
@@ -1036,9 +1115,10 @@ def prewarm_cow_zygote(
 def shutdown_cow_zygote_client() -> None:
     """Explicitly stop the background CoW zygote subprocess."""
     global _GLOBAL_CLIENT
-    if _GLOBAL_CLIENT is not None:
-        _GLOBAL_CLIENT.close()
-        _GLOBAL_CLIENT = None
+    with _CLIENT_LOCK:
+        if _GLOBAL_CLIENT is not None:
+            _GLOBAL_CLIENT.close()
+            _GLOBAL_CLIENT = None
 
 
 if __name__ == "__main__":

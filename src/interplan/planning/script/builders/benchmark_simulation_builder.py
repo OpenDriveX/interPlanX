@@ -4,7 +4,7 @@ import sys
 from typing import List, Optional
 
 from hydra.utils import instantiate
-from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
 from nuplan._fast.hydra_fast import compile_instantiate_plan, fast_has_key, locate_cached
 from nuplan.common.utils.distributed_scenario_filter import (
     DistributedMode,
@@ -114,6 +114,7 @@ def _build_simulations_impl(
     if (
         len(scenarios) >= 2
         and is_fast_enabled()
+        and not is_exact_math_mode()
         and sys.platform == "linux"
         and os.environ.get("INTERPLAN_CPP", "1") != "0"
         and os.environ.get("INTERPLAN_EXEC_MODE", "").strip().lower()
@@ -122,8 +123,6 @@ def _build_simulations_impl(
         and not type(worker).__name__.startswith("Ray")
     ):
         try:
-            from nuplan._fast.native_eval import _resolve_local_gpkg_path
-
             from interplan._fast._cow_zygote import prewarm_cow_zygote
             from interplan._fast.custom_native_runner import _planner_may_use_map
             from interplan._fast.hardware_autotune import (
@@ -131,6 +130,7 @@ def _build_simulations_impl(
                 is_fork_safe,
                 is_torch_cuda_initialized,
             )
+            from interplan._fast.native_runner import resolve_local_gpkg_path
 
             want_proc = getattr(worker, "use_process_pool", True)
             wplan = getattr(worker, "worker_plan", None)
@@ -178,12 +178,23 @@ def _build_simulations_impl(
                                 [_PlannerHolder(p) for p in non_builtin]  # type: ignore[list-item]
                             )
                 elif "planner" in cfg.keys():
+                    cfg_wants_cuda = False
                     for p_cfg in cfg.planner.values():
+                        dev_cfg = (
+                            p_cfg.get("device", None)
+                            or p_cfg.get("_device_spec", None)
+                            if hasattr(p_cfg, "get")
+                            else None
+                        )
+                        if isinstance(dev_cfg, str) and dev_cfg.strip().lower().startswith("cuda"):
+                            cfg_wants_cuda = True
+                            break
                         if _is_ml_planner_config(p_cfg):
                             should_prewarm = True
                             preload_torch = True
                             want_nuplan_map = True
-                            break
+                    if cfg_wants_cuda:
+                        should_prewarm = False
                 if should_prewarm:
                     seen_gkey: set = set()
                     unique_gpkgs: List[str] = []
@@ -195,7 +206,7 @@ def _build_simulations_impl(
                             gk = (mr, mv, mn)
                             if gk not in seen_gkey:
                                 seen_gkey.add(gk)
-                                gp = _resolve_local_gpkg_path(mr, mv, mn)
+                                gp = resolve_local_gpkg_path(mr, mv, mn)
                                 if gp:
                                     unique_gpkgs.append(gp)
                     n_cpu = os.cpu_count() or 8
@@ -243,11 +254,16 @@ def _build_simulations_impl(
     obs_has_behavior_key = False
     current_obs_behavior = None
     obs_behavior_mutated = False
+    exact_mode = is_exact_math_mode()
+    orig_cfg_has_beh = "IDM_agents_behavior" in cfg.observation if hasattr(cfg.observation, "__contains__") else False
+    orig_cfg_beh = cfg.observation["IDM_agents_behavior"] if orig_cfg_has_beh else None
     if fast_mode and not is_TorchModuleWrapper_config(cfg.observation):
         obs_has_behavior_key = fast_has_key(cfg.observation, "IDM_agents_behavior")
         if obs_has_behavior_key:
             current_obs_behavior = cfg.observation["IDM_agents_behavior"]
         obs_plan = compile_instantiate_plan(cfg.observation)
+    orig_obs_has_behavior_key = obs_has_behavior_key
+    orig_obs_behavior = current_obs_behavior
 
     has_sim_log_cb = "simulation_log_callback" in cfg.callback
     sim_log_cb_plan = (
@@ -289,12 +305,20 @@ def _build_simulations_impl(
                 if sim_time_plan is not None
                 else instantiate(cfg.simulation_time_controller, scenario=scenario)
             )
+            if exact_mode:
+                # math_exact: isolate per-scenario observation behavior (no cross-scenario leak)
+                if obs_plan is not None:
+                    current_obs_behavior = orig_obs_behavior
+                    obs_has_behavior_key = orig_obs_has_behavior_key
+                elif orig_cfg_has_beh:
+                    cfg.observation["IDM_agents_behavior"] = orig_cfg_beh
+
             if "observation" in scenario.modification:
                 new_beh = observation_modification_character_to_command.get(
                     scenario.modification["observation"], "Not_Valid_Observation"
                 )
                 if new_beh == "Not_Valid_Observation":
-                    if obs_plan is None:
+                    if obs_plan is None and not exact_mode:
                         cfg.observation["IDM_agents_behavior"] = new_beh
                     raise ValueError(
                         f"The option \"{scenario.modification['observation']}\" is not a valid option for Observation"
@@ -302,7 +326,8 @@ def _build_simulations_impl(
                 if obs_plan is not None:
                     current_obs_behavior = new_beh
                     obs_has_behavior_key = True
-                    obs_behavior_mutated = True
+                    if not exact_mode:
+                        obs_behavior_mutated = True
                 else:
                     cfg.observation["IDM_agents_behavior"] = new_beh
 
@@ -353,7 +378,9 @@ def _build_simulations_impl(
             )
             simulations.append(SimulationRunner(simulation, planner))
 
-    if obs_behavior_mutated:
+    if exact_mode and obs_plan is None and orig_cfg_has_beh:
+        cfg.observation["IDM_agents_behavior"] = orig_cfg_beh
+    elif obs_behavior_mutated:
         cfg.observation["IDM_agents_behavior"] = current_obs_behavior
 
     logger.info("Building simulations...DONE!")

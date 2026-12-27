@@ -86,11 +86,13 @@ def _get_worker_imports() -> Dict[str, Any]:
     """Lazily import nuPlan map/simulation types inside the child worker after fork()."""
     global _WORKER_IMPORTS
     if _WORKER_IMPORTS is None:
-        from nuplan.common.maps.abstract_map import AbstractMap
+        import copy
+
         from nuplan.common.maps.maps_datatypes import (
             TrafficLightStatusData,
             TrafficLightStatusType,
         )
+        from nuplan.common.maps.nuplan_map.nuplan_map import NuPlanMap
         from nuplan.planning.simulation.history.simulation_history_buffer import (
             SimulationHistoryBuffer,
         )
@@ -112,8 +114,8 @@ def _get_worker_imports() -> Dict[str, Any]:
             TrafficLightStatusType.UNKNOWN,
         )
 
-        class _WorkerLazyMapProxy(AbstractMap):
-            """Zero-cost AbstractMap proxy exposing .map_name and lazily loading C++20 NativeCityMap/NuPlanMap."""
+        class _WorkerLazyMapProxy(NuPlanMap):
+            """Zero-cost NuPlanMap/AbstractMap proxy exposing .map_name and lazily loading C++20 NativeCityMap/NuPlanMap."""
 
             def __init__(
                 self,
@@ -240,6 +242,12 @@ def _get_worker_imports() -> Dict[str, Any]:
                     object.__setattr__(self, "_cap", None)
                     object.__setattr__(self, "_cpp", None)
                 return to
+
+            def __deepcopy__(self, memo: Dict[int, Any]) -> DetectionsTracks:
+                return copy.deepcopy(DetectionsTracks(self.tracked_objects), memo)
+
+            def __reduce__(self) -> Tuple[type, Tuple[TrackedObjects]]:
+                return (DetectionsTracks, (self.tracked_objects,))
 
         _WORKER_IMPORTS = {
             "TrafficLightStatusData": TrafficLightStatusData,
@@ -454,11 +462,19 @@ def run_forkserver_city_chunk(
                 metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
 
             p_rep = planner.generate_planner_report()
-            runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
+            if p_rep is not None and hasattr(p_rep, "feature_building_runtimes") and hasattr(p_rep, "inference_runtimes"):
+                runtimes: Any = {
+                    "compute": list(p_rep.compute_trajectory_runtimes),
+                    "feature_building": list(p_rep.feature_building_runtimes),
+                    "inference": list(p_rep.inference_runtimes),
+                }
+            else:
+                runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
             out.append((orig_idx, True, None, time.perf_counter() - t_start, runtimes, metric_blob))
         except Exception:
-            if hasattr(planner, "_compute_trajectory_runtimes"):
-                planner._compute_trajectory_runtimes = []
+            for _attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
+                if hasattr(planner, _attr):
+                    setattr(planner, _attr, [])
             if exit_on_failure:
                 raise
             out.append((orig_idx, False, traceback.format_exc(), time.perf_counter() - t_start, [], None))

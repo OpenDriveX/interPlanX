@@ -17,7 +17,7 @@ def preprocess_scenario_filter(cfg):
         change scenario_builder.modifications.scenario_specifics <- or -> all with modifications (5016a2a4ad1350d6-dmgl) <-"
 
     # Modify the config
-    if modifications is not list or (modifications is list and len(tokens) != len(modifications)):
+    if not isinstance(modifications, list) or len(tokens) != len(modifications):
 
         modifications_dict = create_modifications_dictionary(tokens)
 

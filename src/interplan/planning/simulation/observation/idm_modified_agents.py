@@ -2,7 +2,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
-from nuplan.common.actor_state.tracked_objects import TrackedObject
+from nuplan.common.actor_state.tracked_objects import TrackedObject, TrackedObjects
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.maps.maps_datatypes import TrafficLightStatusType
 from nuplan.common.utils.helpers import get_unique_incremental_track_id
@@ -47,7 +47,7 @@ class IDMAgents(AbstractObservation):
         planned_trajectory_samples: Optional[int] = None,
         planned_trajectory_sample_interval: Optional[float] = None,
         radius: float = 100,
-        IDM_agents_behavior: str = "egoist",
+        IDM_agents_behavior: str = "ASSERTIVE",
     ):
         """
         Constructor for IDMAgents
@@ -191,7 +191,10 @@ class IDMAgents(AbstractObservation):
                 open_loop_detections = self._get_open_loop_track_objects(
                     self.current_iteration
                 )
-            detections.tracked_objects.tracked_objects.extend(open_loop_detections)
+            if open_loop_detections:
+                detections = DetectionsTracks(
+                    TrackedObjects(detections.tracked_objects.tracked_objects + open_loop_detections)
+                )
         return detections
 
     def update_observation(

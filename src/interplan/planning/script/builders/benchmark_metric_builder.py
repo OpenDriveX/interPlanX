@@ -20,7 +20,8 @@ def build_high_level_metric(cfg: DictConfig, base_metrics: Dict[str, AbstractMet
     :param base_metrics: A dict of base metrics.
     :return A high level metric.
     """
-    # Make it editable
+    # Copy before popping so shared DictConfig entries are never mutated across scenario types
+    cfg = cfg.copy()
     OmegaConf.set_struct(cfg, False)
     required_metrics: Dict[str, str] = cfg.pop('required_metrics', {})
     OmegaConf.set_struct(cfg, True)
@@ -96,7 +97,7 @@ def build_metrics_engines(cfg: DictConfig, scenarios: List[AbstractScenario]) ->
                 if metric_name in metrics_in_scope
             }
             high_level_metric_in_scope = {
-                metric_name: high_level_metrics[metric_name]
+                metric_name: high_level_metric_in_scope[metric_name]
                 for metric_name in selected_metrics
                 if metric_name in high_level_metric_in_scope
             }
@@ -136,7 +137,7 @@ def build_metrics_engines(cfg: DictConfig, scenarios: List[AbstractScenario]) ->
                 else:
                     high_level_metric = build_high_level_metric(cfg=metric.copy(), base_metrics=base_metrics)
             else:
-                high_level_metric = build_high_level_metric(cfg=metric, base_metrics=base_metrics)
+                high_level_metric = build_high_level_metric(cfg=metric.copy(), base_metrics=base_metrics)
             metric_engine.add_metric(high_level_metric)
 
             # Add the high-level metric to the base metrics, so that other high-level metrics can reuse it

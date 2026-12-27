@@ -219,11 +219,10 @@ def _is_main_module_forkserver_safe() -> bool:
 
 
 def _planners_picklable_for_forkserver(runners: Any) -> bool:
-    """Check quickly whether runner planners can be pickled cleanly for forkserver workers."""
+    """Verify every distinct runner planner instance can be pickled cleanly for process workers."""
     if not runners:
         return False
     seen_ids = set()
-    checked = 0
     for r in runners:
         p = r.planner
         pid = id(p)
@@ -234,12 +233,6 @@ def _planners_picklable_for_forkserver(runners: Any) -> bool:
             pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:
             return False
-        checked += 1
-        if checked >= 4:
-            # Verify all remaining distinct planner classes are identical to already-verified classes
-            verified_types = {type(runners[i].planner) for i in range(min(len(runners), 4))}
-            if all(type(rr.planner) in verified_types for rr in runners):
-                return True
     return True
 
 
@@ -263,17 +256,35 @@ def is_cow_zygote_safe(runners: Any) -> bool:
     return _planners_picklable_for_forkserver(runners)
 
 
+def _device_val_uses_cuda(val: Any) -> bool:
+    if val is None:
+        return False
+    s = str(val).strip().lower()
+    if s.startswith("cuda"):
+        return True
+    if s == "auto" and not _visible_cuda_env_empty():
+        if probe_gpu_snapshot(allow_import_torch=False).available:
+            return True
+        if os.path.exists("/dev/nvidia0") or os.path.exists("/dev/nvidiactl"):
+            return True
+    return False
+
+
 def _planner_uses_cuda(planner: Any) -> bool:
     """Best-effort check whether a custom planner targets CUDA without triggering CUDA init."""
     for attr in ("_device", "device"):
-        val = getattr(planner, attr, None)
-        if val is not None and str(val).lower().startswith("cuda"):
+        if _device_val_uses_cuda(getattr(planner, attr, None)):
             return True
     core = getattr(planner, "_core", None)
     if core is not None:
-        cdev = getattr(core, "device", None)
-        if cdev is not None and str(cdev).lower().startswith("cuda"):
-            return True
+        for attr in ("device", "_device"):
+            if _device_val_uses_cuda(getattr(core, attr, None)):
+                return True
+    ml = getattr(planner, "_model_loader", None)
+    if ml is not None:
+        for attr in ("_device_spec", "device", "_device"):
+            if _device_val_uses_cuda(getattr(ml, attr, None)):
+                return True
     return False
 
 
@@ -350,8 +361,15 @@ def resolve_custom_execution_plan(
     req_gpus = float(num_gpus) if num_gpus is not None else 0.0
     cuda_init = is_torch_cuda_initialized()
     shm_gpu_srv = _has_external_shm_gpu_server()
-    planner0 = runners[0].planner
-    planner_cuda = _planner_uses_cuda(planner0) and not shm_gpu_srv
+    seen_p_ids: set[int] = set()
+    unique_planners = []
+    for r in runners:
+        pid = id(r.planner)
+        if pid not in seen_p_ids:
+            seen_p_ids.add(pid)
+            unique_planners.append(r.planner)
+    distinct_planners = len(seen_p_ids) == n_sc
+    planner_cuda = (not shm_gpu_srv) and any(_planner_uses_cuda(p) for p in unique_planners)
     uses_gpu = (req_gpus > 0.0) or cuda_init or planner_cuda
 
     # Explicit user override via INTERPLAN_EXEC_MODE
@@ -367,6 +385,7 @@ def resolve_custom_execution_plan(
     ):
         dev = "cuda" if uses_gpu else "cpu"
         bs = resolve_batch_size(n_sc, device=dev)
+        safe_cpu_fallback = "thread_pool" if distinct_planners else "sequential"
         if env_mode == "fork_cow" and not is_fork_safe():
             if uses_gpu:
                 env_mode = "gpu_pipeline"
@@ -375,11 +394,13 @@ def resolve_custom_execution_plan(
             elif is_forkserver_safe(runners):
                 env_mode = "forkserver"
             else:
-                env_mode = "thread_pool"
+                env_mode = safe_cpu_fallback
         elif env_mode == "cow_zygote" and (uses_gpu or not is_cow_zygote_safe(runners)):
-            env_mode = "gpu_pipeline" if uses_gpu else "thread_pool"
+            env_mode = "gpu_pipeline" if uses_gpu else safe_cpu_fallback
         elif env_mode == "forkserver" and (uses_gpu or not is_forkserver_safe(runners)):
-            env_mode = "gpu_pipeline" if uses_gpu else "thread_pool"
+            env_mode = "gpu_pipeline" if uses_gpu else safe_cpu_fallback
+        elif env_mode == "thread_pool" and not distinct_planners:
+            env_mode = "sequential"
         return CustomExecutionPlan(
             backend=env_mode,
             num_workers=1 if env_mode == "sequential" else workers,

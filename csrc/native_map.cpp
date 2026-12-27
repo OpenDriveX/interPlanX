@@ -322,6 +322,16 @@ inline Vec2 maybe_project(double x, double y, int32_t srs_id, const UtmProjector
     return {x, y};
 }
 
+inline void decode_wkb_type(
+    uint32_t raw_type, uint32_t& gtype, bool& has_z, bool& has_m, bool& has_srid) noexcept {
+    has_srid = (raw_type & 0x20000000U) != 0;
+    const uint32_t masked = raw_type & 0x0FFFFFFFU;
+    gtype = masked % 1000U;
+    const uint32_t iso = masked / 1000U;
+    has_z = (iso == 1U || iso == 3U || (raw_type & 0x80000000U) != 0);
+    has_m = (iso == 2U || iso == 3U || (raw_type & 0x40000000U) != 0);
+}
+
 inline bool parse_wkb_linestring_endpoints(
     const uint8_t* blob, int nbytes, const UtmProjector& proj, Vec2& first_pt, Vec2& last_pt) noexcept {
     const uint8_t* p = nullptr;
@@ -330,15 +340,17 @@ inline bool parse_wkb_linestring_endpoints(
     if (!strip_gpkg_header(blob, nbytes, p, len, srs_id) || len < 9) return false;
     const bool le = (p[0] == 1);
     const uint32_t raw_type = le ? read_u32_le(p + 1) : read_u32_be(p + 1);
-    const uint32_t gtype = raw_type % 1000;
-    const bool has_z = (raw_type / 1000 == 1 || raw_type / 1000 == 3 || (raw_type & 0x80000000U));
-    const bool has_m = (raw_type / 1000 == 2 || raw_type / 1000 == 3 || (raw_type & 0x40000000U));
+    uint32_t gtype = 0;
+    bool has_z = false, has_m = false, has_srid = false;
+    decode_wkb_type(raw_type, gtype, has_z, has_m, has_srid);
+    const size_t hdr_off = 5 + (has_srid ? 4 : 0);
+    if (gtype != 2 || hdr_off + 4 > len) return false;
     const size_t stride = 16 + (has_z ? 8 : 0) + (has_m ? 8 : 0);
-    if (gtype != 2) return false;
-    const uint32_t npts = le ? read_u32_le(p + 5) : read_u32_be(p + 5);
-    if (npts == 0 || 9 + static_cast<size_t>(npts) * stride > len) return false;
-    const uint8_t* p0 = p + 9;
-    const uint8_t* p1 = p + 9 + static_cast<size_t>(npts - 1) * stride;
+    const uint32_t npts = le ? read_u32_le(p + hdr_off) : read_u32_be(p + hdr_off);
+    const size_t data_off = hdr_off + 4;
+    if (npts == 0 || static_cast<size_t>(npts) > (len - data_off) / stride) return false;
+    const uint8_t* p0 = p + data_off;
+    const uint8_t* p1 = p + data_off + static_cast<size_t>(npts - 1) * stride;
     first_pt = maybe_project(
         le ? read_f64_le(p0) : read_f64_be(p0),
         le ? read_f64_le(p0 + 8) : read_f64_be(p0 + 8),
@@ -358,15 +370,17 @@ inline bool parse_wkb_linestring(
     if (!strip_gpkg_header(blob, nbytes, p, len, srs_id) || len < 9) return false;
     const bool le = (p[0] == 1);
     const uint32_t raw_type = le ? read_u32_le(p + 1) : read_u32_be(p + 1);
-    const uint32_t gtype = raw_type % 1000;
-    const bool has_z = (raw_type / 1000 == 1 || raw_type / 1000 == 3 || (raw_type & 0x80000000U));
-    const bool has_m = (raw_type / 1000 == 2 || raw_type / 1000 == 3 || (raw_type & 0x40000000U));
+    uint32_t gtype = 0;
+    bool has_z = false, has_m = false, has_srid = false;
+    decode_wkb_type(raw_type, gtype, has_z, has_m, has_srid);
+    const size_t hdr_off = 5 + (has_srid ? 4 : 0);
+    if (gtype != 2 || hdr_off + 4 > len) return false;  // LineString
     const size_t stride = 16 + (has_z ? 8 : 0) + (has_m ? 8 : 0);
-    if (gtype != 2) return false;  // LineString
-    const uint32_t npts = le ? read_u32_le(p + 5) : read_u32_be(p + 5);
-    if (9 + static_cast<size_t>(npts) * stride > len) return false;
+    const uint32_t npts = le ? read_u32_le(p + hdr_off) : read_u32_be(p + hdr_off);
+    const size_t data_off = hdr_off + 4;
+    if (static_cast<size_t>(npts) > (len - data_off) / stride) return false;
     pts.resize(npts);
-    const uint8_t* cur = p + 9;
+    const uint8_t* cur = p + data_off;
     for (uint32_t i = 0; i < npts; ++i) {
         const double x = le ? read_f64_le(cur) : read_f64_be(cur);
         const double y = le ? read_f64_le(cur + 8) : read_f64_be(cur + 8);
@@ -381,20 +395,21 @@ inline bool parse_wkb_polygon_at(
     if (pos + 9 > len) return false;
     const bool le = (p[pos] == 1);
     const uint32_t raw_type = le ? read_u32_le(p + pos + 1) : read_u32_be(p + pos + 1);
-    const uint32_t gtype = raw_type % 1000;
-    const bool has_z = (raw_type / 1000 == 1 || raw_type / 1000 == 3 || (raw_type & 0x80000000U));
-    const bool has_m = (raw_type / 1000 == 2 || raw_type / 1000 == 3 || (raw_type & 0x40000000U));
+    uint32_t gtype = 0;
+    bool has_z = false, has_m = false, has_srid = false;
+    decode_wkb_type(raw_type, gtype, has_z, has_m, has_srid);
+    const size_t hdr_off = pos + 5 + (has_srid ? 4 : 0);
+    if (gtype != 3 || hdr_off + 4 > len) return false;
     const size_t stride = 16 + (has_z ? 8 : 0) + (has_m ? 8 : 0);
-    if (gtype != 3) return false;
-    const uint32_t nrings = le ? read_u32_le(p + pos + 5) : read_u32_be(p + pos + 5);
-    pos += 9;
+    const uint32_t nrings = le ? read_u32_le(p + hdr_off) : read_u32_be(p + hdr_off);
+    pos = hdr_off + 4;
     out.exterior.clear();
     out.holes.clear();
     for (uint32_t r = 0; r < nrings; ++r) {
         if (pos + 4 > len) return false;
         const uint32_t npts = le ? read_u32_le(p + pos) : read_u32_be(p + pos);
         pos += 4;
-        if (pos + static_cast<size_t>(npts) * stride > len) return false;
+        if (static_cast<size_t>(npts) > (len - pos) / stride) return false;
         std::vector<Vec2> ring(npts);
         for (uint32_t i = 0; i < npts; ++i) {
             const double x = le ? read_f64_le(p + pos) : read_f64_be(p + pos);
@@ -421,7 +436,9 @@ inline bool parse_wkb_polygons(
     if (!strip_gpkg_header(blob, nbytes, p, len, srs_id) || len < 9) return false;
     const bool le = (p[0] == 1);
     const uint32_t raw_type = le ? read_u32_le(p + 1) : read_u32_be(p + 1);
-    const uint32_t gtype = raw_type % 1000;
+    uint32_t gtype = 0;
+    bool has_z = false, has_m = false, has_srid = false;
+    decode_wkb_type(raw_type, gtype, has_z, has_m, has_srid);
     if (gtype == 3) {
         size_t pos = 0;
         Polygon2D poly;
@@ -432,17 +449,20 @@ inline bool parse_wkb_polygons(
         return false;
     }
     if (gtype == 6) {  // MultiPolygon
-        const uint32_t npolys = le ? read_u32_le(p + 5) : read_u32_be(p + 5);
-        size_t pos = 9;
-        bool any = false;
+        const size_t hdr_off = 5 + (has_srid ? 4 : 0);
+        if (hdr_off + 4 > len) return false;
+        const uint32_t npolys = le ? read_u32_le(p + hdr_off) : read_u32_be(p + hdr_off);
+        size_t pos = hdr_off + 4;
+        const size_t orig_sz = out_polys.size();
         for (uint32_t i = 0; i < npolys; ++i) {
             Polygon2D poly;
-            if (parse_wkb_polygon_at(p, len, pos, srs_id, proj, poly)) {
-                out_polys.push_back(std::move(poly));
-                any = true;
+            if (!parse_wkb_polygon_at(p, len, pos, srs_id, proj, poly)) {
+                out_polys.resize(orig_sz);
+                return false;
             }
+            out_polys.push_back(std::move(poly));
         }
-        return any;
+        return out_polys.size() > orig_sz;
     }
     return false;
 }
@@ -513,10 +533,12 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     }
     AABB total;
     for (const auto& b : boxes) {
-        if (std::isfinite(b.x0) && std::isfinite(b.x1)) total.expand(b);
+        if (std::isfinite(b.x0) && std::isfinite(b.y0) && std::isfinite(b.x1) && std::isfinite(b.y1)) total.expand(b);
     }
-    if (!std::isfinite(total.x0)) {
+    if (!std::isfinite(total.x0) || !std::isfinite(total.y0) || !std::isfinite(total.x1) || !std::isfinite(total.y1)) {
         nx = ny = 0;
+        cell_offsets.clear();
+        cell_items.clear();
         return;
     }
     min_x = total.x0 - 1.0;
@@ -534,7 +556,7 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     const size_t ncells = static_cast<size_t>(nx) * static_cast<size_t>(ny);
     std::vector<uint32_t> counts(ncells, 0);
     for (const auto& b : boxes) {
-        if (!std::isfinite(b.x0)) continue;
+        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) continue;
         const int ix0 = std::clamp(static_cast<int>(std::floor((b.x0 - min_x) * inv_cell)), 0, nx - 1);
         const int iy0 = std::clamp(static_cast<int>(std::floor((b.y0 - min_y) * inv_cell)), 0, ny - 1);
         const int ix1 = std::clamp(static_cast<int>(std::floor((b.x1 - min_x) * inv_cell)), 0, nx - 1);
@@ -557,7 +579,7 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     cell_items.resize(acc);
     for (int32_t idx = 0; idx < static_cast<int32_t>(boxes.size()); ++idx) {
         const auto& b = boxes[static_cast<size_t>(idx)];
-        if (!std::isfinite(b.x0)) continue;
+        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) continue;
         const int ix0 = std::clamp(static_cast<int>(std::floor((b.x0 - min_x) * inv_cell)), 0, nx - 1);
         const int iy0 = std::clamp(static_cast<int>(std::floor((b.y0 - min_y) * inv_cell)), 0, ny - 1);
         const int ix1 = std::clamp(static_cast<int>(std::floor((b.x1 - min_x) * inv_cell)), 0, nx - 1);
@@ -641,29 +663,40 @@ bool NativeMap::is_in_drivable_area(double x, double y) const noexcept {
 double NativeMap::dist_to_drivable_area(double x, double y, double max_search_r) const noexcept {
     if (is_in_drivable_area(x, y)) return 0.0;
     if (drivable_areas.empty()) return std::numeric_limits<double>::infinity();
-    const int cx = static_cast<int>(std::floor((x - drivable_grid.min_x) * drivable_grid.inv_cell));
-    const int cy = static_cast<int>(std::floor((y - drivable_grid.min_y) * drivable_grid.inv_cell));
-    const int r_cells = std::max(1, static_cast<int>(std::ceil(max_search_r * drivable_grid.inv_cell)));
-    const int ix0 = std::clamp(cx - r_cells, 0, drivable_grid.nx - 1);
-    const int iy0 = std::clamp(cy - r_cells, 0, drivable_grid.ny - 1);
-    const int ix1 = std::clamp(cx + r_cells, 0, drivable_grid.nx - 1);
-    const int iy1 = std::clamp(cy + r_cells, 0, drivable_grid.ny - 1);
     double best = std::numeric_limits<double>::infinity();
-    for (int iy = iy0; iy <= iy1; ++iy) {
-        const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(drivable_grid.nx);
-        for (int ix = ix0; ix <= ix1; ++ix) {
-            const size_t c = row + static_cast<size_t>(ix);
-            const uint32_t b = drivable_grid.cell_offsets[c];
-            const uint32_t e = drivable_grid.cell_offsets[c + 1];
-            for (uint32_t k = b; k < e; ++k) {
-                const auto& poly = drivable_areas[static_cast<size_t>(drivable_grid.cell_items[k])];
-                if (poly.aabb.min_dist_sq(x, y) >= best * best) continue;
-                const double d = poly.distance_to_point(x, y);
-                if (d < best) best = d;
+    bool need_full_scan = (drivable_grid.nx <= 0 || drivable_grid.ny <= 0);
+    if (!need_full_scan) {
+        const int cx = static_cast<int>(std::floor((x - drivable_grid.min_x) * drivable_grid.inv_cell));
+        const int cy = static_cast<int>(std::floor((y - drivable_grid.min_y) * drivable_grid.inv_cell));
+        const int r_cells = std::max(1, static_cast<int>(std::ceil(max_search_r * drivable_grid.inv_cell)));
+        const int ix0 = std::clamp(cx - r_cells, 0, drivable_grid.nx - 1);
+        const int iy0 = std::clamp(cy - r_cells, 0, drivable_grid.ny - 1);
+        const int ix1 = std::clamp(cx + r_cells, 0, drivable_grid.nx - 1);
+        const int iy1 = std::clamp(cy + r_cells, 0, drivable_grid.ny - 1);
+        for (int iy = iy0; iy <= iy1; ++iy) {
+            const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(drivable_grid.nx);
+            for (int ix = ix0; ix <= ix1; ++ix) {
+                const size_t c = row + static_cast<size_t>(ix);
+                const uint32_t b = drivable_grid.cell_offsets[c];
+                const uint32_t e = drivable_grid.cell_offsets[c + 1];
+                for (uint32_t k = b; k < e; ++k) {
+                    const auto& poly = drivable_areas[static_cast<size_t>(drivable_grid.cell_items[k])];
+                    if (poly.aabb.min_dist_sq(x, y) >= best * best) continue;
+                    const double d = poly.distance_to_point(x, y);
+                    if (d < best) best = d;
+                }
             }
         }
+        // Only certified globally optimal if the disk B((x,y), best) lies completely inside the searched cells.
+        const double inf = std::numeric_limits<double>::infinity();
+        const double bx0 = (ix0 == 0) ? -inf : (drivable_grid.min_x + static_cast<double>(ix0) * drivable_grid.cell_size);
+        const double bx1 = (ix1 == drivable_grid.nx - 1) ? inf : (drivable_grid.min_x + static_cast<double>(ix1 + 1) * drivable_grid.cell_size);
+        const double by0 = (iy0 == 0) ? -inf : (drivable_grid.min_y + static_cast<double>(iy0) * drivable_grid.cell_size);
+        const double by1 = (iy1 == drivable_grid.ny - 1) ? inf : (drivable_grid.min_y + static_cast<double>(iy1 + 1) * drivable_grid.cell_size);
+        const double certified_r = std::min(std::min(x - bx0, bx1 - x), std::min(y - by0, by1 - y));
+        need_full_scan = (!std::isfinite(best) || best > certified_r);
     }
-    if (!std::isfinite(best)) {
+    if (need_full_scan) {
         for (const auto& poly : drivable_areas) {
             if (poly.aabb.min_dist_sq(x, y) >= best * best) continue;
             const double d = poly.distance_to_point(x, y);
@@ -711,25 +744,38 @@ void NativeMap::get_proximal_roadblocks(double x, double y, double radius, std::
 }
 
 std::pair<int32_t, double> NativeMap::get_starting_segment(double x, double y, double heading) const noexcept {
-    int32_t cands[64];
+    int32_t stack_cands[64];
+    std::vector<int32_t> heap_cands;
     int n_cands = 0;
+    auto push_cand = [&](int32_t eid) {
+        if (heap_cands.empty()) {
+            if (n_cands < 64) {
+                stack_cands[n_cands++] = eid;
+                return;
+            }
+            heap_cands.assign(stack_cands, stack_cands + n_cands);
+        }
+        heap_cands.push_back(eid);
+        ++n_cands;
+    };
     const int32_t *b = nullptr, *e = nullptr;
     lane_grid.query_point(x, y, b, e);
     for (const int32_t* p = b; p != e; ++p) {
-        if (edges[static_cast<size_t>(*p)].polygon.contains(x, y) && n_cands < 64) {
-            cands[n_cands++] = *p;
+        if (edges[static_cast<size_t>(*p)].polygon.contains(x, y)) {
+            push_cand(*p);
         }
     }
     if (n_cands == 0 && is_in_intersection(x, y)) {
         lc_grid.query_point(x, y, b, e);
         for (const int32_t* p = b; p != e; ++p) {
             const int32_t edge_idx = num_lanes + *p;
-            if (edges[static_cast<size_t>(edge_idx)].polygon.contains(x, y) && n_cands < 64) {
-                cands[n_cands++] = edge_idx;
+            if (edges[static_cast<size_t>(edge_idx)].polygon.contains(x, y)) {
+                push_cand(edge_idx);
             }
         }
     }
     if (n_cands == 0) return {-1, 0.0};
+    const int32_t* cands = heap_cands.empty() ? stack_cands : heap_cands.data();
     if (n_cands == 1) {
         return {cands[0], edges[static_cast<size_t>(cands[0])].baseline.project(x, y)};
     }
@@ -762,21 +808,34 @@ std::pair<int32_t, double> NativeMap::get_starting_segment_with_corners(const OB
     }
     for (int ci = 0; ci < 4; ++ci) {
         const double x = box.corners[ci].x, y = box.corners[ci].y;
-        int32_t cands[64];
+        int32_t stack_cands[64];
+        std::vector<int32_t> heap_cands;
         int n_cands = 0;
+        auto push_cand = [&](int32_t eid) {
+            if (heap_cands.empty()) {
+                if (n_cands < 64) {
+                    stack_cands[n_cands++] = eid;
+                    return;
+                }
+                heap_cands.assign(stack_cands, stack_cands + n_cands);
+            }
+            heap_cands.push_back(eid);
+            ++n_cands;
+        };
         if (!use_lc) {
             lane_grid.query_point(x, y, b, e);
             for (const int32_t* p = b; p != e; ++p) {
-                if (edges[static_cast<size_t>(*p)].polygon.contains(x, y) && n_cands < 64) cands[n_cands++] = *p;
+                if (edges[static_cast<size_t>(*p)].polygon.contains(x, y)) push_cand(*p);
             }
         } else {
             lc_grid.query_point(x, y, b, e);
             for (const int32_t* p = b; p != e; ++p) {
                 const int32_t eidx = num_lanes + *p;
-                if (edges[static_cast<size_t>(eidx)].polygon.contains(x, y) && n_cands < 64) cands[n_cands++] = eidx;
+                if (edges[static_cast<size_t>(eidx)].polygon.contains(x, y)) push_cand(eidx);
             }
         }
         if (n_cands > 0) {
+            const int32_t* cands = heap_cands.empty() ? stack_cands : heap_cands.data();
             int32_t best = cands[0];
             double best_diff = std::numeric_limits<double>::infinity();
             for (int i = 0; i < n_cands; ++i) {
@@ -811,19 +870,30 @@ int32_t NativeMap::get_nearest_lane(double x, double y) const noexcept {
     return best;
 }
 
-std::string resolve_gpkg_path(const std::string& map_root, const std::string& /*map_version*/, const std::string& map_name) {
+std::string resolve_gpkg_path(const std::string& map_root, const std::string& map_version, const std::string& map_name) {
     namespace fs = std::filesystem;
     const fs::path base = fs::path(map_root) / map_name;
     if (!fs::exists(base)) return {};
-    // Match NuPlan GPKGMapsDB: look for <version>/map.gpkg under map_root/map_name
-    for (const auto& entry : fs::directory_iterator(base)) {
-        if (entry.is_directory()) {
-            const fs::path cand = entry.path() / "map.gpkg";
-            if (fs::is_regular_file(cand)) return cand.string();
-        }
+    // 1. Honor exact requested map_version first (matches nuplan._fast.native_eval._resolve_local_gpkg_path)
+    if (!map_version.empty()) {
+        const fs::path exact_ver = base / map_version / "map.gpkg";
+        if (fs::is_regular_file(exact_ver)) return exact_ver.string();
+        const fs::path ver_file = base / (map_version + ".gpkg");
+        if (fs::is_regular_file(ver_file)) return ver_file.string();
     }
+    // 2. Direct map.gpkg under map_root/map_name
     const fs::path direct = base / "map.gpkg";
     if (fs::is_regular_file(direct)) return direct.string();
+    // 3. Deterministic lexicographical fallback across version subdirectories
+    std::vector<fs::path> subdirs;
+    for (const auto& entry : fs::directory_iterator(base)) {
+        if (entry.is_directory()) subdirs.push_back(entry.path());
+    }
+    std::sort(subdirs.begin(), subdirs.end());
+    for (const auto& sd : subdirs) {
+        const fs::path cand = sd / "map.gpkg";
+        if (fs::is_regular_file(cand)) return cand.string();
+    }
     return {};
 }
 

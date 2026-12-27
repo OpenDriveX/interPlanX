@@ -208,6 +208,14 @@ class NuPlanModifiedScenarioBuilder(NuPlanScenarioBuilder):
                 for entries in raw_dict.values():
                     flat_rows.extend(entries)
                 flat_rows.sort(key=lambda r: (r[0], r[2], r[1]))
+                seen_db_tok = set()
+                dedup_rows = []
+                for row_entry in flat_rows:
+                    row_key = (row_entry[0], row_entry[1])
+                    if row_key not in seen_db_tok:
+                        seen_db_tok.add(row_key)
+                        dedup_rows.append(row_entry)
+                flat_rows = dedup_rows
 
                 scenario_dict: ScenarioDict = {}
                 log_name_cache: Dict[int, str] = {}

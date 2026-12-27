@@ -111,6 +111,7 @@ class EgoSortsObstacleStatistics(MetricBase):
             expert_len = ego_expert_linestring.length
 
         # Get Obstacles
+        obstacles = []
         if self.obstacle_type == "stopped_vehicle":
             vehicles = \
             scenario.initial_tracked_objects.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.VEHICLE)
@@ -123,7 +124,9 @@ class EgoSortsObstacleStatistics(MetricBase):
             pedestrians_end_locations = [pedestrian[0]._path[-1] for pedestrian in scenario.agents_modifier.pedestrians_list]
             obstacles = [OrientedBox(location, 0.1, 0.1, 0.1) for location in pedestrians_end_locations]
 
-        if exact_mode:
+        if not obstacles or expert_len <= 0.0:
+            max_obstacle_progress = 0.0
+        elif exact_mode:
             def _proj_obs(ox: float, oy: float) -> float:
                 if exact_cap is not None:
                     res = exact_polyline_index_project(exact_cap, ox, oy)

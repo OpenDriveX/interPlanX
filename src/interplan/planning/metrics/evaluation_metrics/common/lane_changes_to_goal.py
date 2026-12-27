@@ -58,6 +58,8 @@ class LaneChangesToGoalStatistics(MetricBase):
 
         if not self.initial_number_of_lane_changes_to_goal:
             return 0.2607
+        if self.number_of_lane_changes_to_goal is None:
+            return 0.0
         return max(
             0.0,
             (1.0
@@ -134,7 +136,7 @@ class LaneChangesToGoalStatistics(MetricBase):
                             last_ego_lane_on_route = ego_simplified_route[index]
                             break
                     else:
-                        AssertionError(
+                        raise AssertionError(
                             "Ego only drove along NuPlanLaneConnectors no calculation of this metric possible"
                         )
                     break
@@ -224,7 +226,7 @@ class LaneChangesToGoalStatistics(MetricBase):
                 elif (
                     adj_lane is not None
                     and adj_lane.id not in lane_changes_for_lanes_in_roadbloack.keys()
-                    and adj_lane.id not in [item[0] for item in queue]
+                    and adj_lane.id not in [item[0].id for item in queue]
                 ):
                     queue.append((adj_lane, lane_changes + 1))
 

@@ -10,6 +10,7 @@ speedup with exact parity and zero changes to user model code.
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import dis
 import logging
 import multiprocessing
@@ -43,6 +44,7 @@ from nuplan.common.maps.maps_datatypes import (
     TrafficLightStatusData,
     TrafficLightStatusType,
 )
+from nuplan.common.maps.nuplan_map.nuplan_map import NuPlanMap
 from nuplan.planning.simulation.callback.metric_callback import MetricCallback
 from nuplan.planning.simulation.callback.multi_callback import MultiCallback
 from nuplan.planning.simulation.controller.motion_model.kinematic_bicycle import (
@@ -59,7 +61,7 @@ from nuplan.planning.simulation.planner.abstract_planner import (
     PlannerInitialization,
     PlannerInput,
 )
-from nuplan.planning.simulation.planner.planner_report import PlannerReport
+from nuplan.planning.simulation.planner.planner_report import MLPlannerReport, PlannerReport
 from nuplan.planning.simulation.runner.runner_report import RunnerReport
 from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
 from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import (
@@ -196,8 +198,8 @@ def is_verified_noop_log_callback(cb: Any) -> bool:
     return True
 
 
-class _LazyNativeMapProxy(AbstractMap):
-    """Lightweight AbstractMap proxy exposing .map_name at zero cost and loading C++20 NativeCityMap/NuPlanMap lazily."""
+class _LazyNativeMapProxy(NuPlanMap):
+    """Lightweight NuPlanMap/AbstractMap proxy exposing .map_name at zero cost and loading C++20 NativeCityMap/NuPlanMap lazily."""
 
     def __init__(
         self,
@@ -307,6 +309,60 @@ class _LazyDetectionsTracks(DetectionsTracks):
             object.__setattr__(self, "_cap", None)
             object.__setattr__(self, "_cpp", None)
         return to
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> DetectionsTracks:
+        return copy.deepcopy(DetectionsTracks(self.tracked_objects), memo)
+
+    def __reduce__(self) -> Tuple[type, Tuple[TrackedObjects]]:
+        return (DetectionsTracks, (self.tracked_objects,))
+
+
+def _pack_planner_report_data(p_rep: Any) -> Any:
+    """Serialize PlannerReport or MLPlannerReport runtimes losslessly for IPC/return tuples."""
+    if p_rep is None:
+        return []
+    comp = list(getattr(p_rep, "compute_trajectory_runtimes", ()))
+    if hasattr(p_rep, "feature_building_runtimes") and hasattr(p_rep, "inference_runtimes"):
+        return {
+            "compute": comp,
+            "feature_building": list(p_rep.feature_building_runtimes),
+            "inference": list(p_rep.inference_runtimes),
+        }
+    return comp
+
+
+def _unpack_planner_report_data(data: Any) -> PlannerReport:
+    """Reconstruct PlannerReport or MLPlannerReport from serialized runtime payload."""
+    if isinstance(data, dict):
+        return MLPlannerReport(
+            compute_trajectory_runtimes=list(data.get("compute", ())),
+            feature_building_runtimes=list(data.get("feature_building", ())),
+            inference_runtimes=list(data.get("inference", ())),
+        )
+    return PlannerReport(compute_trajectory_runtimes=list(data))
+
+
+def _reset_planner_runtime_buffers(planner: Any) -> None:
+    """Clear accumulated planner runtime lists on failure so shared instances never leak dirty state."""
+    for attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
+        if hasattr(planner, attr):
+            setattr(planner, attr, [])
+
+
+def _full_vp_key(vp: Any) -> Tuple[Any, ...]:
+    """Full VehicleParameters equality key preserving all geometry & metadata fields."""
+    return (
+        float(vp.rear_axle_to_center),
+        float(vp.length),
+        float(vp.width),
+        float(vp.height),
+        float(getattr(vp, "wheel_base", 0.0)),
+        float(getattr(vp, "front_length", 0.0)),
+        float(getattr(vp, "rear_length", 0.0)),
+        float(getattr(vp, "cog_position_from_rear_axle", 0.0)),
+        str(getattr(vp, "vehicle_name", "")),
+        str(getattr(vp, "vehicle_type", "")),
+    )
 
 
 def _ego_from_tuple(t: Tuple[Any, ...], vp: VehicleParameters, cpp: Any = None) -> EgoState:
@@ -557,6 +613,7 @@ def extract_custom_runner_batch_specs(
             float(ext_info.extraction_offset),
             float(ext_info.subsample_ratio),
             int(buf_size),
+            not bool(sc._augment_agents_flag),
         )
         base_db_idx = db_req_index.get(db_key)
         if base_db_idx is None:
@@ -620,7 +677,10 @@ def extract_custom_runner_batch_specs(
         if isinstance(beh_val, IDMAgentsBehavior):
             beh_int = int(beh_val.value)
         else:
-            beh_int = _BEH_TO_INT.get(str(beh_val).upper(), 2)
+            beh_key = str(beh_val).upper()
+            if beh_key not in _BEH_TO_INT:
+                return None
+            beh_int = _BEH_TO_INT[beh_key]
 
         vp = mm._vehicle
         q_lat_diag = tracker._q_lateral.diagonal()
@@ -650,7 +710,7 @@ def extract_custom_runner_batch_specs(
                 "has_special_scenario": has_special,
                 "special_scenario_num": special_num,
                 "am_dmax": float(mod["decel_max"]) if "decel_max" in mod else 2.0,
-                "am_acomf": float(mod["accel_max"]) if "decel_max" in mod else 1.0,
+                "am_acomf": float(mod["accel_max"]) if "accel_max" in mod else 1.0,
                 "history_buffer_size": buf_size,
                 "roadblock_spawn_pts": rb_pts,
                 "extra_agents": extra_agents,
@@ -894,13 +954,12 @@ def _run_single_custom_session(
             metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
 
         p_rep = planner.generate_planner_report()
-        runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
+        runtimes = _pack_planner_report_data(p_rep)
         elapsed_s = time.perf_counter() - t_start
         return True, None, elapsed_s, runtimes, metric_blob
     except Exception:
         # Clear accumulated runtimes on failure so shared planner instances don't leak into next scenario.
-        if hasattr(planner, "_compute_trajectory_runtimes"):
-            planner._compute_trajectory_runtimes = []
+        _reset_planner_runtime_buffers(planner)
         if exit_on_failure:
             raise
         return False, traceback.format_exc(), time.perf_counter() - t_start, [], None
@@ -968,10 +1027,12 @@ def _run_gpu_pipeline_batch(
     planner0 = runners[0].planner
     init_batch_fn = getattr(planner0, "initialize_batch", None)
     stateless_batched = bool(getattr(planner0, "stateless_batched_inference", False))
+    # Only batch via planner0.compute_planner_trajectories when all runners share planner0!
+    # Distinct planner instances run through the pipelined ring above so every instance's own state is preserved.
     supports_batched = (
         bool(getattr(planner0, "consume_batched_inputs", False))
         and callable(getattr(planner0, "compute_planner_trajectories", None))
-        and (shared_planner or stateless_batched)
+        and shared_planner
     )
     if supports_batched:
         # Group by city (LPT within each city) so homogeneous-city waves never clobber shared map_api state!
@@ -1065,8 +1126,7 @@ def _run_gpu_pipeline_batch(
                             }
                         )
                     except Exception:
-                        if hasattr(planner, "_compute_trajectory_runtimes"):
-                            planner._compute_trajectory_runtimes = []
+                        _reset_planner_runtime_buffers(planner)
                         if exit_on_failure:
                             raise
                         results[sc_idx] = (
@@ -1091,11 +1151,7 @@ def _run_gpu_pipeline_batch(
                         st["step_fut"] = None
                         if not still_running:
                             p_rep = planner.generate_planner_report()
-                            runtimes = (
-                                list(p_rep.compute_trajectory_runtimes)
-                                if p_rep is not None
-                                else []
-                            )
+                            runtimes = _pack_planner_report_data(p_rep)
                             if sp["metrics"].get("enabled", False):
                                 mf = cpp_pool.submit(
                                     cpp.session_compute_metrics_blob, st["cap"], sp["metrics"]
@@ -1158,11 +1214,7 @@ def _run_gpu_pipeline_batch(
                         )
                         if not still_running:
                             p_rep = planner.generate_planner_report()
-                            runtimes = (
-                                list(p_rep.compute_trajectory_runtimes)
-                                if p_rep is not None
-                                else []
-                            )
+                            runtimes = _pack_planner_report_data(p_rep)
                             if sp["metrics"].get("enabled", False):
                                 mf = cpp_pool.submit(
                                     cpp.session_compute_metrics_blob, st["cap"], sp["metrics"]
@@ -1186,8 +1238,7 @@ def _run_gpu_pipeline_batch(
                             st["tl_data"] = next_tl
                             ring.append(st)
                 except Exception:
-                    if hasattr(planner, "_compute_trajectory_runtimes"):
-                        planner._compute_trajectory_runtimes = []
+                    _reset_planner_runtime_buffers(planner)
                     if exit_on_failure:
                         raise
                     results[sc_idx] = (
@@ -1263,15 +1314,14 @@ def _run_gpu_pipeline_batch(
                         tl_data = next_tl
 
                     p_rep = planner.generate_planner_report()
-                    runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
+                    runtimes = _pack_planner_report_data(p_rep)
                     if sp["metrics"].get("enabled", False):
                         mf = cpp_pool.submit(cpp.session_compute_metrics_blob, cap, sp["metrics"])
                         metric_futs.append((mf, sc_idx, t_start, runtimes))
                     else:
                         results[sc_idx] = (True, None, time.perf_counter() - t_start, runtimes, None)
                 except Exception:
-                    if hasattr(planner, "_compute_trajectory_runtimes"):
-                        planner._compute_trajectory_runtimes = []
+                    _reset_planner_runtime_buffers(planner)
                     if exit_on_failure:
                         raise
                     results[sc_idx] = (
@@ -1285,33 +1335,67 @@ def _run_gpu_pipeline_batch(
             # Batched wave execution for explicit consume_batched_inputs planners
             bs = max(1, min(n, plan.batch_size))
             active: Dict[int, Dict[str, Any]] = {}
-            enforce_same_city_wave = shared_planner and not callable(init_batch_fn)
+            enforce_same_init_wave = shared_planner and not callable(init_batch_fn) and not stateless_batched
+            held_ready: deque[Tuple[int, Any, Dict[str, Any], float]] = deque()
 
-            def _refill_active() -> None:
+            def _init_sig(sp: Dict[str, Any], info: Dict[str, Any]) -> Tuple[Any, ...]:
+                mg = info.get("mission_goal")
+                mg_sig = (float(mg[0]), float(mg[1]), float(mg[2])) if mg is not None else None
+                return (int(sp["map_idx"]), mg_sig, tuple(info.get("route_roadblock_ids", ())))
+
+            def _refill_active(wave_changed: bool = False) -> None:
                 _fill_init_prefetch(max(prefetch_depth, bs))
                 wave_map_idx: Optional[int] = None
-                if enforce_same_city_wave and active:
+                wave_init_sig: Optional[Tuple[Any, ...]] = None
+                if enforce_same_init_wave and active:
                     first_active = next(iter(active))
                     wave_map_idx = int(specs[first_active]["map_idx"])
+                    wave_init_sig = active[first_active]["init_sig"]
                 new_inits: List[Tuple[int, PlannerInitialization]] = []
-                while len(active) < bs and init_futs:
-                    peek_idx = init_futs[0][0]
-                    peek_map_idx = int(specs[peek_idx]["map_idx"])
-                    if enforce_same_city_wave:
-                        if wave_map_idx is None:
-                            wave_map_idx = peek_map_idx
-                        elif peek_map_idx != wave_map_idx:
-                            # Drain current city wave before admitting a different city on a shared planner
+                while len(active) < bs and (held_ready or init_futs):
+                    if held_ready:
+                        sc_idx, cap, info, t_start = held_ready[0]
+                        peek_map_idx = int(specs[sc_idx]["map_idx"])
+                        if enforce_same_init_wave and wave_map_idx is not None and peek_map_idx != wave_map_idx:
                             break
-                    sc_idx, init_fut = init_futs.popleft()
-                    t_start = time.perf_counter()
+                        cand_sig = _init_sig(specs[sc_idx], info)
+                        if enforce_same_init_wave and wave_init_sig is not None and cand_sig != wave_init_sig:
+                            break
+                        held_ready.popleft()
+                    else:
+                        peek_idx = init_futs[0][0]
+                        peek_map_idx = int(specs[peek_idx]["map_idx"])
+                        if enforce_same_init_wave and wave_map_idx is not None and peek_map_idx != wave_map_idx:
+                            break
+                        sc_idx, init_fut = init_futs.popleft()
+                        t_start = time.perf_counter()
+                        try:
+                            cap, info = init_fut.result()
+                        except Exception:
+                            if exit_on_failure:
+                                raise
+                            results[sc_idx] = (
+                                False,
+                                traceback.format_exc(),
+                                time.perf_counter() - t_start,
+                                [],
+                                None,
+                            )
+                            continue
+                        cand_sig = _init_sig(specs[sc_idx], info)
+                        if enforce_same_init_wave and wave_init_sig is not None and cand_sig != wave_init_sig:
+                            # Different goal/route on a shared planner without initialize_batch: hold until wave drains!
+                            held_ready.appendleft((sc_idx, cap, info, t_start))
+                            break
+                    if enforce_same_init_wave and wave_map_idx is None:
+                        wave_map_idx = int(specs[sc_idx]["map_idx"])
+                        wave_init_sig = cand_sig
                     runner = runners[sc_idx]
                     sim = runner.simulation
                     vp = sim._ego_controller._motion_model._vehicle
                     sp = specs[sc_idx]
                     ctrl_cfg = sp["controller"]
                     try:
-                        cap, info = init_fut.result()
                         hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
                         mg = info["mission_goal"]
                         mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
@@ -1340,6 +1424,8 @@ def _run_gpu_pipeline_batch(
                             "ts_us": cur_ts_us,
                             "tl_data": _build_tl_list(cpp, cap, 0, cur_ts_us),
                             "runtimes": [],
+                            "p_init": p_init,
+                            "init_sig": cand_sig,
                         }
                     except Exception:
                         if exit_on_failure:
@@ -1351,15 +1437,16 @@ def _run_gpu_pipeline_batch(
                             [],
                             None,
                         )
-                if new_inits:
-                    if callable(init_batch_fn):
-                        init_batch_fn([pi for _, pi in new_inits])
-                    else:
-                        for sc_idx, pi in new_inits:
-                            runners[sc_idx].planner.initialize(pi)
+                if callable(init_batch_fn):
+                    # Always keep initialize_batch synchronized 1-to-1 with the exact active wave!
+                    if (new_inits or wave_changed) and active:
+                        init_batch_fn([active[k]["p_init"] for k in active])
+                elif new_inits:
+                    for sc_idx, pi in new_inits:
+                        runners[sc_idx].planner.initialize(pi)
                 _fill_init_prefetch(max(prefetch_depth, bs))
 
-            _refill_active()
+            _refill_active(wave_changed=False)
             while active:
                 batch_ids = list(active.keys())
                 batch_inputs: List[PlannerInput] = [
@@ -1385,10 +1472,11 @@ def _run_gpu_pipeline_batch(
                     for sc_idx in batch_ids:
                         st = active.pop(sc_idx)
                         results[sc_idx] = (False, err_txt, time.perf_counter() - st["t_start"], [], None)
-                    _refill_active()
+                    _refill_active(wave_changed=True)
                     continue
 
                 step_jobs: List[Tuple[int, Any]] = []
+                finished_any = False
                 for sc_idx, traj in zip(batch_ids, trajs):
                     st = active[sc_idx]
                     st["runtimes"].append(dt_per)
@@ -1399,6 +1487,7 @@ def _run_gpu_pipeline_batch(
                         step_jobs.append((sc_idx, step_args))
                     except Exception:
                         active.pop(sc_idx, None)
+                        finished_any = True
                         if exit_on_failure:
                             raise
                         results[sc_idx] = (
@@ -1454,6 +1543,7 @@ def _run_gpu_pipeline_batch(
                                 step_outs.append((sc_idx, ro))
                             except Exception:
                                 active.pop(sc_idx, None)
+                                finished_any = True
                                 results[sc_idx] = (
                                     False,
                                     traceback.format_exc(),
@@ -1480,6 +1570,7 @@ def _run_gpu_pipeline_batch(
                             step_outs.append((sc_idx, ro))
                         except Exception:
                             active.pop(sc_idx, None)
+                            finished_any = True
                             if exit_on_failure:
                                 raise
                             results[sc_idx] = (
@@ -1490,7 +1581,6 @@ def _run_gpu_pipeline_batch(
                                 None,
                             )
 
-                finished_any = False
                 for sc_idx, (still_running, next_iter, next_ts_us, next_ego_py, next_tl) in step_outs:
                     st = active[sc_idx]
                     if still_running:
@@ -1517,7 +1607,7 @@ def _run_gpu_pipeline_batch(
                                 None,
                             )
                 if finished_any:
-                    _refill_active()
+                    _refill_active(wave_changed=True)
 
         # Finalize all async metric futures
         for mf, sc_idx, t_start, runtimes in metric_futs:
@@ -1596,44 +1686,51 @@ def _get_forkserver_context() -> Any:
 def _build_forkserver_city_chunks(
     runners: List[SimulationRunner],
     gpkg_paths: List[str],
-    base_db_reqs: List[Tuple[str, str, int, float, float, float, int]],
+    base_db_reqs: List[Tuple[Any, ...]],
     specs: List[Dict[str, Any]],
     num_workers: int,
     exit_on_failure: bool,
 ) -> List[Any]:
-    """Partition scenarios into homogeneous single-city chunks (LPT-balanced) with minimal pickling."""
+    """Partition scenarios into homogeneous (city, map_meta, VehicleParameters) chunks with minimal pickling."""
     order = _lpt_order_indices(specs)
-    by_city: Dict[int, List[int]] = defaultdict(list)
+    by_group: Dict[Tuple[Any, ...], List[int]] = defaultdict(list)
     for idx in order:
-        by_city[specs[idx]["map_idx"]].append(idx)
+        sp = specs[idx]
+        vp = runners[idx].simulation._ego_controller._motion_model._vehicle
+        gkey = (
+            int(sp["map_idx"]),
+            str(sp["map_root"]),
+            str(sp["map_version"]),
+            str(sp["map_name"]),
+            _full_vp_key(vp),
+        )
+        by_group[gkey].append(idx)
 
     total = len(specs)
-    n_cities = len(by_city)
-    target_chunks = max(n_cities, min(total, max(1, num_workers)))
+    n_groups = len(by_group)
+    target_chunks = max(n_groups, min(total, max(1, num_workers)))
 
-    # Allocate chunks proportionally to city scenario counts so every worker handles 1 city!
-    city_items = sorted(by_city.items(), key=lambda kv: -len(kv[1]))
-    alloc: Dict[int, int] = {m_idx: 1 for m_idx, _ in city_items}
-    rem = max(0, target_chunks - n_cities)
+    group_items = sorted(by_group.items(), key=lambda kv: -len(kv[1]))
+    alloc: Dict[Tuple[Any, ...], int] = {gk: 1 for gk, _ in group_items}
+    rem = max(0, target_chunks - n_groups)
     while rem > 0:
-        # Give next worker slot to the city with the largest scenarios-per-worker ratio
-        best_m = max(
-            (m for m, idxs in city_items if alloc[m] < len(idxs)),
-            key=lambda m: len(by_city[m]) / alloc[m],
+        best_g = max(
+            (gk for gk, idxs in group_items if alloc[gk] < len(idxs)),
+            key=lambda gk: len(by_group[gk]) / alloc[gk],
             default=None,
         )
-        if best_m is None:
+        if best_g is None:
             break
-        alloc[best_m] += 1
+        alloc[best_g] += 1
         rem -= 1
 
-    # Split each city's LPT-ordered list via snake/round-robin into alloc[m] balanced sub-chunks
+    # Split each homogeneous group's LPT-ordered list via snake/round-robin into alloc[gk] balanced sub-chunks
     payloads: List[Any] = []
-    for m_idx, idxs in city_items:
-        k = alloc[m_idx]
+    for gk, idxs in group_items:
+        m_idx = gk[0]
+        k = alloc[gk]
         buckets: List[List[int]] = [[] for _ in range(k)]
         for pos, sc_idx in enumerate(idxs):
-            # Snake assignment balances heavy scenarios evenly across buckets
             round_id, lane = divmod(pos, k)
             b_idx = lane if (round_id & 1) == 0 else (k - 1 - lane)
             buckets[b_idx].append(sc_idx)
@@ -1685,9 +1782,13 @@ def execute_native_custom_batch(
     deliver_metrics_fn: Any,
 ) -> Optional[List[RunnerReport]]:
     """Execute a batch of custom-planner interPlanX runners on C++20 sim + C++20 metrics."""
+    from nuplan._fast.config import is_exact_math_mode
     from nuplan.planning.utils.multithreading.worker_parallel import (
         SingleMachineParallelExecutor,
     )
+
+    if is_exact_math_mode():
+        return None
 
     pickle_compat = (
         isinstance(worker, SingleMachineParallelExecutor) and bool(worker.use_process_pool)
@@ -1718,9 +1819,26 @@ def execute_native_custom_batch(
         if needs_nuplan_map:
             _preload_nuplan_native_maps_if_enabled(gpkg_paths, plan.cpp_threads)
 
-    raw_results: List[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]
+    raw_results: List[Tuple[bool, Optional[str], float, Any, Optional[bytes]]]
 
     effective_backend = plan.backend
+    if effective_backend == "fork_cow":
+        from interplan._fast.hardware_autotune import (
+            is_cow_zygote_safe,
+            is_fork_safe,
+            is_forkserver_safe,
+        )
+
+        # Re-verify strict single-thread POSIX fork safety AFTER native preloading!
+        if not is_fork_safe():
+            if is_cow_zygote_safe(runners):
+                effective_backend = "cow_zygote"
+            elif is_forkserver_safe(runners):
+                effective_backend = "forkserver"
+            elif len({id(r.planner) for r in runners}) == n:
+                effective_backend = "thread_pool"
+            else:
+                effective_backend = "sequential"
     if effective_backend == "cow_zygote":
         from interplan._fast._cow_zygote import get_cow_zygote_client
 
@@ -1775,7 +1893,7 @@ def execute_native_custom_batch(
                     shared_planner_idx = 0
 
         vp_table: List[Tuple[Any, float, float, float, float]] = []
-        vp_key_to_idx: Dict[Tuple[float, float, float, float], int] = {}
+        vp_key_to_idx: Dict[Tuple[Any, ...], int] = {}
 
         preload_mod_set = {
             type(r.planner).__module__
@@ -1809,17 +1927,20 @@ def execute_native_custom_batch(
                     p_idx = p_idx_opt
 
             vp_cur = runners[sc_idx].simulation._ego_controller._motion_model._vehicle
-            vp_key = (
-                float(vp_cur.rear_axle_to_center),
-                float(vp_cur.length),
-                float(vp_cur.width),
-                float(vp_cur.height),
-            )
+            vp_key = _full_vp_key(vp_cur)
             vp_idx_opt = vp_key_to_idx.get(vp_key)
             if vp_idx_opt is None:
                 vp_idx = len(vp_table)
                 vp_key_to_idx[vp_key] = vp_idx
-                vp_table.append((vp_cur, *vp_key))
+                vp_table.append(
+                    (
+                        vp_cur,
+                        float(vp_cur.rear_axle_to_center),
+                        float(vp_cur.length),
+                        float(vp_cur.width),
+                        float(vp_cur.height),
+                    )
+                )
             else:
                 vp_idx = vp_idx_opt
 
@@ -2069,7 +2190,7 @@ def execute_native_custom_batch(
                 error_message=None if ok else str(err),
                 start_time=0.0,
                 end_time=float(elapsed_s),
-                planner_report=PlannerReport(compute_trajectory_runtimes=runtimes) if ok else None,
+                planner_report=_unpack_planner_report_data(runtimes) if ok else None,
                 scenario_name=sp["scenario_name"],
                 planner_name=sp["planner_name"],
                 log_name=sp["log_name"],

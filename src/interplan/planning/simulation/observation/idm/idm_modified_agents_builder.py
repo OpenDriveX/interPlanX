@@ -9,6 +9,7 @@ from nuplan.common.actor_state.agent import Agent
 from nuplan.common.actor_state.oriented_box import OrientedBox
 from nuplan.common.actor_state.state_representation import StateSE2, StateVector2D
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
+from nuplan.common.geometry.compute import principal_value
 from nuplan.common.maps.abstract_map import AbstractMap, SemanticMapLayer
 from nuplan.common.maps.abstract_map_objects import LaneGraphEdgeMapObject
 from nuplan.planning.metrics.utils.route_extractor import get_current_route_objects
@@ -152,15 +153,23 @@ def _get_starting_segment_fast(
         bl0, cap_info0 = _get_lane_cap_info(best_seg, lane_cap_cache, exact_mode)
         if cap_info0 is not None:
             best_pose_xyh = cap_info0[1](cap_info0[0], cx, cy, cap_info0[3])
-            best_diff = abs(best_pose_xyh[2] - agent_h)
+            best_diff = (
+                abs(principal_value(best_pose_xyh[2] - agent_h))
+                if exact_mode
+                else abs(best_pose_xyh[2] - agent_h)
+            )
         else:
             best_pose_obj = bl0.get_nearest_pose_from_position(center)
-            best_diff = abs(best_pose_obj.heading - agent_h)
+            best_diff = (
+                abs(principal_value(best_pose_obj.heading - agent_h))
+                if exact_mode
+                else abs(best_pose_obj.heading - agent_h)
+            )
         for seg in segments[1:]:
             bls, cap_s = _get_lane_cap_info(seg, lane_cap_cache, exact_mode)
             if cap_s is not None:
                 px, py, ph = cap_s[1](cap_s[0], cx, cy, cap_s[3])
-                diff = abs(ph - agent_h)
+                diff = abs(principal_value(ph - agent_h)) if exact_mode else abs(ph - agent_h)
                 if diff < best_diff:
                     best_diff = diff
                     best_seg = seg
@@ -168,7 +177,11 @@ def _get_starting_segment_fast(
                     best_pose_obj = None
             else:
                 pose = bls.get_nearest_pose_from_position(center)
-                diff = abs(pose.heading - agent_h)
+                diff = (
+                    abs(principal_value(pose.heading - agent_h))
+                    if exact_mode
+                    else abs(pose.heading - agent_h)
+                )
                 if diff < best_diff:
                     best_diff = diff
                     best_seg = seg
@@ -181,10 +194,18 @@ def _get_starting_segment_fast(
         return best_seg, progress, best_pose_obj
 
     best_pose = best_seg.baseline_path.get_nearest_pose_from_position(center)
-    best_diff = abs(best_pose.heading - agent_h)
+    best_diff = (
+        abs(principal_value(best_pose.heading - agent_h))
+        if exact_mode
+        else abs(best_pose.heading - agent_h)
+    )
     for seg in segments[1:]:
         pose = seg.baseline_path.get_nearest_pose_from_position(center)
-        diff = abs(pose.heading - agent_h)
+        diff = (
+            abs(principal_value(pose.heading - agent_h))
+            if exact_mode
+            else abs(pose.heading - agent_h)
+        )
         if diff < best_diff:
             best_diff = diff
             best_seg = seg
@@ -203,8 +224,9 @@ def get_starting_segment(
     :param map_api: An AbstractMap instance.
     :return: GraphEdgeMapObject and progress along the segment. If no map object is found then None.
     """
+    exact_mode = is_exact_math_mode()
     if is_fast_enabled():
-        seg, prog, _ = _get_starting_segment_fast(agent, map_api, need_pose=False)
+        seg, prog, _ = _get_starting_segment_fast(agent, map_api, need_pose=False, exact_mode=exact_mode)
         return seg, prog
     if map_api.is_in_layer(agent.center, SemanticMapLayer.LANE):
         layer = SemanticMapLayer.LANE
@@ -218,10 +240,20 @@ def get_starting_segment(
         return None, None
 
     # Get segment with the closest heading to the agent
-    heading_diff = [
-        segment.baseline_path.get_nearest_pose_from_position(agent.center).heading - agent.center.heading
-        for segment in segments
-    ]
+    if exact_mode:
+        heading_diff = [
+            principal_value(
+                segment.baseline_path.get_nearest_pose_from_position(agent.center).heading
+                - agent.center.heading
+            )
+            for segment in segments
+        ]
+    else:
+        heading_diff = [
+            segment.baseline_path.get_nearest_pose_from_position(agent.center).heading
+            - agent.center.heading
+            for segment in segments
+        ]
     closest_segment = segments[np.argmin(np.abs(heading_diff))]
 
     progress = closest_segment.baseline_path.get_nearest_arc_length_from_position(agent.center)
@@ -317,12 +349,16 @@ def build_idm_agents_on_map_rails(
                 path_progress=progress,
                 predictions=agent.predictions,
             )
-            target_velocity = route.speed_limit_mps or target_velocity
+            if is_exact_math_mode():
+                agent_target_vel = route.speed_limit_mps or target_velocity
+            else:
+                target_velocity = route.speed_limit_mps or target_velocity
+                agent_target_vel = target_velocity
             unique_agents[agent.track_token] = IDMAgent(
                 start_iteration=0,
                 initial_state=initial_state,
                 route=[route],
-                policy=IDMPolicy(target_velocity, min_gap_to_lead_agent, headway_time, accel_max, decel_max),
+                policy=IDMPolicy(agent_target_vel, min_gap_to_lead_agent, headway_time, accel_max, decel_max),
                 minimum_path_length=minimum_path_length,
             )
 
@@ -510,7 +546,11 @@ def build_idm_agents(
                 else:
                     seg_sl = route.speed_limit_mps
                     lane_speed_cache[rid] = seg_sl
-                target_velocity = seg_sl or target_velocity
+                if exact_mode:
+                    agent_target_vel = seg_sl or target_velocity
+                else:
+                    target_velocity = seg_sl or target_velocity
+                    agent_target_vel = target_velocity
                 if rid in lane_path_cache:
                     tmpl = lane_path_cache[rid]
                 else:
@@ -521,13 +561,17 @@ def build_idm_agents(
                     lane_path_cache[rid] = tmpl
                 prebuilt = _clone_interpolated_path_template(tmpl) if tmpl is not None else None
             else:
-                target_velocity = route.speed_limit_mps or target_velocity
+                if is_exact_math_mode():
+                    agent_target_vel = route.speed_limit_mps or target_velocity
+                else:
+                    target_velocity = route.speed_limit_mps or target_velocity
+                    agent_target_vel = target_velocity
                 prebuilt = None
             unique_agents[tok] = IDMAgent(
                 start_iteration=0,
                 initial_state=initial_state,
                 route=[route],
-                policy=IDMPolicy(target_velocity, min_gap_to_lead_agent, headway_time, accel_max, decel_max),
+                policy=IDMPolicy(agent_target_vel, min_gap_to_lead_agent, headway_time, accel_max, decel_max),
                 minimum_path_length=minimum_path_length,
                 _prebuilt_path=prebuilt,
             )

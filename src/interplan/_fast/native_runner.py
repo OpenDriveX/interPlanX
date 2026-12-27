@@ -199,12 +199,19 @@ _BEH_TO_INT = {
 
 
 def resolve_local_gpkg_path(map_root: str, map_version: str, map_name: str) -> Optional[str]:
-    """Locate local NuPlan GeoPackage (.gpkg) for (map_root, map_version, map_name)."""
+    """Locate local NuPlan GeoPackage (.gpkg) for (map_root, map_version, map_name), honoring map_version first."""
     if not map_root or not map_name:
         return None
     base = Path(map_root) / map_name
     if not base.is_dir():
         return None
+    if map_version:
+        exact_ver = base / str(map_version) / "map.gpkg"
+        if exact_ver.is_file():
+            return str(exact_ver)
+        ver_file = base / f"{map_version}.gpkg"
+        if ver_file.is_file():
+            return str(ver_file)
     direct = base / "map.gpkg"
     if direct.is_file():
         return str(direct)
@@ -436,8 +443,23 @@ def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str
             return False, None, {}
         if getattr(metric_by_key["ttc"], "_no_ego_at_fault_collisions_metric", None) is not metric_by_key["collisions"]:
             return False, None, {}
-
+    for dep_key, attr_name in (
+        ("driving_direction", "_lane_change_metric"),
+        ("drivable_area", "_lane_change_metric"),
+        ("speed_limit", "_lane_change_metric"),
+    ):
+        if dep_key in metric_by_key:
+            dep_obj = getattr(metric_by_key[dep_key], attr_name, None)
+            if dep_obj is not None and (
+                "ego_lane_change" not in metric_by_key or dep_obj is not metric_by_key["ego_lane_change"]
+            ):
+                return False, None, {}
     if sorts_list:
+        for m in engine.metrics:
+            if type(m) is EgoSortsObstacleStatistics:
+                prog_dep = getattr(m, "_ego_progress_along_expert_route_metric", None)
+                if "ego_progress" not in metric_by_key or prog_dep is not metric_by_key["ego_progress"]:
+                    return False, None, {}
         md["sorts_obstacles"] = sorts_list
     return True, Path(save_path), md
 
@@ -563,6 +585,8 @@ def _extract_runner_batch_specs_internal(
             float(ext_info.scenario_duration),
             float(ext_info.extraction_offset),
             float(ext_info.subsample_ratio),
+            0,
+            not bool(sc._augment_agents_flag),
         )
         base_db_idx = db_req_index.get(db_key)
         if base_db_idx is None:
@@ -622,7 +646,10 @@ def _extract_runner_batch_specs_internal(
         if isinstance(beh_val, IDMAgentsBehavior):
             beh_int = int(beh_val.value)
         else:
-            beh_int = _BEH_TO_INT.get(str(beh_val).upper(), 2)
+            beh_key = str(beh_val).upper()
+            if beh_key not in _BEH_TO_INT:
+                return None
+            beh_int = _BEH_TO_INT[beh_key]
 
         db_interval = float(sc.database_interval)
         if pickle_buffer_compat:
@@ -657,7 +684,7 @@ def _extract_runner_batch_specs_internal(
                 "has_special_scenario": has_special,
                 "special_scenario_num": special_num,
                 "am_dmax": float(mod["decel_max"]) if "decel_max" in mod else 2.0,
-                "am_acomf": float(mod["accel_max"]) if "decel_max" in mod else 1.0,
+                "am_acomf": float(mod["accel_max"]) if "accel_max" in mod else 1.0,
                 "history_buffer_size": buf_size,
                 "roadblock_spawn_pts": rb_pts,
                 "extra_agents": extra_agents,
@@ -986,6 +1013,10 @@ def execute_native_interplan_batch(
       PaSFlow / SHM GPU server, batched or unbatched) run on the exact same C++20
       ``NativeSimSession`` + C++20 ``MetricsEngine`` with hardware-adaptive execution.
     """
+    from nuplan._fast.config import is_exact_math_mode
+
+    if is_exact_math_mode():
+        return None
     cpp = get_interplan_cpp()
     if cpp is None:
         return None
@@ -1047,6 +1078,8 @@ def execute_native_interplan_batch(
         want_columnar,
     )
 
+    from nuplan.planning.simulation.planner.planner_report import PlannerReport
+
     raw_reports = raw["reports"]
     reports: List[RunnerReport] = []
     for sp, (ok, err_str, elapsed_s, _n_iters) in zip(specs, raw_reports):
@@ -1060,7 +1093,7 @@ def execute_native_interplan_batch(
                 error_message=None if ok else str(err_str),
                 start_time=0.0,
                 end_time=float(elapsed_s),
-                planner_report=None,
+                planner_report=PlannerReport(compute_trajectory_runtimes=[]) if ok else None,
                 scenario_name=sp["scenario_name"],
                 planner_name=sp["planner_name"],
                 log_name=sp["log_name"],

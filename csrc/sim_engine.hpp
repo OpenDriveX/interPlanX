@@ -172,6 +172,7 @@ struct SimEgoState {
 struct SimObsObject {
     int32_t track_id{0};
     int32_t tok_idx{-1};  // index into NativeSimSession::track_tokens
+    uint64_t track_key{0};  // unique per-track_token identity key (never collides across track_id)
     int64_t timestamp_us{0};
     ObjType type{ObjType::VEHICLE};
     bool is_agent{true};

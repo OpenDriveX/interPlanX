@@ -89,8 +89,9 @@ class BreadthFirstSearch:
                 if next_edge.id in self._candidate_lane_edge_ids:
                     self._queue.append(next_edge)
                     self._parent[next_edge.id + f"_{depth + 1}"] = current_edge
-                    end_edge = next_edge
-                    end_depth = depth + 1
+                    if not path_found:
+                        end_edge = next_edge
+                        end_depth = depth + 1
 
         return self._construct_path(end_edge, end_depth), path_found, lane_change
 

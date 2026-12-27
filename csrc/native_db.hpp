@@ -67,6 +67,7 @@ struct BaseScenarioDbData {
     double mission_goal_y{0.0};
     double mission_goal_heading{0.0};
     std::vector<DbTrackedObj> frame0_objects;  // exact SQLite row order from lidar_box
+    std::vector<std::vector<DbTrackedObj>> frame_open_loop_objects;  // per-frame non-vehicle DB objects when requested
     std::vector<DbEgoPose> past_ego;           // chronological past ego poses (before frame 0)
 };
 
@@ -78,6 +79,7 @@ struct BaseScenarioRequest {
     double extraction_offset_s{0.0};
     double subsample_ratio{0.5};
     int past_ego_buffer_size{0};  // > 0 requests past ego trajectory for custom planners
+    bool load_all_frame_open_loop{false};  // true for unmodified scenarios needing per-frame DB open-loop detections
 };
 
 // Load unique base scenarios in parallel across .db files (1 SQLite conn per DB file!).

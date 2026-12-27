@@ -4,8 +4,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "geom2d.hpp"
@@ -51,12 +53,12 @@ PyObject* py_test_pyrandom(PyObject* /*self*/, PyObject* args) {
 
 bool parse_one_base_db_req(PyObject* tup, BaseScenarioRequest& r) {
     if (!PyTuple_Check(tup)) {
-        PyErr_SetString(PyExc_TypeError, "each base_db_req must be a 6- or 7-tuple");
+        PyErr_SetString(PyExc_TypeError, "each base_db_req must be a 6-, 7-, or 8-tuple");
         return false;
     }
     const Py_ssize_t sz = PyTuple_GET_SIZE(tup);
-    if (sz != 6 && sz != 7) {
-        PyErr_SetString(PyExc_TypeError, "each base_db_req must be a 6- or 7-tuple");
+    if (sz != 6 && sz != 7 && sz != 8) {
+        PyErr_SetString(PyExc_TypeError, "each base_db_req must be a 6-, 7-, or 8-tuple");
         return false;
     }
     PyObject* o0 = PyTuple_GET_ITEM(tup, 0);
@@ -74,8 +76,14 @@ bool parse_one_base_db_req(PyObject* tup, BaseScenarioRequest& r) {
     r.duration_s = PyFloat_AsDouble(PyTuple_GET_ITEM(tup, 3));
     r.extraction_offset_s = PyFloat_AsDouble(PyTuple_GET_ITEM(tup, 4));
     r.subsample_ratio = PyFloat_AsDouble(PyTuple_GET_ITEM(tup, 5));
-    r.past_ego_buffer_size = (sz == 7) ? static_cast<int>(PyLong_AsLongLong(PyTuple_GET_ITEM(tup, 6))) : 0;
-    return !PyErr_Occurred();
+    r.past_ego_buffer_size = (sz >= 7) ? static_cast<int>(PyLong_AsLongLong(PyTuple_GET_ITEM(tup, 6))) : 0;
+    r.load_all_frame_open_loop = (sz >= 8) ? (PyObject_IsTrue(PyTuple_GET_ITEM(tup, 7)) != 0) : false;
+    if (PyErr_Occurred()) return false;
+    if (!(r.subsample_ratio > 0.0) || !std::isfinite(r.subsample_ratio)) {
+        PyErr_SetString(PyExc_ValueError, "base_db_req subsample_ratio must be positive and finite");
+        return false;
+    }
+    return true;
 }
 
 bool parse_gpkgs_and_reqs(
@@ -241,59 +249,92 @@ bool parse_one_scenario_spec(PyObject* d, ScenarioSpec& s) {
     s.am_acomf = get_f64(d, "am_acomf", 1.0);
     s.history_buffer_size = static_cast<int>(get_i64(d, "history_buffer_size", 23));
 
+    auto parse_seq_exact = [](PyObject* obj, Py_ssize_t need, const char* msg) -> PyObject* {
+        PyObject* fast = PySequence_Fast(obj, msg);
+        if (!fast) return nullptr;
+        if (PySequence_Fast_GET_SIZE(fast) < need) {
+            Py_DECREF(fast);
+            PyErr_SetString(PyExc_ValueError, msg);
+            return nullptr;
+        }
+        return fast;
+    };
+
     if (PyObject* pts = PyDict_GetItemString(d, "roadblock_spawn_pts"); pts && PyList_Check(pts)) {
         for (Py_ssize_t k = 0; k < PyList_GET_SIZE(pts); ++k) {
-            PyObject* p = PyList_GET_ITEM(pts, k);
-            s.roadblock_spawn_pts.push_back({PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0)),
-                                             PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1))});
+            PyObject* p = parse_seq_exact(PyList_GET_ITEM(pts, k), 2, "roadblock_spawn_pts item must have >= 2 elements");
+            if (!p) return false;
+            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
+            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
+            Py_DECREF(p);
+            if (PyErr_Occurred()) return false;
+            s.roadblock_spawn_pts.push_back({x, y});
         }
     }
     if (PyObject* ea = PyDict_GetItemString(d, "extra_agents"); ea && PyList_Check(ea)) {
         for (Py_ssize_t k = 0; k < PyList_GET_SIZE(ea); ++k) {
-            PyObject* p = PyList_GET_ITEM(ea, k);
+            PyObject* p = parse_seq_exact(PyList_GET_ITEM(ea, k), 5, "extra_agents item must have >= 5 elements");
+            if (!p) return false;
             ExtraAgentSpec e{};
-            e.x = PyFloat_AsDouble(PyTuple_GetItem(p, 0));
-            e.y = PyFloat_AsDouble(PyTuple_GetItem(p, 1));
-            e.speed = PyFloat_AsDouble(PyTuple_GetItem(p, 2));
-            e.snap = PyObject_IsTrue(PyTuple_GetItem(p, 3)) != 0;
-            e.behavior = static_cast<AgentBehavior>(PyLong_AsLong(PyTuple_GetItem(p, 4)));
+            e.x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
+            e.y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
+            e.speed = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
+            e.snap = PyObject_IsTrue(PySequence_Fast_GET_ITEM(p, 3)) != 0;
+            e.behavior = static_cast<AgentBehavior>(PyLong_AsLong(PySequence_Fast_GET_ITEM(p, 4)));
+            Py_DECREF(p);
+            if (PyErr_Occurred()) return false;
             s.extra_agents.push_back(e);
         }
     }
     if (PyObject* sv = PyDict_GetItemString(d, "stopped_vehicles"); sv && PyList_Check(sv)) {
         for (Py_ssize_t k = 0; k < PyList_GET_SIZE(sv); ++k) {
-            PyObject* p = PyList_GET_ITEM(sv, k);
-            s.stopped_vehicles.push_back({PyFloat_AsDouble(PyTuple_GetItem(p, 0)),
-                                          PyFloat_AsDouble(PyTuple_GetItem(p, 1)),
-                                          PyFloat_AsDouble(PyTuple_GetItem(p, 2))});
+            PyObject* p = parse_seq_exact(PyList_GET_ITEM(sv, k), 3, "stopped_vehicles item must have >= 3 elements");
+            if (!p) return false;
+            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
+            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
+            const double h = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
+            Py_DECREF(p);
+            if (PyErr_Occurred()) return false;
+            s.stopped_vehicles.push_back({x, y, h});
         }
     }
     if (PyObject* sb = PyDict_GetItemString(d, "stopped_buses"); sb && PyList_Check(sb)) {
         for (Py_ssize_t k = 0; k < PyList_GET_SIZE(sb); ++k) {
-            PyObject* p = PyList_GET_ITEM(sb, k);
-            s.stopped_buses.push_back({PyFloat_AsDouble(PyTuple_GetItem(p, 0)),
-                                       PyFloat_AsDouble(PyTuple_GetItem(p, 1)),
-                                       PyFloat_AsDouble(PyTuple_GetItem(p, 2))});
+            PyObject* p = parse_seq_exact(PyList_GET_ITEM(sb, k), 3, "stopped_buses item must have >= 3 elements");
+            if (!p) return false;
+            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
+            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
+            const double h = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
+            Py_DECREF(p);
+            if (PyErr_Occurred()) return false;
+            s.stopped_buses.push_back({x, y, h});
         }
     }
     if (PyObject* peds = PyDict_GetItemString(d, "pedestrians"); peds && PyList_Check(peds)) {
         for (Py_ssize_t k = 0; k < PyList_GET_SIZE(peds); ++k) {
-            PyObject* p = PyList_GET_ITEM(peds, k);
+            PyObject* p = parse_seq_exact(PyList_GET_ITEM(peds, k), 5, "pedestrians item must have >= 5 elements");
+            if (!p) return false;
             PedSpec ps{};
-            ps.x0 = PyFloat_AsDouble(PyTuple_GetItem(p, 0));
-            ps.y0 = PyFloat_AsDouble(PyTuple_GetItem(p, 1));
-            ps.x1 = PyFloat_AsDouble(PyTuple_GetItem(p, 2));
-            ps.y1 = PyFloat_AsDouble(PyTuple_GetItem(p, 3));
-            ps.iter_to_activate = static_cast<int>(PyLong_AsLong(PyTuple_GetItem(p, 4)));
+            ps.x0 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
+            ps.y0 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
+            ps.x1 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
+            ps.y1 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 3));
+            ps.iter_to_activate = static_cast<int>(PyLong_AsLong(PySequence_Fast_GET_ITEM(p, 4)));
+            Py_DECREF(p);
+            if (PyErr_Occurred()) return false;
             s.pedestrians.push_back(ps);
         }
     }
     if (PyObject* cs = PyDict_GetItemString(d, "cones"); cs && PyList_Check(cs)) {
         for (Py_ssize_t k = 0; k < PyList_GET_SIZE(cs); ++k) {
-            PyObject* p = PyList_GET_ITEM(cs, k);
-            s.cones.push_back({PyFloat_AsDouble(PyTuple_GetItem(p, 0)),
-                               PyFloat_AsDouble(PyTuple_GetItem(p, 1)),
-                               PyFloat_AsDouble(PyTuple_GetItem(p, 2))});
+            PyObject* p = parse_seq_exact(PyList_GET_ITEM(cs, k), 3, "cones item must have >= 3 elements");
+            if (!p) return false;
+            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
+            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
+            const double h = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
+            Py_DECREF(p);
+            if (PyErr_Occurred()) return false;
+            s.cones.push_back({x, y, h});
         }
     }
 
@@ -503,6 +544,11 @@ PyObject* py_trace_sim(PyObject* /*self*/, PyObject* args) {
     std::vector<ScenarioSpec> specs;
     if (!parse_scenario_specs(spec_list, specs) || specs.empty()) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "spec_list must be non-empty");
+        return nullptr;
+    }
+    if (specs[0].map_idx < 0 || static_cast<size_t>(specs[0].map_idx) >= gpkgs.size() ||
+        specs[0].base_db_idx < 0 || static_cast<size_t>(specs[0].base_db_idx) >= reqs.size()) {
+        PyErr_SetString(PyExc_IndexError, "trace_sim map_idx or base_db_idx out of range");
         return nullptr;
     }
     SimResult r;
@@ -1304,6 +1350,22 @@ PyObject* py_create_sim_session(PyObject* /*self*/, PyObject* args) {
 // Step interactive session using contiguous NumPy/memoryview arrays (GIL released during C++ step!).
 // Supports 3-arg: (cap, times_us[N], linear[N,8], headings[N])
 //       or 4-arg: (cap, times_us[N], ra_x[N], ra_y[N], headings[N])
+bool is_i64_buf(const Py_buffer& b) noexcept {
+    if (b.itemsize != static_cast<Py_ssize_t>(sizeof(int64_t))) return false;
+    if (!b.format) return false;
+    const char* f = b.format;
+    if (*f == '@' || *f == '=' || *f == '<') ++f;
+    return (*f == 'q' || *f == 'l') && f[1] == '\0';
+}
+
+bool is_f64_buf(const Py_buffer& b) noexcept {
+    if (b.itemsize != static_cast<Py_ssize_t>(sizeof(double))) return false;
+    if (!b.format) return false;
+    const char* f = b.format;
+    if (*f == '@' || *f == '=' || *f == '<') ++f;
+    return (*f == 'd') && f[1] == '\0';
+}
+
 bool parse_traj_buffers(
     PyObject* o_t,
     PyObject* o_a,
@@ -1311,32 +1373,34 @@ bool parse_traj_buffers(
     PyObject* o_c,
     std::vector<PlannedTrajSample>& traj) {
     Py_buffer bt{}, ba{}, bb{}, bc{};
-    if (PyObject_GetBuffer(o_t, &bt, PyBUF_SIMPLE) != 0) return false;
-    if (PyObject_GetBuffer(o_a, &ba, PyBUF_SIMPLE) != 0) {
+    const int flags = PyBUF_FORMAT | PyBUF_C_CONTIGUOUS;
+    if (PyObject_GetBuffer(o_t, &bt, flags) != 0) return false;
+    if (PyObject_GetBuffer(o_a, &ba, flags) != 0) {
         PyBuffer_Release(&bt);
         return false;
     }
-    if (PyObject_GetBuffer(o_b, &bb, PyBUF_SIMPLE) != 0) {
+    if (PyObject_GetBuffer(o_b, &bb, flags) != 0) {
         PyBuffer_Release(&bt); PyBuffer_Release(&ba);
         return false;
     }
     const bool four_arg = (o_c != nullptr);
-    if (four_arg && PyObject_GetBuffer(o_c, &bc, PyBUF_SIMPLE) != 0) {
+    if (four_arg && PyObject_GetBuffer(o_c, &bc, flags) != 0) {
         PyBuffer_Release(&bt); PyBuffer_Release(&ba); PyBuffer_Release(&bb);
         return false;
     }
 
-    const size_t n = static_cast<size_t>(bt.len) / sizeof(int64_t);
-    bool shape_ok = (n >= 2) && (static_cast<size_t>(bt.len) == n * sizeof(int64_t));
+    bool shape_ok = is_i64_buf(bt) && bt.ndim == 1 && bt.shape != nullptr && bt.shape[0] >= 2;
+    const size_t n = shape_ok ? static_cast<size_t>(bt.shape[0]) : 0;
     if (four_arg) {
         shape_ok = shape_ok &&
-                   (static_cast<size_t>(ba.len) == n * sizeof(double)) &&
-                   (static_cast<size_t>(bb.len) == n * sizeof(double)) &&
-                   (static_cast<size_t>(bc.len) == n * sizeof(double));
+                   is_f64_buf(ba) && ba.ndim == 1 && ba.shape != nullptr && static_cast<size_t>(ba.shape[0]) == n &&
+                   is_f64_buf(bb) && bb.ndim == 1 && bb.shape != nullptr && static_cast<size_t>(bb.shape[0]) == n &&
+                   is_f64_buf(bc) && bc.ndim == 1 && bc.shape != nullptr && static_cast<size_t>(bc.shape[0]) == n;
     } else {
         shape_ok = shape_ok &&
-                   (static_cast<size_t>(ba.len) == n * 8 * sizeof(double)) &&
-                   (static_cast<size_t>(bb.len) == n * sizeof(double));
+                   is_f64_buf(ba) && ba.ndim == 2 && ba.shape != nullptr &&
+                   static_cast<size_t>(ba.shape[0]) == n && ba.shape[1] == 8 &&
+                   is_f64_buf(bb) && bb.ndim == 1 && bb.shape != nullptr && static_cast<size_t>(bb.shape[0]) == n;
     }
 
     if (shape_ok) {
@@ -1363,7 +1427,7 @@ bool parse_traj_buffers(
     if (four_arg) PyBuffer_Release(&bc);
 
     if (!shape_ok) {
-        PyErr_SetString(PyExc_ValueError, "invalid contiguous trajectory array shapes for session_step_arrays");
+        PyErr_SetString(PyExc_ValueError, "invalid contiguous int64/float64 trajectory array dtype or shapes");
         return false;
     }
     return true;
@@ -1388,6 +1452,11 @@ PyObject* py_session_step_arrays(PyObject* /*self*/, PyObject* args) {
     still_running = holder->session.step(traj);
     Py_END_ALLOW_THREADS
 
+    if (!still_running && !holder->session.error().empty()) {
+        PyErr_SetString(PyExc_ValueError, holder->session.error().c_str());
+        return nullptr;
+    }
+
     PyObject* py_next_ego = still_running ? ego_state_to_tuple(holder->session.current_ego()) : (Py_INCREF(Py_None), Py_None);
     PyObject* ret = Py_BuildValue(
         "(OnO)",
@@ -1411,6 +1480,8 @@ PyObject* py_session_batch_step_arrays(PyObject* /*self*/, PyObject* args) {
     if (n == 0) return PyList_New(0);
 
     std::vector<SessionHolder*> holders(static_cast<size_t>(n), nullptr);
+    std::unordered_set<SessionHolder*> seen_holders;
+    seen_holders.reserve(static_cast<size_t>(n));
     std::vector<std::vector<PlannedTrajSample>> trajs(static_cast<size_t>(n));
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* tup = PyList_GET_ITEM(items, i);
@@ -1420,6 +1491,10 @@ PyObject* py_session_batch_step_arrays(PyObject* /*self*/, PyObject* args) {
         }
         auto* h = static_cast<SessionHolder*>(PyCapsule_GetPointer(PyTuple_GET_ITEM(tup, 0), kSessionCapsuleName));
         if (!h) return nullptr;
+        if (!seen_holders.insert(h).second) {
+            PyErr_SetString(PyExc_ValueError, "duplicate session capsule in session_batch_step_arrays");
+            return nullptr;
+        }
         holders[static_cast<size_t>(i)] = h;
         PyObject* o_c = (PyTuple_GET_SIZE(tup) == 5) ? PyTuple_GET_ITEM(tup, 4) : nullptr;
         if (!parse_traj_buffers(
@@ -1452,6 +1527,14 @@ PyObject* py_session_batch_step_arrays(PyObject* /*self*/, PyObject* args) {
         for (auto& w : workers) w.join();
     }
     Py_END_ALLOW_THREADS
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        auto* h = holders[static_cast<size_t>(i)];
+        if (running[static_cast<size_t>(i)] == 0 && !h->session.error().empty()) {
+            PyErr_SetString(PyExc_ValueError, h->session.error().c_str());
+            return nullptr;
+        }
+    }
 
     PyObject* out = PyList_New(n);
     if (!out) return nullptr;
@@ -2340,6 +2423,10 @@ PyObject* py_session_step_build_fast(PyObject* /*self*/, PyObject* args) {
     Py_END_ALLOW_THREADS
 
     if (!still_running) {
+        if (!holder->session.error().empty()) {
+            PyErr_SetString(PyExc_ValueError, holder->session.error().c_str());
+            return nullptr;
+        }
         PyObject* ret = Py_BuildValue(
             "(OnLOO)",
             Py_False,
@@ -2392,6 +2479,8 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
         double r2c = 0.0, length = 0.0, width = 0.0, height = 0.0;
     };
     std::vector<BatchStepItem> meta(static_cast<size_t>(n));
+    std::unordered_set<SessionHolder*> seen_holders;
+    seen_holders.reserve(static_cast<size_t>(n));
     std::vector<std::vector<PlannedTrajSample>> trajs(static_cast<size_t>(n));
 
     for (Py_ssize_t i = 0; i < n; ++i) {
@@ -2402,6 +2491,10 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
         }
         auto* h = static_cast<SessionHolder*>(PyCapsule_GetPointer(PyTuple_GET_ITEM(tup, 0), kSessionCapsuleName));
         if (!h) return nullptr;
+        if (!seen_holders.insert(h).second) {
+            PyErr_SetString(PyExc_ValueError, "duplicate session capsule in session_batch_step_build_fast");
+            return nullptr;
+        }
         if (!parse_step_args_tuple(PyTuple_GET_ITEM(tup, 1), trajs[static_cast<size_t>(i)])) return nullptr;
         auto& m = meta[static_cast<size_t>(i)];
         m.holder = h;
@@ -2436,6 +2529,14 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
         for (auto& w : workers) w.join();
     }
     Py_END_ALLOW_THREADS
+
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        const auto& m = meta[static_cast<size_t>(i)];
+        if (running[static_cast<size_t>(i)] == 0 && !m.holder->session.error().empty()) {
+            PyErr_SetString(PyExc_ValueError, m.holder->session.error().c_str());
+            return nullptr;
+        }
+    }
 
     PyObject* out = PyList_New(n);
     if (!out) return nullptr;
@@ -2555,6 +2656,8 @@ bool deserialize_metrics_output(const char* data, size_t len, ScenarioMetricsOut
     mo.n_iters = static_cast<int>(ni);
     uint32_t n_recs = 0;
     if (!read_pod(n_recs)) return false;
+    // Each MetricRecord needs at least 19 bytes (3 str len + has_score + has_score_unit + ns + has_ts)
+    if (static_cast<size_t>(n_recs) > (len - pos) / 19U) return false;
     mo.records.resize(n_recs);
     for (uint32_t r = 0; r < n_recs; ++r) {
         auto& rec = mo.records[r];
@@ -2569,11 +2672,14 @@ bool deserialize_metrics_output(const char* data, size_t len, ScenarioMetricsOut
         if (rec.has_score_unit && !read_str(rec.metric_score_unit)) return false;
         uint32_t ns = 0;
         if (!read_pod(ns)) return false;
+        // Each StatEntry needs at least 11 bytes (2 str len + kind + val_type + >=1 byte value)
+        if (static_cast<size_t>(ns) > (len - pos) / 11U) return false;
         rec.stats.resize(ns);
         for (uint32_t s = 0; s < ns; ++s) {
             auto& se = rec.stats[s];
             uint8_t kd = 0, vt = 0;
             if (!read_str(se.name) || !read_str(se.unit) || !read_pod(kd) || !read_pod(vt)) return false;
+            if (kd > static_cast<uint8_t>(StatKind::RATIO) || vt > static_cast<uint8_t>(StatValType::BOOL)) return false;
             se.kind = static_cast<StatKind>(kd);
             se.val_type = static_cast<StatValType>(vt);
             if (se.val_type == StatValType::FLOAT) {
@@ -2592,9 +2698,9 @@ bool deserialize_metrics_output(const char* data, size_t len, ScenarioMetricsOut
         if (rec.has_ts) {
             uint32_t nt = 0;
             if (!read_str(rec.ts_unit) || !read_pod(nt)) return false;
+            if (static_cast<size_t>(nt) > (len - pos) / (sizeof(int64_t) + sizeof(double))) return false;
             const size_t ts_bytes = static_cast<size_t>(nt) * sizeof(int64_t);
             const size_t val_bytes = static_cast<size_t>(nt) * sizeof(double);
-            if (pos + ts_bytes + val_bytes > len) return false;
             rec.ts_timestamps.resize(nt);
             rec.ts_values.resize(nt);
             if (nt > 0) {
@@ -2605,7 +2711,7 @@ bool deserialize_metrics_output(const char* data, size_t len, ScenarioMetricsOut
             }
         }
     }
-    return true;
+    return pos == len;
 }
 
 // Compute all benchmark metrics for a finished NativeSimSession (GIL released!) and return compact bytes blob.

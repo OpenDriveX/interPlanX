@@ -7,6 +7,7 @@
 
 #ifndef _WIN32
 #include <dlfcn.h>
+#include <sys/stat.h>
 #endif
 
 namespace interplan_fast {
@@ -99,7 +100,17 @@ public:
     sqlite3* db{nullptr};
     const Sqlite3Api& api;
 
-    static std::string make_immutable_uri(const std::string& path) {
+    static bool file_exists(const std::string& p) noexcept {
+#ifndef _WIN32
+        struct stat st{};
+        return ::stat(p.c_str(), &st) == 0;
+#else
+        (void)p;
+        return false;
+#endif
+    }
+
+    static std::string make_ro_uri(const std::string& path, bool immutable) {
         std::string uri = "file:";
         uri.reserve(path.size() + 32);
         for (unsigned char c : path) {
@@ -108,13 +119,14 @@ public:
             else if (c == '#') uri += "%23";
             else uri.push_back(static_cast<char>(c));
         }
-        uri += "?mode=ro&immutable=1";
+        uri += immutable ? "?mode=ro&immutable=1" : "?mode=ro";
         return uri;
     }
 
     explicit SqliteReadConn(const std::string& path) : api(get_sqlite3_api()) {
         if (!api.available) return;
-        const std::string uri = make_immutable_uri(path);
+        const bool has_sidecar = file_exists(path + "-wal") || file_exists(path + "-journal");
+        const std::string uri = make_ro_uri(path, !has_sidecar);
         const int uri_flags = SQLITE_OPEN_READONLY_V | SQLITE_OPEN_URI_V | SQLITE_OPEN_NOMUTEX_V;
         if (api.open_v2(uri.c_str(), &db, uri_flags, nullptr) != SQLITE_OK_V) {
             if (db) { api.close_v2(db); db = nullptr; }

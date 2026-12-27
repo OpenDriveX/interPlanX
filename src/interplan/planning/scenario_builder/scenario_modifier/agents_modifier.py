@@ -164,7 +164,7 @@ class AgentsModifier:
         else:
             self.ego_lane, _ = get_starting_segment(self.ego_state, self.map_api)
         self.dmax = modification["decel_max"] if "decel_max" in modification else 2
-        self.acomf = modification["accel_max"] if "decel_max" in modification else 1
+        self.acomf = modification["accel_max"] if "accel_max" in modification else 1
         self.deleted_agents = []
         self._raw_store_bundle: Any = None
         self._raw_store_tried: bool = False
@@ -349,7 +349,7 @@ class AgentsModifier:
         obj: Any,
     ) -> Optional[Tuple[Tuple[float, float, float, float, float], float, float, float, float]]:
         """Exact analytical OBB + AABB for forward-collinear 2s flat buffer (zero Shapely)."""
-        if not isinstance(obj, Agent):
+        if is_exact_math_mode() or not isinstance(obj, Agent):
             return None
         vel = obj._velocity
         vy = float(vel._y)
@@ -420,11 +420,14 @@ class AgentsModifier:
         self._ext_occ_entries = None
 
     def delete_percentage_of_agents(self, percentage):
+        pct = float(percentage)
+        if not (0.0 <= pct <= 1.0):
+            raise ValueError(f"percentage must be in [0.0, 1.0], got {percentage!r}")
         tracked_agents = self.tracked_objects.get_tracked_objects_of_type(
             TrackedObjectType.VEHICLE
         )
 
-        amount_to_delete = int((1.0 - percentage) * len(tracked_agents))
+        amount_to_delete = int((1.0 - pct) * len(tracked_agents))
         self.deleted_agents = random.sample(tracked_agents, amount_to_delete)
         deleted_ids = {id(obj) for obj in self.deleted_agents}
         # Filter deleted agents
@@ -466,7 +469,7 @@ class AgentsModifier:
         elif density == "l":
             max_distance_between_agents = int(100)
         else:
-            AssertionError("Not a valid value for density")
+            raise AssertionError("Not a valid value for density")
 
         lanes_to_spawn = [lane for lane in self.ego_lane.parent.interior_edges]
 
@@ -757,11 +760,19 @@ class AgentsModifier:
         type: Type_of_Vehicle = Type_of_Vehicle.DEFAULT,
     ) -> None:
         fast_mode = is_fast_enabled()
-        vel = (
-            self.ego_state.dynamic_car_state.rear_axle_velocity_2d
-            if speed
-            else StateVector2D(speed, 0)
-        )
+        if is_exact_math_mode():
+            spd = (
+                float(self.ego_state.dynamic_car_state.rear_axle_velocity_2d.magnitude())
+                if speed is None
+                else float(speed)
+            )
+            vel = StateVector2D(spd * math.cos(location.heading), spd * math.sin(location.heading))
+        else:
+            vel = (
+                self.ego_state.dynamic_car_state.rear_axle_velocity_2d
+                if (speed is None or speed)
+                else StateVector2D(speed, 0)
+            )
         # Prefer to spawn agents who where previously deleted
         if fast_mode:
             if self.deleted_agents:

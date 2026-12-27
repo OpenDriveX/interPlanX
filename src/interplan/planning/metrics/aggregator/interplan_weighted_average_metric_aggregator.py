@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import numpy.typing as npt
 import pandas
 from nuplan._fast.config import is_fast_enabled
 from nuplan.common.utils.s3_utils import is_s3_path
@@ -83,9 +83,7 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
     def _group_scenario_type_metric(
         self, scenario_metric_columns: metric_aggregator_dict_column
     ) -> metric_aggregator_dict_column:
-        """Fast scenario-type metric grouping preserving exact numpy-sum mean semantics."""
-        if not is_fast_enabled():
-            return super()._group_scenario_type_metric(scenario_metric_columns=scenario_metric_columns)
+        """Group scenario-type metrics consistently across fast/slow modes, tracking valid counts and filtering NaN."""
         by_type: Dict[str, Dict[str, List[Any]]] = {}
         for columns in scenario_metric_columns.values():
             stype = columns['scenario_type']
@@ -99,6 +97,7 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
 
         total_scenarios = len(scenario_metric_columns)
         result: metric_aggregator_dict_column = {}
+        valid_counts: Dict[Tuple[str, str], int] = {}
         for stype, cols in by_type.items():
             out_row: Dict[str, Any] = {}
             for key, values in cols.items():
@@ -111,16 +110,23 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
                 elif key == 'num_scenarios':
                     out_row[key] = len(values)
                 else:
-                    avail = [v for v in values if v is not None]
+                    avail = [
+                        v
+                        for v in values
+                        if v is not None and not (isinstance(v, float) and math.isnan(v))
+                    ]
                     if not avail:
                         out_row[key] = None
+                        valid_counts[(stype, key)] = 0
                     else:
+                        valid_counts[(stype, key)] = len(avail)
                         total_v = float(np.sum(np.asarray(avail, dtype=np.float64)))
                         if key == 'score':
-                            out_row[key] = total_v / len(values) if total_scenarios else 0.0
+                            out_row[key] = total_v / len(avail) if total_scenarios else 0.0
                         else:
                             out_row[key] = total_v
             result[stype] = out_row
+        self._last_type_valid_counts = (id(result), valid_counts)
         return result
 
     def _group_final_score_metric(
@@ -141,10 +147,12 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
 
         final_score_metric_columns: metric_aggregator_dict_column = defaultdict(lambda: defaultdict())
         total_scenarios = sum(final_score_dicts['final_score']['num_scenarios'])
-        # To get weighted_total_scenarios
-        scenario_weights = [self.scenario_type_weights[key] for key in final_score_dicts["final_score"]["scenario_type"]]
+        scenario_types = final_score_dicts['final_score']['scenario_type']
         scenario_numbers = final_score_dicts['final_score']['num_scenarios']
-        weighted_total_scenarios = sum([x * y for x, y in zip(scenario_numbers, scenario_weights)])
+        last_vc = getattr(self, "_last_type_valid_counts", None)
+        valid_counts: Optional[Dict[Tuple[str, str], int]] = (
+            last_vc[1] if (last_vc is not None and last_vc[0] == id(scenario_type_metric_columns)) else None
+        )
 
         # Column get only first index value
         common_columns = ['planner_name', 'aggregator_type']
@@ -159,24 +167,39 @@ class InterplanWeightedAverageMetricAggregator(WeightedAverageMetricAggregator):
                 elif key == 'num_scenarios':
                     final_score_metric_columns[final_score_column_name][key] = total_scenarios
                 else:
-                    available_values: List[float] = []
                     if key == 'score':
-                        for value, num_scenario in zip(values, columns['num_scenarios']):
-                            if value is not None:
-                                available_values.append(value * num_scenario * self.scenario_type_weights[columns["scenario_type"][0]])
+                        weighted_sum = 0.0
+                        weighted_den = 0.0
+                        any_valid = False
+                        for stype, value, num_scenario in zip(scenario_types, values, scenario_numbers):
+                            if value is None or (isinstance(value, float) and math.isnan(value)):
+                                continue
+                            w = float(self.scenario_type_weights.get(stype, 1))
+                            n_eff = (
+                                valid_counts.get((stype, key), num_scenario)
+                                if valid_counts is not None
+                                else num_scenario
+                            )
+                            weighted_sum += float(value) * float(n_eff) * w
+                            weighted_den += float(n_eff) * w
+                            any_valid = True
+                        total_values = (weighted_sum / weighted_den) if (any_valid and weighted_den > 0.0) else None
                     else:
-                        available_values = [value for value in values if value is not None]
-
-                    if not available_values:
-                        total_values = None
-                    else:
-                        available_value_array: npt.NDArray[np.float64] = np.asarray(available_values)
-                        if key == "score":
-                            total_values = np.sum(available_value_array) / weighted_total_scenarios
-                        elif len(available_value_array) != total_scenarios:
-                            total_values = np.sum(available_value_array) / sum([x for x, v in zip(scenario_numbers, values) if v is not None])
-                        else:
-                            total_values = np.sum(available_value_array) / total_scenarios
+                        val_sum = 0.0
+                        den_cnt = 0
+                        any_valid = False
+                        for stype, value, num_scenario in zip(scenario_types, values, scenario_numbers):
+                            if value is None or (isinstance(value, float) and math.isnan(value)):
+                                continue
+                            val_sum += float(value)
+                            n_eff = (
+                                valid_counts.get((stype, key), num_scenario)
+                                if valid_counts is not None
+                                else num_scenario
+                            )
+                            den_cnt += int(n_eff)
+                            any_valid = True
+                        total_values = (val_sum / float(den_cnt)) if (any_valid and den_cnt > 0) else None
 
                     final_score_metric_columns[final_score_column_name][key] = total_values
         return final_score_metric_columns

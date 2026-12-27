@@ -180,6 +180,7 @@ void load_db_group(
         out.log_file = req.log_file;
         out.initial_lidar_token = req.initial_lidar_token;
         out.initial_timestamp_us = req.initial_lidar_timestamp;
+        if (!(req.subsample_ratio > 0.0) || !std::isfinite(req.subsample_ratio)) continue;
         const int skip_rows = std::max(1, static_cast<int>(std::llround(1.0 / req.subsample_ratio)));
         out.database_interval = 0.05 * static_cast<double>(skip_rows);
 
@@ -225,6 +226,8 @@ void load_db_group(
         const int64_t end_ts = start_ts + static_cast<int64_t>(req.duration_s * 1e6);
 
         std::vector<uint8_t> first_tok_bytes;
+        std::vector<std::vector<uint8_t>> all_frame_tok_bytes;
+        if (req.load_all_frame_open_loop) all_frame_tok_bytes.reserve(320);
         st_timeline.reset();
         conn.api.bind_blob(st_timeline.stmt, 1, lidar_tok.data(), static_cast<int>(lidar_tok.size()), nullptr);
         conn.api.bind_int64(st_timeline.stmt, 2, start_ts);
@@ -237,6 +240,7 @@ void load_db_group(
                 if (tb && nb > 0) {
                     const size_t fidx = out.lidar_tokens.size();
                     if (fidx == 0) first_tok_bytes.assign(tb, tb + nb);
+                    if (req.load_all_frame_open_loop) all_frame_tok_bytes.emplace_back(tb, tb + nb);
                     tl_targets[make_blob16_key(tb, nb)].emplace_back(ri, fidx);
                     out.lidar_tokens.push_back(bytes_to_hex(tb, nb));
                     const int64_t ts = st_timeline.col_i64(1);
@@ -288,6 +292,47 @@ void load_db_group(
             obj.vx = st_boxes.col_f64(9);
             obj.vy = st_boxes.col_f64(10);
             out.frame0_objects.push_back(std::move(obj));
+        }
+
+        // 4a. Optional per-frame non-vehicle open-loop DB objects for unmodified scenarios
+        if (req.load_all_frame_open_loop) {
+            out.frame_open_loop_objects.resize(n_frames);
+            for (const auto& o : out.frame0_objects) {
+                if (o.type != ObjType::VEHICLE) out.frame_open_loop_objects[0].push_back(o);
+            }
+            for (size_t fidx = 1; fidx < n_frames && fidx < all_frame_tok_bytes.size(); ++fidx) {
+                st_boxes.reset();
+                const auto& ftok = all_frame_tok_bytes[fidx];
+                conn.api.bind_blob(st_boxes.stmt, 1, ftok.data(), static_cast<int>(ftok.size()), nullptr);
+                auto& dst_ol = out.frame_open_loop_objects[fidx];
+                while (st_boxes.step_row()) {
+                    const std::string cat = st_boxes.col_str(0);
+                    const ObjType otype = category_to_obj_type(cat);
+                    if (otype == ObjType::VEHICLE) continue;
+                    int nb0 = 0, nb1 = 0;
+                    const uint8_t* b0 = st_boxes.col_blob(1, nb0);
+                    const uint8_t* b1 = st_boxes.col_blob(2, nb1);
+                    if (!b0 || !b1 || nb0 <= 0 || nb1 <= 0) continue;
+                    DbTrackedObj obj{};
+                    obj.category_name = cat;
+                    obj.type = otype;
+                    obj.token_hex = bytes_to_hex(b0, nb0);
+                    obj.track_token_hex = bytes_to_hex(b1, nb1);
+                    auto [it_tid, inserted] = tid_map.emplace(obj.track_token_hex, next_tid);
+                    if (inserted) ++next_tid;
+                    obj.track_id = it_tid->second;
+                    obj.timestamp_us = out.timestamps_us[fidx];
+                    obj.x = st_boxes.col_f64(3);
+                    obj.y = st_boxes.col_f64(4);
+                    obj.yaw = st_boxes.col_f64(5);
+                    obj.width = st_boxes.col_f64(6);
+                    obj.length = st_boxes.col_f64(7);
+                    obj.height = st_boxes.col_f64(8);
+                    obj.vx = st_boxes.col_f64(9);
+                    obj.vy = st_boxes.col_f64(10);
+                    dst_ol.push_back(std::move(obj));
+                }
+            }
         }
 
         // 4b. Optional past ego trajectory before frame 0 (exact match to NuPlanScenario.get_ego_past_trajectory)
@@ -462,11 +507,13 @@ struct DbCacheKey {
     uint64_t off_bits{0};
     uint64_t sub_bits{0};
     int past_buf{0};
+    bool load_all_ol{false};
 
     bool operator==(const DbCacheKey& o) const noexcept {
         return ino == o.ino && size == o.size && mtime_ns == o.mtime_ns &&
                ts == o.ts && dur_bits == o.dur_bits && off_bits == o.off_bits &&
                sub_bits == o.sub_bits && past_buf == o.past_buf &&
+               load_all_ol == o.load_all_ol &&
                log_file == o.log_file && tok == o.tok;
     }
 };
@@ -486,6 +533,7 @@ struct DbCacheKeyHash {
         mix(k.off_bits);
         mix(k.sub_bits);
         mix(static_cast<uint64_t>(k.past_buf));
+        mix(static_cast<uint64_t>(k.load_all_ol ? 1U : 0U));
         return h;
     }
 };
@@ -522,6 +570,7 @@ inline bool make_db_cache_key(const BaseScenarioRequest& r, DbCacheKey& out) {
     out.off_bits = f64_bits(r.extraction_offset_s);
     out.sub_bits = f64_bits(r.subsample_ratio);
     out.past_buf = r.past_ego_buffer_size;
+    out.load_all_ol = r.load_all_frame_open_loop;
     return true;
 }
 

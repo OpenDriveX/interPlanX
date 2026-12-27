@@ -47,11 +47,16 @@ def _constant_velocity_endpoints(agent: Agent, seconds: float = 3.0) -> Tuple[fl
     vel = agent._velocity
     vx = float(vel._x)
     vy = float(vel._y)
-    # Upstream: rotate_angle(StateSE2(vx, vy, heading), -heading)
-    # nuplan's rotate_angle computes [vx, vy] @ [[cos(-h), -sin(-h)], [sin(-h), cos(-h)]]
-    # = [cos(h)*vx - sin(h)*vy, sin(h)*vx + cos(h)*vy]
-    rvx = cos_h * vx - sin_h * vy
-    rvy = sin_h * vx + cos_h * vy
+    if is_exact_math_mode():
+        # math_exact (NEW-1): Agent.velocity is already in global frame; do not double-rotate by +heading
+        rvx = vx
+        rvy = vy
+    else:
+        # Upstream algo_exact: rotate_angle(StateSE2(vx, vy, heading), -heading)
+        # nuplan's rotate_angle computes [vx, vy] @ [[cos(-h), -sin(-h)], [sin(-h), cos(-h)]]
+        # = [cos(h)*vx - sin(h)*vy, sin(h)*vx + cos(h)*vy]
+        rvx = cos_h * vx - sin_h * vy
+        rvy = sin_h * vx + cos_h * vy
 
     # Match np.arange(0, seconds + 0.1, 0.1)[-1]
     if seconds == 3.0:
@@ -100,6 +105,7 @@ def get_agent_constant_velocity_vertices(agent: Agent, seconds: float = 3.0) -> 
 
 
 def get_agent_constant_velocity_path(agent: Agent, seconds: float = 3) -> List[ProgressStateSE2]:
+    exact_mode = is_exact_math_mode()
     if not is_fast_enabled():
         back_center_agent_point = StateSE2(
             agent.center.x + agent.box.half_length * math.cos(agent.center.heading + math.pi),
@@ -107,13 +113,19 @@ def get_agent_constant_velocity_path(agent: Agent, seconds: float = 3) -> List[P
             agent.center.heading,
         )
         path = [StateSE2(*back_center_agent_point), StateSE2(*agent.center)]
-        rotated_velocity = rotate_angle(
-            StateSE2(agent.velocity.x, agent.velocity.y, agent.center.heading), -agent.center.heading
-        )
+        if exact_mode:
+            rvx = float(agent.velocity.x)
+            rvy = float(agent.velocity.y)
+        else:
+            rotated_velocity = rotate_angle(
+                StateSE2(agent.velocity.x, agent.velocity.y, agent.center.heading), -agent.center.heading
+            )
+            rvx = rotated_velocity.x
+            rvy = rotated_velocity.y
         for i in np.arange(0, seconds + 0.1, 0.1):
             new_agent_center = StateSE2(
-                agent.center.x + i * rotated_velocity.x,
-                agent.center.y + i * rotated_velocity.y,
+                agent.center.x + i * rvx,
+                agent.center.y + i * rvy,
                 agent.center.heading,
             )
             front_center_agent_point = StateSE2(
@@ -143,11 +155,15 @@ def get_agent_constant_velocity_path(agent: Agent, seconds: float = 3) -> List[P
     vel = agent._velocity
     vx = float(vel._x)
     vy = float(vel._y)
-    # Match upstream rotate_angle(StateSE2(vx, vy, h), -h)
-    cos_mh = math.cos(-h)
-    sin_mh = math.sin(-h)
-    rvx = vx * cos_mh + vy * sin_mh
-    rvy = vx * (-sin_mh) + vy * cos_mh
+    if exact_mode:
+        rvx = vx
+        rvy = vy
+    else:
+        # Match upstream rotate_angle(StateSE2(vx, vy, h), -h)
+        cos_mh = math.cos(-h)
+        sin_mh = math.sin(-h)
+        rvx = vx * cos_mh + vy * sin_mh
+        rvy = vx * (-sin_mh) + vy * cos_mh
 
     times = np.arange(0, seconds + 0.1, 0.1)
     n_t = len(times)
@@ -160,7 +176,7 @@ def get_agent_constant_velocity_path(agent: Agent, seconds: float = 3) -> List[P
     xs[2:] = (cx + times * rvx) + hl_cos_h
     ys[2:] = (cy + times * rvy) + hl_sin_h
 
-    if is_exact_math_mode():
+    if exact_mode:
         se2_path = [StateSE2(float(x), float(y), h) for x, y in zip(xs.tolist(), ys.tolist())]
         return convert_se2_path_to_progress_path(se2_path)
 
@@ -178,7 +194,7 @@ def get_agent_constant_velocity_path(agent: Agent, seconds: float = 3) -> List[P
 
 def get_agent_constant_velocity_flat_buffer(agent: Agent, seconds: float = 2.0) -> Polygon:
     """Fast flat-capped buffer of the agent's constant-velocity polyline (used by ``AgentsModifier``)."""
-    if is_fast_enabled():
+    if is_fast_enabled() and not is_exact_math_mode():
         vel = agent._velocity
         vy = float(vel._y)
         vx = float(vel._x)
@@ -220,7 +236,7 @@ def get_agent_constant_velocity_geometry(agent: Agent, seconds: float = 3.0) -> 
     Returns the agent's expanded path (constant velocity, going straight) as a Polygon.
     :return: A polygon representing the agent's path.
     """
-    if is_fast_enabled():
+    if is_fast_enabled() and not is_exact_math_mode():
         vel = agent._velocity
         vy = float(vel._y)
         vx = float(vel._x)

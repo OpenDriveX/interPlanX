@@ -61,7 +61,7 @@ struct AABB {
     }
 
     bool overlaps(const AABB& o) const noexcept {
-        return !(x1 < o.x0 || x0 > o.x1 || y1 < o.y0 || y0 > o.y1);
+        return (x1 >= o.x0 && x0 <= o.x1 && y1 >= o.y0 && y0 <= o.y1);
     }
 
     bool contains(double x, double y) const noexcept {
@@ -282,11 +282,10 @@ inline bool obb_intersects(const OBB& a, const OBB& b) noexcept {
     const double r10 = std::abs(ax1 * bx0 + ay1 * by0);
     const double r11 = std::abs(ax1 * bx1 + ay1 * by1);
 
-    if (std::abs(dx * ax0 + dy * ay0) > a.hl + b.hl * r00 + b.hw * r01) return false;
-    if (std::abs(dx * ax1 + dy * ay1) > a.hw + b.hl * r10 + b.hw * r11) return false;
-    if (std::abs(dx * bx0 + dy * by0) > b.hl + a.hl * r00 + a.hw * r10) return false;
-    if (std::abs(dx * bx1 + dy * by1) > b.hw + a.hl * r01 + a.hw * r11) return false;
-    return true;
+    return (std::abs(dx * ax0 + dy * ay0) <= a.hl + b.hl * r00 + b.hw * r01) &&
+           (std::abs(dx * ax1 + dy * ay1) <= a.hw + b.hl * r10 + b.hw * r11) &&
+           (std::abs(dx * bx0 + dy * by0) <= b.hl + a.hl * r00 + a.hw * r10) &&
+           (std::abs(dx * bx1 + dy * by1) <= b.hw + a.hl * r01 + a.hw * r11);
 }
 
 inline double obb_distance(const OBB& a, const OBB& b) noexcept {
@@ -370,7 +369,11 @@ struct Polygon2D {
         const size_t n = exterior.size();
         bool inside = false;
         for (const auto& ch : ext_chunks) {
-            if (py < ch.aabb.y0 - 1e-11 || py > ch.aabb.y1 + 1e-11 || ch.aabb.x1 + 1e-11 < px) continue;
+            const double x_scale = std::max(std::abs(ch.aabb.x0), std::abs(ch.aabb.x1));
+            const double y_scale = std::max(std::abs(ch.aabb.y0), std::abs(ch.aabb.y1));
+            const double x_tol = std::max(1e-11, 1e-11 * x_scale);
+            const double y_tol = std::max(1e-11, 1e-11 * y_scale);
+            if (py < ch.aabb.y0 - y_tol || py > ch.aabb.y1 + y_tol || ch.aabb.x1 + x_tol < px) continue;
             for (uint32_t i = ch.b; i < ch.e; ++i) {
                 const uint32_t j = (i == 0) ? static_cast<uint32_t>(n - 1) : (i - 1);
                 const double xi = exterior[i].x, yi = exterior[i].y;
@@ -390,11 +393,34 @@ struct Polygon2D {
         return inside;
     }
 
+    static bool point_strictly_in_ring(const std::vector<Vec2>& ring, double px, double py) noexcept {
+        const size_t n = ring.size();
+        if (n < 3) return false;
+        bool inside = false;
+        for (size_t i = 0, j = n - 1; i < n; j = i++) {
+            const double xi = ring[i].x, yi = ring[i].y;
+            const double xj = ring[j].x, yj = ring[j].y;
+            const double minx = (xi < xj) ? xi : xj;
+            const double maxx = (xi > xj) ? xi : xj;
+            const double miny = (yi < yj) ? yi : yj;
+            const double maxy = (yi > yj) ? yi : yj;
+            if (px >= minx - 1e-11 && px <= maxx + 1e-11 && py >= miny - 1e-11 && py <= maxy + 1e-11) {
+                if (point_seg_dist_sq(px, py, xi, yi, xj, yj) <= 1e-24) return false;
+            }
+            const bool intersect = ((yi > py) != (yj > py)) &&
+                                   (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+            if (intersect) inside = !inside;
+        }
+        return inside;
+    }
+
     bool contains(double px, double py) const noexcept {
-        if (!aabb.contains(px, py)) return false;
+        if (px < aabb.x0 - 1e-11 || px > aabb.x1 + 1e-11 || py < aabb.y0 - 1e-11 || py > aabb.y1 + 1e-11) {
+            return false;
+        }
         if (!point_in_exterior(px, py)) return false;
         for (const auto& h : holes) {
-            if (point_in_ring(h, px, py)) return false;
+            if (point_strictly_in_ring(h, px, py)) return false;
         }
         return true;
     }
@@ -621,6 +647,16 @@ struct Polygon2D {
                 if (seg_intersects_seg(pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y,
                                        exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y)) {
                     return true;
+                }
+            }
+            for (const auto& h : holes) {
+                const size_t hn = h.size();
+                if (hn < 2) continue;
+                for (size_t i = 0, j = hn - 1; i < hn; j = i++) {
+                    if (seg_intersects_seg(pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y,
+                                           h[j].x, h[j].y, h[i].x, h[i].y)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -890,6 +926,13 @@ inline bool corridor_pts_intersects_obb(
     const std::vector<Vec2>& pts, double half_w, bool square_caps, const OBB& target) noexcept {
     const size_t n = pts.size();
     if (n < 2) return false;
+    size_t last_valid_i = n;
+    for (size_t k = n - 1; k-- > 0;) {
+        if (std::hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y) > 1e-12) {
+            last_valid_i = k;
+            break;
+        }
+    }
     const double pad = square_caps ? (half_w * 1.4142135623730951 + 1e-9) : (half_w + 1e-9);
     const double tx0 = target.aabb.x0 - pad;
     const double tx1 = target.aabb.x1 + pad;
@@ -909,8 +952,8 @@ inline bool corridor_pts_intersects_obb(
         const double uy = dy * inv_l;
         if (!((x0 < tx0 && x1 < tx0) || (x0 > tx1 && x1 > tx1) ||
               (y0 < ty0 && y1 < ty0) || (y0 > ty1 && y1 > ty1))) {
-            const double ext_start = (square_caps && i == 0) ? half_w : 0.0;
-            const double ext_end = (square_caps && i + 2 == n) ? half_w : 0.0;
+            const double ext_start = (square_caps && !has_prev) ? half_w : 0.0;
+            const double ext_end = (square_caps && i == last_valid_i) ? half_w : 0.0;
             const double full_len = seg_len + ext_start + ext_end;
             const double shift = 0.5 * (ext_end - ext_start);
             const double mcx = 0.5 * (x0 + x1) + shift * ux;
@@ -941,6 +984,13 @@ inline bool corridor_pts_intersects_poly(
     const std::vector<Vec2>& pts, double half_w, bool square_caps, const Polygon2D& target) noexcept {
     const size_t n = pts.size();
     if (n < 2) return false;
+    size_t last_valid_i = n;
+    for (size_t k = n - 1; k-- > 0;) {
+        if (std::hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y) > 1e-12) {
+            last_valid_i = k;
+            break;
+        }
+    }
     const double pad = square_caps ? (half_w * 1.4142135623730951 + 1e-9) : (half_w + 1e-9);
     const double tx0 = target.aabb.x0 - pad;
     const double tx1 = target.aabb.x1 + pad;
@@ -960,8 +1010,8 @@ inline bool corridor_pts_intersects_poly(
         const double uy = dy * inv_l;
         if (!((x0 < tx0 && x1 < tx0) || (x0 > tx1 && x1 > tx1) ||
               (y0 < ty0 && y1 < ty0) || (y0 > ty1 && y1 > ty1))) {
-            const double ext_start = (square_caps && i == 0) ? half_w : 0.0;
-            const double ext_end = (square_caps && i + 2 == n) ? half_w : 0.0;
+            const double ext_start = (square_caps && !has_prev) ? half_w : 0.0;
+            const double ext_end = (square_caps && i == last_valid_i) ? half_w : 0.0;
             const double full_len = seg_len + ext_start + ext_end;
             const double shift = 0.5 * (ext_end - ext_start);
             const double mcx = 0.5 * (x0 + x1) + shift * ux;
@@ -1126,6 +1176,13 @@ struct FlatCorridor {
         }
         const size_t n = pts.size();
         if (n >= 2) {
+            size_t last_valid_end = 0;
+            for (size_t k = n - 1; k > 0; --k) {
+                if (std::hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y) > 1e-12) {
+                    last_valid_end = k;
+                    break;
+                }
+            }
             seg_obbs.reserve(n - 1);
             Chunk cur{};
             cur.sb = 0; cur.jb = 0;
@@ -1147,7 +1204,7 @@ struct FlatCorridor {
                 double inv_l = 1.0 / seg_len;
                 double ux = dx * inv_l;
                 double uy = dy * inv_l;
-                // Greedily merge consecutive vertices staying within 0.01 mm of the ray (p0, u)
+                // Greedily merge consecutive vertices only while ALL intermediates stay <= kChordTol of new chord
                 while (j + 1 < n) {
                     const double step_x = pts[j + 1].x - pts[j].x;
                     const double step_y = pts[j + 1].y - pts[j].y;
@@ -1156,16 +1213,18 @@ struct FlatCorridor {
                     const double ny = pts[j + 1].y - p0.y;
                     const double perp = std::abs(nx * uy - ny * ux);
                     if (perp > kChordTol) break;
-                    // Also check all intermediate vertices stay within kChordTol of new chord (p0 -> pts[j+1])
                     const double nlen = std::hypot(nx, ny);
                     if (nlen <= 1e-12) break;
                     const double nux = nx / nlen;
                     const double nuy = ny / nlen;
-                    // For a monotonic polyline whose vertices stayed within kChordTol of (ux, uy),
-                    // if angle shift * max_dist <= kChordTol then all intermediates stay within 2*kChordTol;
-                    // enforce strict check on previous endpoint pts[j]!
-                    const double prev_perp = std::abs((pts[j].x - p0.x) * nuy - (pts[j].y - p0.y) * nux);
-                    if (prev_perp > kChordTol) break;
+                    bool all_ok = true;
+                    for (size_t m = i + 1; m <= j; ++m) {
+                        if (std::abs((pts[m].x - p0.x) * nuy - (pts[m].y - p0.y) * nux) > kChordTol) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if (!all_ok) break;
                     ++j;
                     dx = nx;
                     dy = ny;
@@ -1173,8 +1232,8 @@ struct FlatCorridor {
                     ux = nux;
                     uy = nuy;
                 }
-                const double ext_start = (square_caps && i == 0) ? hw : 0.0;
-                const double ext_end = (square_caps && j + 1 == n) ? hw : 0.0;
+                const double ext_start = (square_caps && !has_prev) ? hw : 0.0;
+                const double ext_end = (square_caps && j >= last_valid_end) ? hw : 0.0;
                 const double full_len = seg_len + ext_start + ext_end;
                 const double shift = 0.5 * (ext_end - ext_start);
                 const double mcx = 0.5 * (p0.x + pts[j].x) + shift * ux;
@@ -1208,6 +1267,13 @@ struct FlatCorridor {
                     in_chunk = 0;
                 }
                 i = j;
+            }
+            if (!has_prev && square_caps) {
+                OBB sq = OBB::make_dir(pts[0].x, pts[0].y, 1.0, 0.0, 2.0 * hw, 2.0 * hw);
+                cur.aabb.expand(sq.aabb);
+                aabb.expand(sq.aabb);
+                seg_obbs.push_back(sq);
+                ++in_chunk;
             }
             if (in_chunk > 0) {
                 cur.se = static_cast<uint32_t>(seg_obbs.size());
@@ -1533,7 +1599,14 @@ struct IndexedPathCorridor {
                 if (nlen <= 1e-12) break;
                 const double nux = nx / nlen;
                 const double nuy = ny / nlen;
-                if (std::abs((pts[j].x - p0.x) * nuy - (pts[j].y - p0.y) * nux) > kChordTol) break;
+                bool all_ok = true;
+                for (size_t m = i + 1; m <= j; ++m) {
+                    if (std::abs((pts[m].x - p0.x) * nuy - (pts[m].y - p0.y) * nux) > kChordTol) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (!all_ok) break;
                 ++j;
                 dx = nx;
                 dy = ny;
@@ -2013,26 +2086,36 @@ struct IndexedPathCorridor {
         }
 
         // Start segment [ps, seg_pt1[m0]] with square cap at start_p
-        sv.start_obb = make_cap_obb(ps, seg_pt1[m0], true, false, sv.has_start);
+        Vec2 sa = ps, sb = seg_pt1[m0];
+        Vec2 ea = seg_pt0[m1], eb = pe;
+        sv.start_obb = make_cap_obb(sa, sb, true, false, sv.has_start);
         // End segment [seg_pt0[m1], pe] with square cap at end_p
-        sv.end_obb = make_cap_obb(seg_pt0[m1], pe, false, true, sv.has_end);
+        sv.end_obb = make_cap_obb(ea, eb, false, true, sv.has_end);
         sv.mid_b = static_cast<uint32_t>(m0 + 1);
         sv.mid_e = static_cast<uint32_t>(m1);
 
         // Handle rare degenerate start or end segment (zero length when ps==seg_pt1[m0] or pe==seg_pt0[m1])
         if (!sv.has_start && sv.mid_b < sv.mid_e) {
             const uint32_t k = sv.mid_b++;
-            sv.start_obb = make_cap_obb(seg_pt0[k], seg_pt1[k], true, false, sv.has_start);
+            sa = seg_pt0[k];
+            sb = seg_pt1[k];
+            sv.start_obb = make_cap_obb(sa, sb, true, false, sv.has_start);
         }
         if (!sv.has_end && sv.mid_b < sv.mid_e) {
             const uint32_t k = --sv.mid_e;
-            sv.end_obb = make_cap_obb(seg_pt0[k], seg_pt1[k], false, true, sv.has_end);
+            ea = seg_pt0[k];
+            eb = seg_pt1[k];
+            sv.end_obb = make_cap_obb(ea, eb, false, true, sv.has_end);
         }
         if (!sv.has_start && sv.has_end) {
-            // Re-cap end_obb on both ends
-            sv.end_obb = make_cap_obb(seg_pt0[m1], pe, true, true, sv.has_end);
+            // Re-cap the actual end segment on both ends
+            sv.end_obb = make_cap_obb(ea, eb, true, true, sv.has_end);
         } else if (sv.has_start && !sv.has_end) {
-            sv.start_obb = make_cap_obb(ps, seg_pt1[m0], true, true, sv.has_start);
+            // Re-cap the actual start segment (including promoted mid segment!) on both ends
+            sv.start_obb = make_cap_obb(sa, sb, true, true, sv.has_start);
+        } else if (!sv.has_start && !sv.has_end && sv.mid_b == sv.mid_e) {
+            sv.has_start = true;
+            sv.start_obb = OBB::make_dir(ps.x, ps.y, 1.0, 0.0, 2.0 * half_w, 2.0 * half_w);
         }
 
         if (sv.has_start) sv.aabb.expand(sv.start_obb.aabb);
@@ -2040,7 +2123,7 @@ struct IndexedPathCorridor {
 
         // Join wedges connecting start_obb -> mid (or end_obb) and mid -> end_obb
         if (sv.has_start) {
-            const Vec2 jp = (sv.mid_b < sv.mid_e) ? seg_pt0[sv.mid_b] : seg_pt0[m1];
+            const Vec2 jp = (sv.mid_b < sv.mid_e) ? seg_pt0[sv.mid_b] : ea;
             const double nx = (sv.mid_b < sv.mid_e) ? seg_obbs[sv.mid_b].cos_h : (sv.has_end ? sv.end_obb.cos_h : sv.start_obb.cos_h);
             const double ny = (sv.mid_b < sv.mid_e) ? seg_obbs[sv.mid_b].sin_h : (sv.has_end ? sv.end_obb.sin_h : sv.start_obb.sin_h);
             if (sv.mid_b < sv.mid_e || sv.has_end) {

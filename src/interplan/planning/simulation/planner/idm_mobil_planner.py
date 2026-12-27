@@ -455,7 +455,9 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     self._step_prev_by_token = prev_map
                 prev_agent = prev_map.get(follower_state._metadata.track_token, follower_state)
                 return float(prev_agent._velocity.magnitude()), self._step_prev_ego_time_s
-        prev_st = follower_state.previous_state
+        prev_st = getattr(follower_state, "previous_state", None)
+        if prev_st is None:
+            return float(follower_state.velocity.magnitude()), float(self._step_prev_ego_time_s)
         return float(prev_st.velocity.magnitude()), float(prev_st.time_point.time_s)
 
     def _fast_construct_occupancy_map(
@@ -544,7 +546,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         if fast_mode is None:
             fast_mode = is_fast_enabled()
 
-        ego_tp = ego_state.time_point if fast_mode else TimePoint(ego_state.time_us)
+        ego_ts_us = int(ego_state.time_us)
         prev_ego_tp = previous_ego_state.time_point if fast_mode else TimePoint(previous_ego_state.time_us)
         _VEH = TrackedObjectType.VEHICLE
         _PED = TrackedObjectType.PEDESTRIAN
@@ -585,7 +587,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                         md,
                         "__dict__",
                         {
-                            "timestamp_us": ego_tp,
+                            "timestamp_us": ego_ts_us,
                             "token": prev_md.token,
                             "track_id": prev_md.track_id,
                             "track_token": prev_md.track_token,
@@ -609,7 +611,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     continue
 
                 metadata = _Meta.from_scene_object_metadata(
-                    previous_state.metadata, timestamp=ego_tp
+                    previous_state.metadata, timestamp=ego_ts_us
                 )
                 past_trajectory = _PT(
                     1,
@@ -635,7 +637,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 previous_state = current_state
 
             metadata = ModifiedSceneObjectMetadata.from_scene_object_metadata(
-                previous_state.metadata, timestamp=ego_tp
+                previous_state.metadata, timestamp=ego_ts_us
             )
             past_trajectory = PredictedTrajectory(
                 1,
@@ -671,6 +673,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             discrete_path.extend(edge.baseline_path.discrete_path)
         self._ego_discrete_path = discrete_path
         self._ego_path_by_mode.clear()
+        self._red_hits_cache.clear()
         self._ego_path = create_path_from_se2(discrete_path)
         self._ego_path_by_mode[self._mode_key()] = self._ego_path
         self._ego_path_linestring = path_to_linestring(discrete_path)
@@ -735,12 +738,16 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 desired_p_state.x - start_manouver_point.x,
             )
         )
+        sm_prog = max(
+            0.0,
+            current_ego_state.dynamic_car_state.center_velocity_2d.x
+            * threshold_to_change,
+        )
         start_manouver_p_state = ProgressStateSE2(
             start_manouver_point.x,
             start_manouver_point.y,
             SM_DPS_angle,
-            current_ego_state.dynamic_car_state.center_velocity_2d.x
-            * threshold_to_change,
+            sm_prog,
         )
         # Change desired_p_state progress
         desired_p_state.progress = (
@@ -753,9 +760,14 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         )
 
         # If there are stopped vehicles in lane change's path then don't do lane change
+        lc_check_idm_state = (
+            IDMAgentState(0.0, current_ego_idm_state.velocity)
+            if is_exact_math_mode()
+            else current_ego_idm_state
+        )
         intersecting_agents = occupancy_map.intersects(
             self._get_expanded_ego_path_in_AL(
-                current_ego_state, current_ego_idm_state, path_from_current_to_desired
+                current_ego_state, lc_check_idm_state, path_from_current_to_desired
             )
         )
         if intersecting_agents.size > 0 and any(
@@ -798,6 +810,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             discrete_path.extend(edge.baseline_path.discrete_path)
         self._ego_discrete_path = discrete_path
         self._ego_path_by_mode.clear()
+        self._red_hits_cache.clear()
         self._ego_path = create_path_from_se2(discrete_path)
         self._ego_path_by_mode[self._mode_key()] = self._ego_path
         self._ego_path_linestring = path_to_linestring(discrete_path)
@@ -1332,10 +1345,14 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             if is_lane_change_happening_cached is None or not fast_mode:
                 if fast_mode:
                     bx, by, bh = self._lane_nearest_pose_xyh(self.objective_lane, ex_f, ey_f, exact_mode)
-                    hdg_d = abs(bh - eh_f)
+                    hdg_err = (
+                        abs(_angle_diff_exact(bh, eh_f))
+                        if exact_mode
+                        else principal_value(abs(bh - eh_f))
+                    )
                     is_lane_change_happening = (
                         math.hypot(bx - ex_f, by - ey_f) > 0.5
-                        or principal_value(hdg_d) > 0.1
+                        or hdg_err > 0.1
                     )
                 else:
                     position_in_baseline = (
@@ -1343,12 +1360,16 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                             ego_state.center
                         )
                     )
-                    is_lane_change_happening = (
-                        position_in_baseline.distance_to(ego_state.center) > 0.5
-                        or principal_value(
+                    hdg_err = (
+                        abs(principal_value(position_in_baseline.heading - ego_state.center.heading))
+                        if is_exact_math_mode()
+                        else principal_value(
                             abs(position_in_baseline.heading - ego_state.center.heading)
                         )
-                        > 0.1
+                    )
+                    is_lane_change_happening = (
+                        position_in_baseline.distance_to(ego_state.center) > 0.5
+                        or hdg_err > 0.1
                     )
                 is_lane_change_happening_cached = is_lane_change_happening
             else:
@@ -1461,9 +1482,13 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                         ) / self._planned_trajectory_sample_interval
 
                         prev_v_fo, prev_t_fo = self._get_follower_prev_vel_and_time_s(follower_state)
-                        ao = (follower_idm_state.velocity - prev_v_fo) / (
-                            ego_state.time_us - prev_t_fo
-                        )
+                        if exact_mode or is_exact_math_mode():
+                            dt_fo = ego_state.time_us * 1e-6 - prev_t_fo
+                            ao = (follower_idm_state.velocity - prev_v_fo) / dt_fo if dt_fo > 0.0 else 0.0
+                        else:
+                            ao = (follower_idm_state.velocity - prev_v_fo) / (
+                                ego_state.time_us - prev_t_fo
+                            )
                         # Using ego state to retrieve time information since when the observations get updated, the timestamp info
                         # of the metadata doesn't get updated
                     else:
@@ -1621,9 +1646,15 @@ class IDMMobilPlanner(AbstractIDMPlanner):
 
                     # Acceleration of follower vehicle in adjacent lane without lane change
                     prev_v_fn, prev_t_fn = self._get_follower_prev_vel_and_time_s(follower_state)
-                    an[right_bool] = (follower_idm_state.velocity - prev_v_fn) / (
-                        ego_state.time_us - prev_t_fn
-                    )
+                    if exact_mode or is_exact_math_mode():
+                        dt_fn = ego_state.time_us * 1e-6 - prev_t_fn
+                        an[right_bool] = (
+                            (follower_idm_state.velocity - prev_v_fn) / dt_fn if dt_fn > 0.0 else 0.0
+                        )
+                    else:
+                        an[right_bool] = (follower_idm_state.velocity - prev_v_fn) / (
+                            ego_state.time_us - prev_t_fn
+                        )
                     # Using ego state to retrieve time information since when the observations get updated, the timestamp info
                     # of the metadata doesn't get updated
                 else:
@@ -1643,7 +1674,8 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             )
             if max_incentive_criterion[1] >= self.changing_threshold:
                 best_dir = max_incentive_criterion[0]
-                self.objective_lane = adjacent_lanes[best_dir]
+                if not (exact_mode or is_exact_math_mode()):
+                    self.objective_lane = adjacent_lanes[best_dir]
                 adj_ego_st = ego_state_in_adjacent[best_dir]
                 if adj_ego_st is None:
                     ax_b, ay_b, ah_b = adj_pose_xyh[best_dir]  # type: ignore[misc]
@@ -1673,6 +1705,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     unique_observations,
                 )
                 if success:
+                    self.objective_lane = adjacent_lanes[best_dir]
                     ego_idm_state.progress = 0
                     planned_trajectory = [ego_state]
                     lane_change_initialized = True
@@ -2182,9 +2215,15 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             ego_idm_state.progress += incoming_len
             return adj_path
 
-        incoming = lane.incoming_edges[0]
+        incoming_edges = lane.incoming_edges
+        if incoming_edges:
+            start_edge = incoming_edges[0]
+            incoming_len = float(start_edge.baseline_path.length)
+        else:
+            start_edge = lane
+            incoming_len = 0.0
         graph_search = BreadthFirstSearch(
-            incoming, self._candidate_lane_edge_ids
+            start_edge, self._candidate_lane_edge_ids
         )
         # Target depth needs to be offset by one if the starting edge belongs to the second roadblock in the list
         offset = 1 if lane.get_roadblock_id() == self._route_roadblocks[1].id else 0
@@ -2194,7 +2233,6 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         discrete_adjacent_ego_path = []
         for lane_in_route in route_plan:
             discrete_adjacent_ego_path.extend(lane_in_route.baseline_path.discrete_path)
-        incoming_len = float(incoming.baseline_path.length)
         adj_path = InterpolatedPath(
             convert_se2_path_to_progress_path(discrete_adjacent_ego_path)
         )
@@ -2364,15 +2402,24 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         unique_observations: UniqueObjects,
         mkey: Tuple[bool, bool],
         anchor_xy: Optional[Tuple[float, float]] = None,
+        ego_extent: float = 0.0,
     ) -> Tuple[List[Tuple[Any, ...]], Dict[str, Polygon]]:
         obs_key = id(unique_observations)
         cached = self._step_follower_cache
+        anchor_pad = max(16.0, 12.0 + float(ego_extent))
         if cached is not None and cached[0] == obs_key and cached[1] == mkey:
             c_anchor = cached[2]
-            if c_anchor is None or (
-                anchor_xy is not None
-                and abs(anchor_xy[0] - c_anchor[0]) <= 10.0
-                and abs(anchor_xy[1] - c_anchor[1]) <= 10.0
+            c_pad = cached[5] if len(cached) > 5 else 16.0
+            if (
+                c_pad >= anchor_pad
+                and (
+                    c_anchor is None
+                    or (
+                        anchor_xy is not None
+                        and abs(anchor_xy[0] - c_anchor[0]) <= 10.0
+                        and abs(anchor_xy[1] - c_anchor[1]) <= 10.0
+                    )
+                )
             ):
                 return cached[3], cached[4]
         entries: List[Tuple[Any, ...]] = []
@@ -2384,6 +2431,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
         has_anchor = anchor_xy is not None
         ax0 = anchor_xy[0] if has_anchor else 0.0
         ay0 = anchor_xy[1] if has_anchor else 0.0
+        exact_m = bool(mkey[1])
         for obj_id, obs in unique_observations.items():
             if obj_id == "false_vehicle":
                 continue
@@ -2399,7 +2447,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 vx = float(vel._x)
                 vy = float(vel._y)
                 if has_anchor:
-                    max_reach = 0.5 * (length + w) + 3.0 * (abs(vx) + abs(vy)) + 16.0
+                    max_reach = 0.5 * (length + w) + 3.0 * (abs(vx) + abs(vy)) + anchor_pad
                     if abs(cx - ax0) > max_reach or abs(cy - ay0) > max_reach:
                         continue
                 h = float(center.heading)
@@ -2410,8 +2458,12 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 by = cy - hl * sh
                 fx0 = cx + hl * ch
                 fy0 = cy + hl * sh
-                fx1 = fx0 + 3.0 * (ch * vx - sh * vy)
-                fy1 = fy0 + 3.0 * (sh * vx + ch * vy)
+                if exact_m:
+                    fx1 = fx0 + 3.0 * vx
+                    fy1 = fy0 + 3.0 * vy
+                else:
+                    fx1 = fx0 + 3.0 * (ch * vx - sh * vy)
+                    fy1 = fy0 + 3.0 * (sh * vx + ch * vy)
                 pad = w * 0.5 * _sqrt2 + 1e-9
                 x0 = bx if bx < fx0 else fx0
                 if fx1 < x0:
@@ -2426,7 +2478,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 if fy1 > y1:
                     y1 = fy1
                 # Forward-collinear constant-velocity square buffer is an exact single OBB
-                if vy == 0.0 and vx >= 0.0 and w > 0.0 and length > 0.0:
+                if not exact_m and vy == 0.0 and vx >= 0.0 and w > 0.0 and length > 0.0:
                     s_max = hl + 3.0 * vx
                     rect_l = s_max + hl + w
                     mid = 0.5 * (s_max - hl)
@@ -2446,7 +2498,7 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                     )
                 )
         geom_cache: Dict[str, Polygon] = {}
-        self._step_follower_cache = (obs_key, mkey, anchor_xy, entries, geom_cache)
+        self._step_follower_cache = (obs_key, mkey, anchor_xy, entries, geom_cache, anchor_pad)
         return entries, geom_cache
 
     def _get_follower_agent_raw(
@@ -2463,7 +2515,10 @@ class IDMMobilPlanner(AbstractIDMPlanner):
     ) -> Tuple[Optional[IDMAgentState], Optional[Agent]]:
         """Zero-Shapely C++20 OBB follower query (falls back to Shapely only for non-collinear agents)."""
         entries, geom_cache = self._build_step_follower_entries(
-            unique_observations, (True, exact_mode), anchor_xy=(ecx, ecy)
+            unique_observations,
+            (True, exact_mode),
+            anchor_xy=(ecx, ecy),
+            ego_extent=0.5 * (abs(ego_l) + abs(ego_w)),
         )
         if not entries:
             return None, None
@@ -2730,13 +2785,22 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 for lane in sorted_edges_by_rb.get(roadblock.id, roadblock.interior_edges):
                     best_d = None
                     for out in lane.outgoing_edges:
+                        if not out.outgoing_edges:
+                            continue
                         next_edge = out.outgoing_edges[0]
                         next_rb_id = next_edge.parent.id
                         row = self._distances_to_lane_on_route.get(next_rb_id)
-                        d_val = row[next_edge.index - 1] if row is not None else 0
+                        n_idx = next_edge.index - 1
+                        d_val = (
+                            row[n_idx]
+                            if (row is not None and 0 <= n_idx < len(row))
+                            else 0
+                        )
                         if best_d is None or d_val < best_d:
                             best_d = d_val
-                    distances_to_route[lane.index - 1] = best_d  # type: ignore[assignment]
+                    l_idx = lane.index - 1
+                    if best_d is not None and 0 <= l_idx < len(distances_to_route):
+                        distances_to_route[l_idx] = best_d  # type: ignore[assignment]
 
                 self._distances_to_lane_on_route[roadblock.id] = distances_to_route
 
@@ -2773,15 +2837,18 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             return None
         route_rb_ids = self._route_roadblock_id_set
         parent_in_route = lane_conn.parent.id in route_rb_ids
-        incoming_edge = lane_conn.incoming_edges[0]
-        is_relevant = parent_in_route or (incoming_edge.parent.id in route_rb_ids)
+        incoming_edges = lane_conn.incoming_edges
+        incoming_edge = incoming_edges[0] if incoming_edges else None
+        is_relevant = parent_in_route or (
+            incoming_edge is not None and incoming_edge.parent.id in route_rb_ids
+        )
         if not is_relevant:
             info = (None, False, False, ())
             self._lc_info_cache[lc_id] = info
             return info
         parallel_tokens = (
             ()
-            if parent_in_route
+            if (parent_in_route or incoming_edge is None)
             else tuple(f"red_light_{edge.id}" for edge in incoming_edge.outgoing_edges)
         )
         info = (lane_conn.polygon, True, parent_in_route, parallel_tokens)
@@ -2851,7 +2918,10 @@ class IDMMobilPlanner(AbstractIDMPlanner):
                 lane_conn = self._get_cached_lane_connector(id_)
                 if lane_conn is not None and (
                     lane_conn.parent.id in route_rb_ids
-                    or lane_conn.incoming_edges[0].parent.id in route_rb_ids
+                    or (
+                        lane_conn.incoming_edges
+                        and lane_conn.incoming_edges[0].parent.id in route_rb_ids
+                    )
                 ):
                     tok = f"{self._red_light_token}_{id_}"
                     occupancy_map.insert(tok, lane_conn.polygon)
@@ -2861,16 +2931,17 @@ class IDMMobilPlanner(AbstractIDMPlanner):
             return
         occ_ids_set = set(occupancy_map.get_all_ids())
         to_remove = []
+        prefix = f"{self._red_light_token}_"
         for obj_id in occ_ids_set:
-            parts = obj_id.split("_")
-            if parts[0] == "red" and len(parts) >= 3:
-                t_light_lane_c = self._get_cached_lane_connector(parts[2])
-                if t_light_lane_c is None:
+            if obj_id.startswith(prefix):
+                lc_id = obj_id[len(prefix):]
+                t_light_lane_c = self._get_cached_lane_connector(lc_id)
+                if t_light_lane_c is None or not t_light_lane_c.incoming_edges:
                     continue
                 paralel_lanes_to_t_light = t_light_lane_c.incoming_edges[0].outgoing_edges
                 if t_light_lane_c.parent.id not in route_rb_ids and sum(
-                    1 for edge in paralel_lanes_to_t_light if f"red_light_{edge.id}" in occ_ids_set
+                    1 for edge in paralel_lanes_to_t_light if f"{prefix}{edge.id}" in occ_ids_set
                 ) < len(paralel_lanes_to_t_light):
-                    to_remove.append(f"red_light_{t_light_lane_c.id}")
+                    to_remove.append(f"{prefix}{t_light_lane_c.id}")
         if to_remove:
             occupancy_map.remove(to_remove)

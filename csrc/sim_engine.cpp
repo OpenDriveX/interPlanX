@@ -306,6 +306,7 @@ struct ActivePedestrian {
     double total_len{0.0};
     int32_t track_id{0};
     int32_t tok_idx{-1};
+    uint64_t track_key{0};
     int iter_to_activate{0};  // 0 = not yet active
 };
 
@@ -313,6 +314,7 @@ struct ActiveCone {
     OBB box{};
     int32_t track_id{0};
     int32_t tok_idx{-1};
+    uint64_t track_key{0};
 };
 
 inline std::string format_hex16(uint64_t v) {
@@ -526,6 +528,9 @@ inline std::pair<double, double> lqr_track_step(
     const ControllerParams& cp) noexcept {
     // Unwrap trajectory headings once
     const size_t nt = traj.size();
+    if (nt < 2 || !(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt)) return {0.0, 0.0};
+    const int64_t dt_us_chk = static_cast<int64_t>(cp.lqr_dt * 1e6);
+    if (dt_us_chk <= 0) return {0.0, 0.0};
     double t_traj[64], h_unw[64];
     std::vector<double> t_heap, h_heap;
     double *tt = t_traj, *hu = h_unw;
@@ -1125,6 +1130,13 @@ struct NativeMobilPlanner {
         // Handle asymmetric cap cleanly on the tiny sub_pts (typically 5-20 pts)
         const size_t sn = sub_pts.size();
         if (sn < 2) return false;
+        size_t last_valid_i = sn;
+        for (size_t k = sn - 1; k-- > 0;) {
+            if (std::hypot(sub_pts[k + 1].x - sub_pts[k].x, sub_pts[k + 1].y - sub_pts[k].y) > 1e-12) {
+                last_valid_i = k;
+                break;
+            }
+        }
         const double pad = hw * 1.4142135623730951 + 1e-9;
         const double tx0 = poly.aabb.x0 - pad, tx1 = poly.aabb.x1 + pad;
         const double ty0 = poly.aabb.y0 - pad, ty1 = poly.aabb.y1 + pad;
@@ -1140,8 +1152,8 @@ struct NativeMobilPlanner {
             const double ux = dx * il, uy = dy * il;
             if (!((x0 < tx0 && x1 < tx0) || (x0 > tx1 && x1 > tx1) ||
                   (y0 < ty0 && y1 < ty0) || (y0 > ty1 && y1 > ty1))) {
-                const double es = (cap_s && i == 0) ? hw : 0.0;
-                const double ee = (cap_e && i + 2 == sn) ? hw : 0.0;
+                const double es = (cap_s && !has_prev) ? hw : 0.0;
+                const double ee = (cap_e && i == last_valid_i) ? hw : 0.0;
                 const double fl = sl + es + ee;
                 const double sh = 0.5 * (ee - es);
                 if (poly.intersects_obb(OBB::make_dir(0.5 * (x0 + x1) + sh * ux, 0.5 * (y0 + y1) + sh * uy, ux, uy, 2.0 * hw, fl))) {
@@ -1245,7 +1257,7 @@ struct NativeMobilPlanner {
         const std::vector<SimObsObject>& filtered_obs,
         double& out_dist,
         double& out_proj_vel,
-        int32_t& out_track_id,
+        uint64_t& out_track_key,
         double& out_raw_vel) const {
         double best_d = std::numeric_limits<double>::infinity();
         const SimObsObject* best_obs = nullptr;
@@ -1265,7 +1277,7 @@ struct NativeMobilPlanner {
         out_dist = best_d;
         const double rel_h = angle_diff(best_obs->box.heading, ego_box.heading);
         out_proj_vel = best_obs->speed * std::cos(rel_h);
-        out_track_id = best_obs->track_id;
+        out_track_key = best_obs->track_key;
         out_raw_vel = best_obs->speed;
         return true;
     }
@@ -1335,7 +1347,7 @@ struct NativeMobilPlanner {
     void compute_trajectory(
         const SimEgoState& ego,
         const std::vector<SimObsObject>& all_obs,
-        const std::unordered_map<int32_t, double>& prev_vel_by_tid,
+        const std::unordered_map<uint64_t, double>& prev_vel_by_tkey,
         double prev_ego_time_s,
         const std::vector<DbTrafficLight>& tl_data,
         std::vector<PlannedTrajSample>& out_traj,
@@ -1445,8 +1457,12 @@ struct NativeMobilPlanner {
             return;
         }
         const auto& cur_lane = map.edges[static_cast<size_t>(cur_lane_idx)];
-        const auto& cur_rb = map.roadblocks[static_cast<size_t>(cur_lane.parent_rb)];
-        if (std::find(cur_rb.interior_edges.begin(), cur_rb.interior_edges.end(), objective_lane) == cur_rb.interior_edges.end()) {
+        if (cur_lane.parent_rb >= 0 && static_cast<size_t>(cur_lane.parent_rb) < map.roadblocks.size()) {
+            const auto& cur_rb = map.roadblocks[static_cast<size_t>(cur_lane.parent_rb)];
+            if (std::find(cur_rb.interior_edges.begin(), cur_rb.interior_edges.end(), objective_lane) == cur_rb.interior_edges.end()) {
+                objective_lane = cur_lane_idx;
+            }
+        } else {
             objective_lane = cur_lane_idx;
         }
 
@@ -1513,14 +1529,14 @@ struct NativeMobilPlanner {
                     ac = (nv_ac - ego_vel) / dt_s;
 
                     double f_dist = 0.0, f_pvel = 0.0, f_rvel = 0.0;
-                    int32_t f_tid = -1;
-                    if (query_follower_agent(ego.box, filtered_obs, f_dist, f_pvel, f_tid, f_rvel)) {
+                    uint64_t f_tkey = 0;
+                    if (query_follower_agent(ego.box, filtered_obs, f_dist, f_pvel, f_tkey, f_rvel)) {
                         const double nv_fo = idm_step_velocity(
                             f_rvel, lead_cur.progress + f_dist, lead_cur.velocity, lead_cur.length_rear,
                             target_velocity, pp.min_gap_to_lead_agent, pp.headway_time, pp.accel_max, pp.decel_max, dt_s);
                         ao_tilde = (nv_fo - f_pvel) / dt_s;
-                        auto it_pv = prev_vel_by_tid.find(f_tid);
-                        const double prev_v = (it_pv != prev_vel_by_tid.end()) ? it_pv->second : f_rvel;
+                        auto it_pv = prev_vel_by_tkey.find(f_tkey);
+                        const double prev_v = (it_pv != prev_vel_by_tkey.end()) ? it_pv->second : f_rvel;
                         // Match exact upstream idm_mobil_planner.py: ego_state.time_us - prev_t_s!
                         ao = (f_pvel - prev_v) / (static_cast<double>(ego.timestamp_us) - prev_ego_time_s);
                     } else {
@@ -1552,15 +1568,15 @@ struct NativeMobilPlanner {
                 incentive[rb_dir] = ac_tilde_d - ac;
 
                 double fn_dist = 0.0, fn_pvel = 0.0, fn_rvel = 0.0;
-                int32_t fn_tid = -1;
+                uint64_t fn_tkey = 0;
                 double an_d = 0.0, an_tilde_d = 0.0;
-                if (query_follower_agent(adj_box, filtered_obs, fn_dist, fn_pvel, fn_tid, fn_rvel)) {
+                if (query_follower_agent(adj_box, filtered_obs, fn_dist, fn_pvel, fn_tkey, fn_rvel)) {
                     const double nv_fn = idm_step_velocity(
                         fn_pvel, fn_dist, ego_vel, 0.0,
                         target_velocity, pp.min_gap_to_lead_agent, pp.headway_time, pp.accel_max, pp.decel_max, dt_s);
                     an_tilde_d = (nv_fn - fn_pvel) / dt_s;
-                    auto it_pv = prev_vel_by_tid.find(fn_tid);
-                    const double prev_v = (it_pv != prev_vel_by_tid.end()) ? it_pv->second : fn_rvel;
+                    auto it_pv = prev_vel_by_tkey.find(fn_tkey);
+                    const double prev_v = (it_pv != prev_vel_by_tkey.end()) ? it_pv->second : fn_rvel;
                     an_d = (fn_pvel - prev_v) / (static_cast<double>(ego.timestamp_us) - prev_ego_time_s);
                 }
                 incentive[rb_dir] += pp.politeness_factor * (an_tilde_d - an_d + ao_tilde - ao);
@@ -1634,6 +1650,9 @@ struct NativeSimSession::Impl {
 
     std::vector<std::string> track_tokens;
     std::unordered_map<std::string, int32_t> str_tok_to_idx;
+    uint64_t next_tok_key_global{1000000ULL};
+    std::unordered_map<std::string, uint64_t> str_tok_to_key_global;
+    bool compute_past_history_flag{false};
     std::vector<int64_t> route_roadblock_fids;
     std::vector<int32_t> expert_rb_indices;
     bool has_mission_goal{false};
@@ -1669,14 +1688,42 @@ struct NativeSimSession::Impl {
         return it->second;
     }
 
+    uint64_t intern_tok_key(const std::string& s) {
+        auto [it, ins] = str_tok_to_key_global.emplace(s, next_tok_key_global);
+        if (ins) ++next_tok_key_global;
+        return it->second;
+    }
+
     void get_open_loop(int iter, const SimEgoState& ego_st, std::vector<SimObsObject>& out_ol) {
         const NativeMap& map = *map_ptr;
         out_ol.clear();
+        if (!spec.augment_agents && db_ptr && iter >= 0 &&
+            static_cast<size_t>(iter) < db_ptr->frame_open_loop_objects.size()) {
+            const uint32_t mask = spec.obs.open_loop_mask | (1u << static_cast<uint32_t>(ObjType::PEDESTRIAN));
+            for (const auto& db_o : db_ptr->frame_open_loop_objects[static_cast<size_t>(iter)]) {
+                if ((mask & (1u << static_cast<uint32_t>(db_o.type))) == 0) continue;
+                SimObsObject o{};
+                o.track_id = db_o.track_id;
+                o.tok_idx = compute_past_history_flag ? intern_tok_idx(db_o.track_token_hex) : -1;
+                o.track_key = intern_tok_key(db_o.track_token_hex);
+                o.timestamp_us = db_o.timestamp_us;
+                o.type = db_o.type;
+                o.is_agent = (db_o.type == ObjType::PEDESTRIAN || db_o.type == ObjType::BICYCLE);
+                o.box = OBB::make(db_o.x, db_o.y, db_o.yaw, db_o.width, db_o.length);
+                o.height = db_o.height;
+                o.vx = db_o.vx;
+                o.vy = db_o.vy;
+                o.speed = o.is_agent ? std::hypot(db_o.vx, db_o.vy) : 0.0;
+                out_ol.push_back(o);
+            }
+            return;
+        }
         if (want_cones) {
             for (const auto& c : cones) {
                 SimObsObject o{};
                 o.track_id = c.track_id;
                 o.tok_idx = c.tok_idx;
+                o.track_key = c.track_key;
                 o.timestamp_us = 1624917811949521LL;
                 o.type = ObjType::TRAFFIC_CONE;
                 o.is_agent = false;
@@ -1715,6 +1762,7 @@ struct NativeSimSession::Impl {
                 SimObsObject o{};
                 o.track_id = ped.track_id;
                 o.tok_idx = ped.tok_idx;
+                o.track_key = ped.track_key;
                 o.timestamp_us = 1624917811949521LL;
                 o.type = ObjType::PEDESTRIAN;
                 o.is_agent = true;
@@ -1728,13 +1776,15 @@ struct NativeSimSession::Impl {
 
     void build_obs_snapshot(const std::vector<SimObsObject>& ol, std::vector<SimObsObject>& out_obs) const {
         out_obs.clear();
-        out_obs.reserve(idm_agents.size() + ol.size());
+        const bool include_ol = (spec.obs.open_loop_mask != 0);
+        out_obs.reserve(idm_agents.size() + (include_ol ? ol.size() : 0));
         const int64_t t0_us = (db_ptr && !db_ptr->timestamps_us.empty()) ? db_ptr->timestamps_us[0] : 0;
         for (const auto& ag : idm_agents) {
             if (!ag.active) continue;
             SimObsObject o{};
             o.track_id = ag.track_id;
             o.tok_idx = ag.tok_idx;
+            o.track_key = ag.track_key;
             o.timestamp_us = t0_us;
             o.type = ObjType::VEHICLE;
             o.is_agent = true;
@@ -1748,7 +1798,9 @@ struct NativeSimSession::Impl {
             o.behavior = ag.behavior;
             out_obs.push_back(o);
         }
-        out_obs.insert(out_obs.end(), ol.begin(), ol.end());
+        if (include_ol) {
+            out_obs.insert(out_obs.end(), ol.begin(), ol.end());
+        }
     }
 
     bool init_core(
@@ -1762,6 +1814,9 @@ struct NativeSimSession::Impl {
         res = SimResult{};
         track_tokens.clear();
         str_tok_to_idx.clear();
+        next_tok_key_global = 1000000ULL;
+        str_tok_to_key_global.clear();
+        compute_past_history_flag = compute_past_history;
         route_roadblock_fids.clear();
         expert_rb_indices.clear();
         has_mission_goal = false;
@@ -1808,12 +1863,8 @@ struct NativeSimSession::Impl {
         }
 
         int32_t max_track_id = 1;
-        uint64_t next_tok_key = 1000000ULL;
-        std::unordered_map<std::string, uint64_t> str_tok_to_key;
         auto intern_tok = [&](const std::string& s) -> uint64_t {
-            auto [it, ins] = str_tok_to_key.emplace(s, next_tok_key);
-            if (ins) ++next_tok_key;
-            return it->second;
+            return intern_tok_key(s);
         };
 
         if (spec.augment_agents) {
@@ -1842,12 +1893,23 @@ struct NativeSimSession::Impl {
             }
 
             std::deque<InitialObj> deleted_agents;
+            bool delete_pct_err = false;
             auto delete_pct = [&](double pct) {
                 std::vector<size_t> veh_indices;
                 for (size_t i = 0; i < initial_objs.size(); ++i) {
                     if (initial_objs[i].type == ObjType::VEHICLE) veh_indices.push_back(i);
                 }
-                const size_t n_del = static_cast<size_t>(static_cast<int>((1.0 - pct) * static_cast<double>(veh_indices.size())));
+                const double raw_f = (1.0 - pct) * static_cast<double>(veh_indices.size());
+                if (!std::isfinite(raw_f) || raw_f < 0.0 || raw_f > static_cast<double>(veh_indices.size()) + 1.0) {
+                    delete_pct_err = true;
+                    return;
+                }
+                const int raw_del = static_cast<int>(raw_f);
+                if (raw_del < 0 || static_cast<size_t>(raw_del) > veh_indices.size()) {
+                    delete_pct_err = true;
+                    return;
+                }
+                const size_t n_del = static_cast<size_t>(raw_del);
                 auto sampled = rng.sample_indices(veh_indices.size(), n_del);
                 std::vector<bool> is_del(initial_objs.size(), false);
                 deleted_agents.clear();
@@ -1965,6 +2027,10 @@ struct NativeSimSession::Impl {
 
             if (spec.has_amount_of_agents) {
                 delete_pct(spec.amount_of_agents);
+                if (delete_pct_err) {
+                    res.error = "invalid amount_of_agents sample count";
+                    return false;
+                }
                 ext_occ_built = false;
             } else if (spec.has_density) {
                 delete_pct(0.0);
@@ -2073,7 +2139,9 @@ struct NativeSimSession::Impl {
                     (void)rng.randrange_hex64();
                     ap.track_id = static_cast<int32_t>(rng.randint(100, 1000));
                     const uint64_t ptok = rng.randrange_hex64();
-                    ap.tok_idx = compute_past_history ? intern_tok_idx(format_hex16(ptok)) : -1;
+                    const std::string ptok_str = format_hex16(ptok);
+                    ap.track_key = intern_tok(ptok_str);
+                    ap.tok_idx = compute_past_history ? intern_tok_idx(ptok_str) : -1;
                     ap.iter_to_activate = ps.iter_to_activate;
                     pedestrians.push_back(ap);
                     res.obstacle_pedestrians.push_back(ap.end_pt);
@@ -2084,7 +2152,9 @@ struct NativeSimSession::Impl {
                     (void)rng.randrange_hex64();
                     ac.track_id = static_cast<int32_t>(rng.randint(100, 1000));
                     const uint64_t ctok = rng.randrange_hex64();
-                    ac.tok_idx = compute_past_history ? intern_tok_idx(format_hex16(ctok)) : -1;
+                    const std::string ctok_str = format_hex16(ctok);
+                    ac.track_key = intern_tok(ctok_str);
+                    ac.tok_idx = compute_past_history ? intern_tok_idx(ctok_str) : -1;
                     cones.push_back(ac);
                     res.obstacle_cones.push_back({cs.x, cs.y});
                 }
@@ -2384,6 +2454,14 @@ struct NativeSimSession::Impl {
                     init_non_stopped_obbs.push_back(c.box);
                 }
             }
+            if (!spec.augment_agents && spec.obs.open_loop_mask != 0) {
+                for (const auto& io : initial_objs) {
+                    if (io.type != ObjType::VEHICLE &&
+                        (spec.obs.open_loop_mask & (1u << static_cast<uint32_t>(io.type))) != 0) {
+                        init_non_stopped_obbs.push_back(io.box);
+                    }
+                }
+            }
             init_non_stopped_obbs.push_back(ego0.box);
 
             std::unordered_set<uint64_t> seen_keys;
@@ -2494,9 +2572,44 @@ struct NativeSimSession::Impl {
             return false;
         }
 
-        // 5d. Ego controller step (LQR + KinematicBicycle)
+        // 5d. Validate trajectory & controller preconditions before stepping (exact Python parity)
         const int64_t next_t_us = db.timestamps_us[iter + 1];
         const double tspan = static_cast<double>(next_t_us - cur_ego.timestamp_us) * 1e-6;
+        if (planned_traj.size() < 2) {
+            res.error = "planned_traj must contain at least 2 samples";
+            res.ok = false;
+            running = false;
+            return false;
+        }
+        for (size_t k = 1; k < planned_traj.size(); ++k) {
+            if (planned_traj[k].t_us <= planned_traj[k - 1].t_us) {
+                res.error = "planned_traj timestamps must be strictly increasing";
+                res.ok = false;
+                running = false;
+                return false;
+            }
+        }
+        if (cur_ego.timestamp_us < planned_traj.front().t_us ||
+            cur_ego.timestamp_us > planned_traj.back().t_us) {
+            res.error = "current ego timestamp out of planned_traj bounds";
+            res.ok = false;
+            running = false;
+            return false;
+        }
+        if (!(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt) || static_cast<int64_t>(cp.lqr_dt * 1e6) <= 0) {
+            res.error = "lqr_dt must be positive and finite";
+            res.ok = false;
+            running = false;
+            return false;
+        }
+        if (!(tspan > 0.0) || !std::isfinite(tspan)) {
+            res.error = "simulation step tspan must be positive and finite";
+            res.ok = false;
+            running = false;
+            return false;
+        }
+
+        // Ego controller step (LQR + KinematicBicycle)
         const auto [accel_cmd, steer_rate_cmd] = lqr_track_step(cur_ego, planned_traj, cp);
         const SimEgoState next_ego = bicycle_step(cur_ego, accel_cmd, steer_rate_cmd, next_t_us, tspan, cp);
 
@@ -2806,9 +2919,9 @@ SimResult simulate_scenario(
     NativeMobilPlanner planner(map, spec.planner, spec.controller);
     planner.initialize_route_plan(sess.expert_rb_indices, sess.has_mission_goal, sess.mission_goal);
 
-    // Track previous-step velocities for MOBIL follower acceleration
-    std::unordered_map<int32_t, double> prev_vel_by_tid;
-    for (const auto& o : sess.cur_obs) prev_vel_by_tid[o.track_id] = o.speed;
+    // Track previous-step velocities for MOBIL follower acceleration (keyed by unique track_key, never track_id)
+    std::unordered_map<uint64_t, double> prev_vel_by_tkey;
+    for (const auto& o : sess.cur_obs) prev_vel_by_tkey[o.track_key] = o.speed;
     double prev_ego_time_s = static_cast<double>(sess.cur_ego.timestamp_us) * 1e-6 - db.database_interval;
 
     std::vector<PlannedTrajSample> planned_traj;
@@ -2817,12 +2930,12 @@ SimResult simulate_scenario(
     while (sess.running && sess.cur_iter < sess.n_frames) {
         const size_t iter = sess.cur_iter;
         planner.compute_trajectory(
-            sess.cur_ego, sess.cur_obs, prev_vel_by_tid, prev_ego_time_s,
+            sess.cur_ego, sess.cur_obs, prev_vel_by_tkey, prev_ego_time_s,
             db.traffic_lights[iter], planned_traj, sess.tmp_pts);
 
         // Save current obs velocities & timestamp as prev for next step BEFORE step_core mutates cur_obs/cur_ego
-        prev_vel_by_tid.clear();
-        for (const auto& o : sess.cur_obs) prev_vel_by_tid[o.track_id] = o.speed;
+        prev_vel_by_tkey.clear();
+        for (const auto& o : sess.cur_obs) prev_vel_by_tkey[o.track_key] = o.speed;
         prev_ego_time_s = static_cast<double>(sess.cur_ego.timestamp_us) * 1e-6;
 
         if (!sess.step_core(planned_traj)) {

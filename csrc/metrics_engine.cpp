@@ -36,8 +36,11 @@ std::vector<double> savgol_filter_1d(
     if (n == 0) return out;
     const int w = std::min(w_req, n);
     if (d > p) return out;
+    if ((d > 0 && (!(dt > 0.0) || !std::isfinite(dt))) || p >= w || (w <= 1 && d > 0)) {
+        std::fill(out.begin(), out.end(), std::numeric_limits<double>::quiet_NaN());
+        return out;
+    }
     if (w <= 1) return y;
-    if (p >= w) return out;
 
     const int halflen = w / 2;
     const bool is_even = (w & 1) == 0;
@@ -436,6 +439,8 @@ std::pair<int32_t, int32_t> get_adjacent_lanes_lctg(const NativeMap& map, int32_
         }
         if (cands.empty()) return -1;
 
+        const bool cur_has_bnd = is_right ? cur.has_right_bnd : cur.has_left_bnd;
+        if (!cur_has_bnd) return -1;
         const Vec2 cur_end = is_right ? cur.right_bnd_end : cur.left_bnd_end;
         const Vec2 cur_start = is_right ? cur.right_bnd_start : cur.left_bnd_start;
         double min_fde = std::numeric_limits<double>::infinity();
@@ -446,6 +451,8 @@ std::pair<int32_t, int32_t> get_adjacent_lanes_lctg(const NativeMap& map, int32_
 
         for (int32_t c : cands) {
             const auto& ce = map.edges[static_cast<size_t>(c)];
+            const bool c_has_bnd = is_right ? ce.has_left_bnd : ce.has_right_bnd;
+            if (!c_has_bnd) continue;
             const Vec2 c_end = is_right ? ce.left_bnd_end : ce.right_bnd_end;
             const Vec2 c_start = is_right ? ce.left_bnd_start : ce.right_bnd_start;
             const double fde = std::hypot(c_end.x - cur_end.x, c_end.y - cur_end.y);
@@ -473,7 +480,10 @@ std::pair<int32_t, int32_t> get_adjacent_lanes_lctg(const NativeMap& map, int32_
 // Returns >= 0 if reachable, or -1 (None in Python) if not found.
 int bfs_lane_changes_to_goal(const NativeMap& map, int32_t current_lane, int32_t goal_lane) {
     if (current_lane == goal_lane) return 0;
-    const auto& cur_rb = map.roadblocks[static_cast<size_t>(map.edges[static_cast<size_t>(current_lane)].parent_rb)];
+    if (current_lane < 0 || static_cast<size_t>(current_lane) >= map.edges.size()) return -1;
+    const int32_t prb = map.edges[static_cast<size_t>(current_lane)].parent_rb;
+    if (prb < 0 || static_cast<size_t>(prb) >= map.roadblocks.size()) return -1;
+    const auto& cur_rb = map.roadblocks[static_cast<size_t>(prb)];
     std::unordered_map<int32_t, int> visited;
     std::deque<std::pair<int32_t, int>> q;
     for (int32_t e : cur_rb.interior_edges) {
@@ -750,7 +760,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
     std::vector<double> smooth_mag_accel;
     std::vector<double> unwrapped_hdg;
 
-    bool wb_jerk = true, wb_lat_a = true, wb_lon_a = true, wb_lon_j = true, wb_yaw_a = true, wb_yaw_r = true;
+    bool wb_jerk = false, wb_lat_a = false, wb_lon_a = false, wb_lon_j = false, wb_yaw_a = false, wb_yaw_r = false;
 
     auto ensure_smooth_mag = [&]() {
         if (smooth_mag_accel.empty()) {
@@ -1034,12 +1044,12 @@ ScenarioMetricsOutput compute_scenario_metrics(
     // ------------------------------------------------------------------------
     // 11. no_ego_at_fault_collisions
     // ------------------------------------------------------------------------
-    std::vector<std::vector<int32_t>> collided_tids_by_frame;
+    std::vector<std::vector<uint64_t>> collided_tkeys_by_frame;
     std::unordered_set<int64_t> at_fault_ts_set;
 
     if (mspec.collisions.enabled || mspec.ttc.enabled) {
-        collided_tids_by_frame.resize(n);
-        std::unordered_set<int32_t> collided_tids;
+        collided_tkeys_by_frame.resize(n);
+        std::unordered_set<uint64_t> collided_tkeys;
         std::vector<double> vru_energies, veh_energies, obj_energies;
 
         for (size_t t = 0; t < n; ++t) {
@@ -1048,10 +1058,13 @@ ScenarioMetricsOutput compute_scenario_metrics(
             const bool ego_multi_or_non_da = (common_or_conn_ts_set.count(ts) == 0);
             if (t >= sim.obs_history.size()) continue;
             for (const auto& obs : sim.obs_history[t]) {
-                if (collided_tids.count(obs.track_id) > 0) continue;
+                const uint64_t tkey = (obs.track_key != 0)
+                    ? obs.track_key
+                    : static_cast<uint64_t>(static_cast<uint32_t>(obs.track_id));
+                if (collided_tkeys.count(tkey) > 0) continue;
                 if (!obb_intersects(ego.box, obs.box)) continue;
-                collided_tids.insert(obs.track_id);
-                collided_tids_by_frame[t].push_back(obs.track_id);
+                collided_tkeys.insert(tkey);
+                collided_tkeys_by_frame[t].push_back(tkey);
 
                 const CollisionType ctype = classify_collision_type(ego, obs);
                 const bool at_fault =
@@ -1130,7 +1143,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         const int n_ttc_steps = (hor > dt) ? static_cast<int>(std::ceil((hor - dt) / dt - 1e-12)) : 0;
 
         std::vector<double> ttc_vals(n, std::numeric_limits<double>::infinity());
-        std::unordered_set<int32_t> excl_tids;
+        std::unordered_set<uint64_t> excl_tkeys;
 
         struct RelTrack {
             double cx, cy, h, w, l, dx, dy;
@@ -1140,7 +1153,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         rel.reserve(32);
 
         for (size_t t = 0; t < n; ++t) {
-            for (int32_t tid : collided_tids_by_frame[t]) excl_tids.insert(tid);
+            for (uint64_t tkey : collided_tkeys_by_frame[t]) excl_tkeys.insert(tkey);
             const int64_t ts = ego_ts[t];
             if (at_fault_ts_set.count(ts) > 0) {
                 ttc_vals[t] = 0.0;
@@ -1164,7 +1177,10 @@ ScenarioMetricsOutput compute_scenario_metrics(
 
             rel.clear();
             for (const auto& obs : sim.obs_history[t]) {
-                if (excl_tids.count(obs.track_id) > 0) continue;
+                const uint64_t tkey = (obs.track_key != 0)
+                    ? obs.track_key
+                    : static_cast<uint64_t>(static_cast<uint32_t>(obs.track_id));
+                if (excl_tkeys.count(tkey) > 0) continue;
                 const double ang = agent_relative_angle(ego.ra_x, ego.ra_y, ego.heading, obs.box.cx, obs.box.cy);
                 const bool ahead = (ang < kRad30);
                 bool keep = ahead;
