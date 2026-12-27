@@ -263,21 +263,22 @@ class IDMAgents(AbstractObservation):
                 self._scenario, "_fast_get_tracked_objects_of_types_at_iteration", None
             )
             if fast_of_types is not None:
-                return fast_of_types(
-                    iteration,
-                    list(self._open_loop_detections_types)
-                    + [TrackedObjectType.PEDESTRIAN],
-                )
+                req_types = list(self._open_loop_detections_types)
+                if TrackedObjectType.PEDESTRIAN not in req_types:
+                    req_types.append(TrackedObjectType.PEDESTRIAN)
+                return fast_of_types(iteration, req_types)
 
         detections = self._scenario.get_tracked_objects_at_iteration(iteration)
         ol_detections = detections.tracked_objects.get_tracked_objects_of_types(self._open_loop_detections_types)  # type: ignore
 
-         # Add pedestrians to detections
+        # Add pedestrians to detections (avoid duplicating when PEDESTRIAN is already in open_loop_detections_types)
         if self._scenario.agents_modifier:
             pedestrians = self._scenario.agents_modifier.get_pedestrians_at_iteration(
                 self.current_iteration, self.ego_state)
-        else:
+        elif TrackedObjectType.PEDESTRIAN not in self._open_loop_detections_types:
             pedestrians = detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.PEDESTRIAN)
+        else:
+            pedestrians = []
         if pedestrians:
             ol_detections.extend(pedestrians)
 

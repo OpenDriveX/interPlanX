@@ -1437,7 +1437,15 @@ ScenarioMetricsOutput compute_scenario_metrics(
     if (mspec.driving_direction.enabled) {
         const auto& cfg = mspec.driving_direction;
         const double mean_diff_us = mean_dt_s * 1e6;
-        const int n_hor = (mean_diff_us > 0.0) ? static_cast<int>(cfg.time_horizon * 1e6 / mean_diff_us) : 0;
+        int64_t n_hor = 0;
+        if (mean_diff_us > 0.0 && std::isfinite(cfg.time_horizon) && cfg.time_horizon > 0.0) {
+            const double nh_d = (cfg.time_horizon * 1e6) / mean_diff_us;
+            if (!std::isfinite(nh_d) || nh_d >= static_cast<double>(n)) {
+                n_hor = static_cast<int64_t>(n);
+            } else {
+                n_hor = static_cast<int64_t>(nh_d);
+            }
+        }
 
         std::vector<double> prog_bl(n, 0.0);
         int32_t prev_id = (!ego_driven_route.empty() && !ego_driven_route[0].empty()) ? ego_driven_route[0][0] : -1;
@@ -1465,7 +1473,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         std::vector<double> prog_over(n, 0.0);
         double min_over = 0.0;
         for (size_t i = 0; i < n; ++i) {
-            const size_t lo = (static_cast<int>(i) > n_hor) ? (i - static_cast<size_t>(n_hor)) : 0;
+            const size_t lo = (static_cast<int64_t>(i) > n_hor) ? (i - static_cast<size_t>(n_hor)) : 0;
             double sm = 0.0;
             for (size_t k = lo; k <= i; ++k) sm += prog_bl[k];
             prog_over[i] = sm;

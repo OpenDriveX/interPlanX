@@ -885,3 +885,130 @@ def test_sim1_math_exact_pickle_idempotent_and_db1_native_disabled() -> None:
         sim2 = cls(*args)
         assert sim2._history_buffer_size == sim._history_buffer_size
         assert sim2._simulation_history_buffer_duration == pytest.approx(sim._simulation_history_buffer_duration)
+
+
+def test_scenario_utils_amount_of_agents_and_special_to_string() -> None:
+    """[SE-8, NEW-5.2] add_scenario_specifics('a5') stores fraction 0.5 and to_string() preserves combined mods."""
+    from interplan.planning.scenario_builder.scenario_modifier.agents_modifier import AgentsModifier
+    from interplan.planning.scenario_builder.scenario_utils import ModificationsSerializableDictionary
+
+    m_a5 = ModificationsSerializableDictionary({})
+    m_a5.add_scenario_specifics("a5")
+    assert m_a5.dictionary["amount_of_agents"] == pytest.approx(0.5)
+    assert m_a5.to_string() == "a5"
+
+    am = object.__new__(AgentsModifier)
+    am.tracked_objects = TrackedObjects([_make_agent(f"v{i}", float(i * 5), 0.0, 0.0, 0.0, 0.0) for i in range(4)])
+    am._ext_occ_map = None
+    am._ext_occ_entries = None
+    am.delete_percentage_of_agents(m_a5.dictionary["amount_of_agents"])
+    assert len(am.tracked_objects.tracked_objects) == 2
+
+    m_s1 = ModificationsSerializableDictionary({})
+    m_s1.add_scenario_specifics("s1")
+    assert m_s1.to_string() == "s1"
+
+    # special_scenario intentionally canonicalizes to "s<N>" because ModifiedNuPlanScenario expands
+    # special_scenario_config into self.modification while preserving "<token>-s<N>" scenario_name.
+    m_dls1 = ModificationsSerializableDictionary({})
+    m_dls1.add_scenario_specifics("dls1")
+    assert m_dls1.to_string() == "s1"
+
+
+def test_open_loop_pedestrian_dedup_and_amount_of_agents_builder() -> None:
+    """[I-E, SE-8] Open-loop pedestrians are not duplicated; math_exact amount_of_agents retains raw Agent vehicles."""
+    from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+
+    from interplan.planning.simulation.observation.idm.idm_modified_agents_builder import build_idm_agents
+    from interplan.planning.simulation.observation.idm_modified_agents import IDMAgents
+
+    ego = EgoState.build_from_rear_axle(
+        rear_axle_pose=StateSE2(0.0, 0.0, 0.0),
+        vehicle_parameters=get_pacifica_parameters(),
+        rear_axle_velocity_2d=StateVector2D(0.0, 0.0),
+        rear_axle_acceleration_2d=StateVector2D(0.0, 0.0),
+        tire_steering_angle=0.0,
+        time_point=TimePoint(0),
+    )
+    ped = Agent(
+        tracked_object_type=TrackedObjectType.PEDESTRIAN,
+        oriented_box=OrientedBox(StateSE2(5.0, 2.0, 0.0), 0.8, 0.8, 1.7),
+        velocity=StateVector2D(1.0, 0.0),
+        metadata=SceneObjectMetadata(0, "p1", 0, "p1"),
+    )
+    bar = Agent(
+        tracked_object_type=TrackedObjectType.BARRIER,
+        oriented_box=OrientedBox(StateSE2(10.0, 2.0, 0.0), 1.0, 1.0, 1.0),
+        velocity=StateVector2D(0.0, 0.0),
+        metadata=SceneObjectMetadata(0, "b1", 0, "b1"),
+    )
+    dummy_sc = SimpleNamespace(
+        agents_modifier=None,
+        get_tracked_objects_at_iteration=lambda _i: DetectionsTracks(TrackedObjects([bar, ped])),
+        _fast_get_tracked_objects_of_types_at_iteration=lambda _i, types: [
+            o for t in types for o in [bar, ped] if o.tracked_object_type == t
+        ],
+    )
+    obs = object.__new__(IDMAgents)
+    obs._scenario = dummy_sc
+    obs._open_loop_detections_types = [TrackedObjectType.BARRIER, TrackedObjectType.PEDESTRIAN]
+    obs.current_iteration = 0
+    obs.ego_state = ego
+    for fast_v in ("0", "1"):
+        with _temp_env(NUPLAN_FAST=fast_v):
+            got = obs._get_open_loop_track_objects(0)
+            assert len(got) == 2
+
+    # SE-8: raw Agent vehicles retained when modification has amount_of_agents under math_exact
+    raw_veh = _make_agent("raw_v1", 20.0, 0.0, 0.0, 5.0, 0.0)
+    fake_lane = SimpleNamespace(
+        id="lane_1",
+        speed_limit_mps=10.0,
+        baseline_path=SimpleNamespace(
+            discrete_path=[StateSE2(0.0, 0.0, 0.0), StateSE2(20.0, 0.0, 0.0), StateSE2(40.0, 0.0, 0.0)],
+            get_nearest_pose_from_position=lambda _pt: StateSE2(20.0, 0.0, 0.0),
+        ),
+    )
+    sc_amt = SimpleNamespace(
+        modification={"amount_of_agents": 0.5},
+        map_api=MagicMock(),
+        initial_ego_state=ego,
+        initial_tracked_objects=DetectionsTracks(TrackedObjects([raw_veh])),
+        get_ego_state_at_iteration=lambda _i: ego,
+    )
+    with (
+        patch(
+            "interplan.planning.simulation.observation.idm.idm_modified_agents_builder._get_starting_segment_fast",
+            return_value=(fake_lane, 20.0, StateSE2(20.0, 0.0, 0.0)),
+        ),
+        _temp_env(NUPLAN_FAST="1", NUPLAN_MATH_MODE="math_exact"),
+    ):
+        agents_exact, _ = build_idm_agents(
+            target_velocity=10.0,
+            min_gap_to_lead_agent=1.0,
+            headway_time=1.5,
+            accel_max=1.0,
+            decel_max=2.0,
+            minimum_path_length=20.0,
+            scenario=sc_amt,
+            open_loop_detections_types=[],
+        )
+        assert "raw_v1" in agents_exact
+    with (
+        patch(
+            "interplan.planning.simulation.observation.idm.idm_modified_agents_builder._get_starting_segment_fast",
+            return_value=(fake_lane, 20.0, StateSE2(20.0, 0.0, 0.0)),
+        ),
+        _temp_env(NUPLAN_FAST="1", NUPLAN_MATH_MODE="algo_exact"),
+    ):
+        agents_algo, _ = build_idm_agents(
+            target_velocity=10.0,
+            min_gap_to_lead_agent=1.0,
+            headway_time=1.5,
+            accel_max=1.0,
+            decel_max=2.0,
+            minimum_path_length=20.0,
+            scenario=sc_amt,
+            open_loop_detections_types=[],
+        )
+        assert "raw_v1" not in agents_algo

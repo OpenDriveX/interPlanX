@@ -528,7 +528,7 @@ inline std::pair<double, double> lqr_track_step(
     const ControllerParams& cp) noexcept {
     // Unwrap trajectory headings once
     const size_t nt = traj.size();
-    if (nt < 2 || !(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt)) return {0.0, 0.0};
+    if (nt < 2 || !(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt) || cp.lqr_dt > 9e12) return {0.0, 0.0};
     const int64_t dt_us_chk = static_cast<int64_t>(cp.lqr_dt * 1e6);
     if (dt_us_chk <= 0) return {0.0, 0.0};
     double t_traj[64], h_unw[64];
@@ -2596,7 +2596,8 @@ struct NativeSimSession::Impl {
             running = false;
             return false;
         }
-        if (!(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt) || static_cast<int64_t>(cp.lqr_dt * 1e6) <= 0) {
+        if (!(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt) || cp.lqr_dt > 9e12 ||
+            static_cast<int64_t>(cp.lqr_dt * 1e6) <= 0) {
             res.error = "lqr_dt must be positive and finite";
             res.ok = false;
             running = false;

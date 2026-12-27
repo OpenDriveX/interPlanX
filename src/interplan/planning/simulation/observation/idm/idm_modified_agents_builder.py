@@ -434,15 +434,20 @@ def build_idm_agents(
     lane_speed_cache: Dict[str, Optional[float]] = {}
     accepted_box_holders: List[_BoxTrackHolder] = []
 
+    allow_raw_amount_vehicles = (
+        is_exact_math_mode()
+        and isinstance(getattr(scenario, "modification", None), dict)
+        and "amount_of_agents" in scenario.modification
+    )
     agent: Agent
     for agent in vehicles_iter:
         # filter for only vehicles
         tok = agent._metadata.track_token if fast_mode else agent.track_token
         if tok not in unique_agents:
-            if not isinstance(agent, ModifiedAgent):
+            if not isinstance(agent, ModifiedAgent) and not allow_raw_amount_vehicles:
                 continue
 
-            is_stopped = agent.behavior == AgentBehavior.STOPPED
+            is_stopped = isinstance(agent, ModifiedAgent) and agent.behavior == AgentBehavior.STOPPED
             if fast_mode:
                 route, progress, state_on_path = _get_starting_segment_fast(
                     agent, map_api, need_pose=not is_stopped, lane_cap_cache=lane_cap_cache, exact_mode=exact_mode

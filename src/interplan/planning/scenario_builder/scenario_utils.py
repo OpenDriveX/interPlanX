@@ -32,7 +32,7 @@ class ModificationsSerializableDictionary:
             letter = string[idx]
 
             if letter == "a":
-                self.dictionary["amount_of_agents"] = int(string[idx + 1])
+                self.dictionary["amount_of_agents"] = int(string[idx + 1]) / 10.0
             # If s has to digits:
             elif letter == "s" and idx + 2 <= len(string) - 1 and string[idx + 2].isdigit():
                 self.dictionary["special_scenario"] = string[idx + 1: idx + 3]
@@ -49,8 +49,13 @@ class ModificationsSerializableDictionary:
             if name in self.dictionary:
                 if name == "special_scenario":
                     return f"s{self.dictionary['special_scenario']}"
-                else:
-                    string += f"{letter + str(self.dictionary[name])}"
+                val = self.dictionary[name]
+                if name == "amount_of_agents" and isinstance(val, float) and 0.0 <= val < 1.0:
+                    scaled = val * 10.0
+                    if abs(scaled - round(scaled)) < 1e-9:
+                        string += f"{letter}{int(round(scaled))}"
+                        continue
+                string += f"{letter}{val}"
         return string
 
     @staticmethod

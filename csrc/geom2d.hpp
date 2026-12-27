@@ -599,6 +599,7 @@ struct Polygon2D {
     }
 
     double distance_to_obb_bounded(const OBB& b, double best_sq) const noexcept {
+        if (!(best_sq > 0.0)) return 0.0;
         if (aabb.min_dist_sq(b.aabb) >= best_sq) return std::sqrt(best_sq);
         if (intersects_obb(b)) return 0.0;
         for (int i = 0; i < 4; ++i) {
@@ -2043,6 +2044,7 @@ struct IndexedPathCorridor {
         const double hi = prog.back();
         start_p = std::clamp(start_p, lo, hi);
         end_p = std::clamp(end_p, lo, hi);
+        if (end_p < start_p) end_p = start_p;
 
         auto make_cap_obb = [&](Vec2 a, Vec2 b, bool cap_s, bool cap_e, bool& ok_out) noexcept -> OBB {
             const double dx = b.x - a.x, dy = b.y - a.y;
@@ -2056,15 +2058,20 @@ struct IndexedPathCorridor {
             return OBB::make_dir(0.5 * (a.x + b.x) + sh * ux, 0.5 * (a.y + b.y) + sh * uy, ux, uy, 2.0 * half_w, sl + es + ee);
         };
 
-        auto it0 = std::upper_bound(seg_p1.begin(), seg_p1.end(), start_p);
-        if (it0 == seg_p1.end()) {
-            sv.start_obb = make_cap_obb(pts[n - 2], pts[n - 1], true, true, sv.has_start);
-            if (sv.has_start) sv.aabb = sv.start_obb.aabb;
+        const Vec2 ps = interp_xy_sorted(pts, prog, start_p);
+        if (end_p <= lo || start_p >= hi || (end_p - start_p) <= 1e-12) {
+            sv.single_seg = true;
+            sv.has_start = true;
+            sv.start_obb = OBB::make_dir(ps.x, ps.y, 1.0, 0.0, 2.0 * half_w, 2.0 * half_w);
+            sv.aabb = sv.start_obb.aabb;
             return sv;
         }
-        if (end_p <= lo) {
-            sv.start_obb = make_cap_obb(pts[0], pts[1], true, true, sv.has_start);
-            if (sv.has_start) sv.aabb = sv.start_obb.aabb;
+        auto it0 = std::upper_bound(seg_p1.begin(), seg_p1.end(), start_p);
+        if (it0 == seg_p1.end()) {
+            sv.single_seg = true;
+            sv.has_start = true;
+            sv.start_obb = OBB::make_dir(ps.x, ps.y, 1.0, 0.0, 2.0 * half_w, 2.0 * half_w);
+            sv.aabb = sv.start_obb.aabb;
             return sv;
         }
         const size_t m0 = static_cast<size_t>(it0 - seg_p1.begin());
@@ -2072,7 +2079,6 @@ struct IndexedPathCorridor {
         size_t m1 = (it1 == seg_p0.begin()) ? 0 : static_cast<size_t>((it1 - seg_p0.begin()) - 1);
         if (m1 < m0) m1 = m0;
 
-        const Vec2 ps = interp_xy_sorted(pts, prog, start_p);
         const Vec2 pe = interp_xy_sorted(pts, prog, end_p);
         if (m0 == m1) {
             sv.single_seg = true;

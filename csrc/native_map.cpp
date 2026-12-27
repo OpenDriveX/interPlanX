@@ -543,24 +543,48 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     }
     min_x = total.x0 - 1.0;
     min_y = total.y0 - 1.0;
-    nx = std::max(1, static_cast<int>(std::ceil((total.x1 - min_x + 1.0) * inv_cell)));
-    ny = std::max(1, static_cast<int>(std::ceil((total.y1 - min_y + 1.0) * inv_cell)));
-    // Cap grid dimensions to avoid pathological allocation on outlier coordinates
-    if (static_cast<int64_t>(nx) * static_cast<int64_t>(ny) > 4000000LL) {
+    const double span_x = total.x1 - min_x + 1.0;
+    const double span_y = total.y1 - min_y + 1.0;
+    if (!std::isfinite(span_x) || !std::isfinite(span_y) || !(cell_size > 0.0) || !std::isfinite(inv_cell)) {
+        nx = ny = 0;
+        cell_offsets.clear();
+        cell_items.clear();
+        return;
+    }
+    double dnx = std::max(1.0, std::ceil(span_x * inv_cell));
+    double dny = std::max(1.0, std::ceil(span_y * inv_cell));
+    // Cap grid dimensions to avoid pathological allocation or int overflow on outlier coordinates
+    if (!std::isfinite(dnx) || !std::isfinite(dny) || dnx * dny > 4000000.0) {
         const double span = std::max(total.x1 - total.x0, total.y1 - total.y0);
+        if (!std::isfinite(span) || span <= 0.0) {
+            nx = ny = 0;
+            cell_offsets.clear();
+            cell_items.clear();
+            return;
+        }
         cell_size = std::max(cell_sz, span / 1500.0);
         inv_cell = 1.0 / cell_size;
-        nx = std::max(1, static_cast<int>(std::ceil((total.x1 - min_x + 1.0) * inv_cell)));
-        ny = std::max(1, static_cast<int>(std::ceil((total.y1 - min_y + 1.0) * inv_cell)));
+        dnx = std::max(1.0, std::ceil(span_x * inv_cell));
+        dny = std::max(1.0, std::ceil(span_y * inv_cell));
+        if (!std::isfinite(dnx) || !std::isfinite(dny) || dnx * dny > 4000000.0) {
+            nx = ny = 0;
+            cell_offsets.clear();
+            cell_items.clear();
+            return;
+        }
     }
+    nx = static_cast<int>(dnx);
+    ny = static_cast<int>(dny);
+    const double max_ix = static_cast<double>(nx - 1);
+    const double max_iy = static_cast<double>(ny - 1);
     const size_t ncells = static_cast<size_t>(nx) * static_cast<size_t>(ny);
     std::vector<uint32_t> counts(ncells, 0);
     for (const auto& b : boxes) {
         if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) continue;
-        const int ix0 = std::clamp(static_cast<int>(std::floor((b.x0 - min_x) * inv_cell)), 0, nx - 1);
-        const int iy0 = std::clamp(static_cast<int>(std::floor((b.y0 - min_y) * inv_cell)), 0, ny - 1);
-        const int ix1 = std::clamp(static_cast<int>(std::floor((b.x1 - min_x) * inv_cell)), 0, nx - 1);
-        const int iy1 = std::clamp(static_cast<int>(std::floor((b.y1 - min_y) * inv_cell)), 0, ny - 1);
+        const int ix0 = static_cast<int>(std::clamp(std::floor((b.x0 - min_x) * inv_cell), 0.0, max_ix));
+        const int iy0 = static_cast<int>(std::clamp(std::floor((b.y0 - min_y) * inv_cell), 0.0, max_iy));
+        const int ix1 = static_cast<int>(std::clamp(std::floor((b.x1 - min_x) * inv_cell), 0.0, max_ix));
+        const int iy1 = static_cast<int>(std::clamp(std::floor((b.y1 - min_y) * inv_cell), 0.0, max_iy));
         for (int iy = iy0; iy <= iy1; ++iy) {
             const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(nx);
             for (int ix = ix0; ix <= ix1; ++ix) {
@@ -580,10 +604,10 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     for (int32_t idx = 0; idx < static_cast<int32_t>(boxes.size()); ++idx) {
         const auto& b = boxes[static_cast<size_t>(idx)];
         if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) continue;
-        const int ix0 = std::clamp(static_cast<int>(std::floor((b.x0 - min_x) * inv_cell)), 0, nx - 1);
-        const int iy0 = std::clamp(static_cast<int>(std::floor((b.y0 - min_y) * inv_cell)), 0, ny - 1);
-        const int ix1 = std::clamp(static_cast<int>(std::floor((b.x1 - min_x) * inv_cell)), 0, nx - 1);
-        const int iy1 = std::clamp(static_cast<int>(std::floor((b.y1 - min_y) * inv_cell)), 0, ny - 1);
+        const int ix0 = static_cast<int>(std::clamp(std::floor((b.x0 - min_x) * inv_cell), 0.0, max_ix));
+        const int iy0 = static_cast<int>(std::clamp(std::floor((b.y0 - min_y) * inv_cell), 0.0, max_iy));
+        const int ix1 = static_cast<int>(std::clamp(std::floor((b.x1 - min_x) * inv_cell), 0.0, max_ix));
+        const int iy1 = static_cast<int>(std::clamp(std::floor((b.y1 - min_y) * inv_cell), 0.0, max_iy));
         for (int iy = iy0; iy <= iy1; ++iy) {
             const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(nx);
             for (int ix = ix0; ix <= ix1; ++ix) {
@@ -596,11 +620,23 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
 void SpatialGrid::query_aabb(
     const AABB& q, std::vector<int32_t>& out, std::vector<uint32_t>& stamp, uint32_t cur_stamp) const {
     out.clear();
-    if (nx <= 0 || ny <= 0) return;
-    const int ix0 = std::clamp(static_cast<int>(std::floor((q.x0 - min_x) * inv_cell)), 0, nx - 1);
-    const int iy0 = std::clamp(static_cast<int>(std::floor((q.y0 - min_y) * inv_cell)), 0, ny - 1);
-    const int ix1 = std::clamp(static_cast<int>(std::floor((q.x1 - min_x) * inv_cell)), 0, nx - 1);
-    const int iy1 = std::clamp(static_cast<int>(std::floor((q.y1 - min_y) * inv_cell)), 0, ny - 1);
+    if (nx <= 0 || ny <= 0 ||
+        !std::isfinite(q.x0) || !std::isfinite(q.y0) ||
+        !std::isfinite(q.x1) || !std::isfinite(q.y1) ||
+        q.x1 < q.x0 || q.y1 < q.y0) {
+        return;
+    }
+    const double fx0 = std::floor((q.x0 - min_x) * inv_cell);
+    const double fy0 = std::floor((q.y0 - min_y) * inv_cell);
+    const double fx1 = std::floor((q.x1 - min_x) * inv_cell);
+    const double fy1 = std::floor((q.y1 - min_y) * inv_cell);
+    if (fx1 < 0.0 || fy1 < 0.0 || fx0 >= static_cast<double>(nx) || fy0 >= static_cast<double>(ny)) {
+        return;
+    }
+    const int ix0 = static_cast<int>(std::clamp(fx0, 0.0, static_cast<double>(nx - 1)));
+    const int iy0 = static_cast<int>(std::clamp(fy0, 0.0, static_cast<double>(ny - 1)));
+    const int ix1 = static_cast<int>(std::clamp(fx1, 0.0, static_cast<double>(nx - 1)));
+    const int iy1 = static_cast<int>(std::clamp(fy1, 0.0, static_cast<double>(ny - 1)));
     for (int iy = iy0; iy <= iy1; ++iy) {
         const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(nx);
         for (int ix = ix0; ix <= ix1; ++ix) {
@@ -661,40 +697,51 @@ bool NativeMap::is_in_drivable_area(double x, double y) const noexcept {
 }
 
 double NativeMap::dist_to_drivable_area(double x, double y, double max_search_r) const noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        return (std::isnan(x) || std::isnan(y)) ? std::numeric_limits<double>::quiet_NaN()
+                                                : std::numeric_limits<double>::infinity();
+    }
     if (is_in_drivable_area(x, y)) return 0.0;
     if (drivable_areas.empty()) return std::numeric_limits<double>::infinity();
     double best = std::numeric_limits<double>::infinity();
     bool need_full_scan = (drivable_grid.nx <= 0 || drivable_grid.ny <= 0);
     if (!need_full_scan) {
-        const int cx = static_cast<int>(std::floor((x - drivable_grid.min_x) * drivable_grid.inv_cell));
-        const int cy = static_cast<int>(std::floor((y - drivable_grid.min_y) * drivable_grid.inv_cell));
-        const int r_cells = std::max(1, static_cast<int>(std::ceil(max_search_r * drivable_grid.inv_cell)));
-        const int ix0 = std::clamp(cx - r_cells, 0, drivable_grid.nx - 1);
-        const int iy0 = std::clamp(cy - r_cells, 0, drivable_grid.ny - 1);
-        const int ix1 = std::clamp(cx + r_cells, 0, drivable_grid.nx - 1);
-        const int iy1 = std::clamp(cy + r_cells, 0, drivable_grid.ny - 1);
-        for (int iy = iy0; iy <= iy1; ++iy) {
-            const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(drivable_grid.nx);
-            for (int ix = ix0; ix <= ix1; ++ix) {
-                const size_t c = row + static_cast<size_t>(ix);
-                const uint32_t b = drivable_grid.cell_offsets[c];
-                const uint32_t e = drivable_grid.cell_offsets[c + 1];
-                for (uint32_t k = b; k < e; ++k) {
-                    const auto& poly = drivable_areas[static_cast<size_t>(drivable_grid.cell_items[k])];
-                    if (poly.aabb.min_dist_sq(x, y) >= best * best) continue;
-                    const double d = poly.distance_to_point(x, y);
-                    if (d < best) best = d;
+        const double dcx = std::floor((x - drivable_grid.min_x) * drivable_grid.inv_cell);
+        const double dcy = std::floor((y - drivable_grid.min_y) * drivable_grid.inv_cell);
+        const double dr = std::max(1.0, std::ceil(std::max(0.0, max_search_r) * drivable_grid.inv_cell));
+        if (!std::isfinite(dcx) || !std::isfinite(dcy) || !std::isfinite(dr) ||
+            dcx + dr < 0.0 || dcy + dr < 0.0 ||
+            dcx - dr >= static_cast<double>(drivable_grid.nx) ||
+            dcy - dr >= static_cast<double>(drivable_grid.ny)) {
+            need_full_scan = true;
+        } else {
+            const int ix0 = static_cast<int>(std::clamp(dcx - dr, 0.0, static_cast<double>(drivable_grid.nx - 1)));
+            const int iy0 = static_cast<int>(std::clamp(dcy - dr, 0.0, static_cast<double>(drivable_grid.ny - 1)));
+            const int ix1 = static_cast<int>(std::clamp(dcx + dr, 0.0, static_cast<double>(drivable_grid.nx - 1)));
+            const int iy1 = static_cast<int>(std::clamp(dcy + dr, 0.0, static_cast<double>(drivable_grid.ny - 1)));
+            for (int iy = iy0; iy <= iy1; ++iy) {
+                const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(drivable_grid.nx);
+                for (int ix = ix0; ix <= ix1; ++ix) {
+                    const size_t c = row + static_cast<size_t>(ix);
+                    const uint32_t b = drivable_grid.cell_offsets[c];
+                    const uint32_t e = drivable_grid.cell_offsets[c + 1];
+                    for (uint32_t k = b; k < e; ++k) {
+                        const auto& poly = drivable_areas[static_cast<size_t>(drivable_grid.cell_items[k])];
+                        if (poly.aabb.min_dist_sq(x, y) >= best * best) continue;
+                        const double d = poly.distance_to_point(x, y);
+                        if (d < best) best = d;
+                    }
                 }
             }
+            // Only certified globally optimal if the disk B((x,y), best) lies completely inside the searched cells.
+            const double inf = std::numeric_limits<double>::infinity();
+            const double bx0 = (ix0 == 0) ? -inf : (drivable_grid.min_x + static_cast<double>(ix0) * drivable_grid.cell_size);
+            const double bx1 = (ix1 == drivable_grid.nx - 1) ? inf : (drivable_grid.min_x + static_cast<double>(ix1 + 1) * drivable_grid.cell_size);
+            const double by0 = (iy0 == 0) ? -inf : (drivable_grid.min_y + static_cast<double>(iy0) * drivable_grid.cell_size);
+            const double by1 = (iy1 == drivable_grid.ny - 1) ? inf : (drivable_grid.min_y + static_cast<double>(iy1 + 1) * drivable_grid.cell_size);
+            const double certified_r = std::min(std::min(x - bx0, bx1 - x), std::min(y - by0, by1 - y));
+            need_full_scan = (!std::isfinite(best) || best > certified_r);
         }
-        // Only certified globally optimal if the disk B((x,y), best) lies completely inside the searched cells.
-        const double inf = std::numeric_limits<double>::infinity();
-        const double bx0 = (ix0 == 0) ? -inf : (drivable_grid.min_x + static_cast<double>(ix0) * drivable_grid.cell_size);
-        const double bx1 = (ix1 == drivable_grid.nx - 1) ? inf : (drivable_grid.min_x + static_cast<double>(ix1 + 1) * drivable_grid.cell_size);
-        const double by0 = (iy0 == 0) ? -inf : (drivable_grid.min_y + static_cast<double>(iy0) * drivable_grid.cell_size);
-        const double by1 = (iy1 == drivable_grid.ny - 1) ? inf : (drivable_grid.min_y + static_cast<double>(iy1 + 1) * drivable_grid.cell_size);
-        const double certified_r = std::min(std::min(x - bx0, bx1 - x), std::min(y - by0, by1 - y));
-        need_full_scan = (!std::isfinite(best) || best > certified_r);
     }
     if (need_full_scan) {
         for (const auto& poly : drivable_areas) {

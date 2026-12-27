@@ -25,16 +25,18 @@ struct SpatialGrid {
     void build(const std::vector<AABB>& boxes, double cell_sz = 20.0);
 
     inline void query_point(double x, double y, const int32_t*& begin, const int32_t*& end) const noexcept {
-        if (nx <= 0 || ny <= 0) {
+        if (nx <= 0 || ny <= 0 || !std::isfinite(x) || !std::isfinite(y)) {
             begin = end = nullptr;
             return;
         }
-        const int ix = static_cast<int>(std::floor((x - min_x) * inv_cell));
-        const int iy = static_cast<int>(std::floor((y - min_y) * inv_cell));
-        if (ix < 0 || ix >= nx || iy < 0 || iy >= ny) {
+        const double fx = std::floor((x - min_x) * inv_cell);
+        const double fy = std::floor((y - min_y) * inv_cell);
+        if (!(fx >= 0.0 && fx < static_cast<double>(nx) && fy >= 0.0 && fy < static_cast<double>(ny))) {
             begin = end = nullptr;
             return;
         }
+        const int ix = static_cast<int>(fx);
+        const int iy = static_cast<int>(fy);
         const size_t c = static_cast<size_t>(iy) * static_cast<size_t>(nx) + static_cast<size_t>(ix);
         begin = cell_items.data() + cell_offsets[c];
         end = cell_items.data() + cell_offsets[c + 1];
