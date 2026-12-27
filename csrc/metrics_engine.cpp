@@ -151,19 +151,35 @@ std::vector<double> phase_unwrap_vec(const std::vector<double>& h) {
     return out;
 }
 
+inline MetricRecord make_metric_rec(const MetricBaseCfg& cfg, bool has_score = false, double score = 0.0) {
+    MetricRecord rec;
+    rec.metric_computator = cfg.name;
+    rec.name = cfg.name;
+    rec.metric_category = cfg.category;
+    rec.has_score = has_score;
+    rec.metric_score = score;
+    rec.has_score_unit = cfg.has_score_unit;
+    rec.metric_score_unit = cfg.score_unit;
+    return rec;
+}
+
+inline std::vector<double> savgol_rounded(const std::vector<double>& y, int w, int p, int d, double dt) {
+    auto v = savgol_filter_1d(y, w, p, d, dt);
+    for (double& x : v) x = round_decimals(x, 8);
+    return v;
+}
+
+inline uint64_t obs_track_key(const SimObsObject& obs) noexcept {
+    return (obs.track_key != 0) ? obs.track_key : static_cast<uint64_t>(static_cast<uint32_t>(obs.track_id));
+}
+
 MetricRecord build_within_bound_record(
     const WithinBoundCfg& cfg,
     const std::string& unit,
     const std::vector<int64_t>& timestamps,
     const std::vector<double>& vals,
     bool& out_within_bound) {
-    MetricRecord rec;
-    rec.metric_computator = cfg.name;
-    rec.name = cfg.name;
-    rec.metric_category = cfg.category;
-    rec.has_score = false;
-    rec.has_score_unit = cfg.has_score_unit;
-    rec.metric_score_unit = cfg.score_unit;
+    MetricRecord rec = make_metric_rec(cfg, false);
     rec.has_ts = true;
     rec.ts_unit = unit;
     rec.ts_timestamps = timestamps;
@@ -721,13 +737,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         }
 
         const auto& cfg = mspec.ego_lane_change;
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = false;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, false);
         if (lcs.empty()) {
             rec.stats.push_back(StatEntry::make_int("number_of_" + cfg.name, "count", StatKind::COUNT, 0));
             rec.stats.push_back(StatEntry::make_bool(cfg.name + "_fail_rate_below_threshold", "boolean", StatKind::BOOLEAN, true));
@@ -762,33 +772,14 @@ ScenarioMetricsOutput compute_scenario_metrics(
 
     bool wb_jerk = false, wb_lat_a = false, wb_lon_a = false, wb_lon_j = false, wb_yaw_a = false, wb_yaw_r = false;
 
-    auto ensure_smooth_mag = [&]() {
-        if (smooth_mag_accel.empty()) {
-            smooth_mag_accel = savgol_filter_1d(ego_accel_mag, 8, 2, 0, 1.0);
-            for (double& v : smooth_mag_accel) v = round_decimals(v, 8);
-        }
-    };
-    auto ensure_smooth_lon = [&]() {
-        if (smooth_lon_accel.empty()) {
-            smooth_lon_accel = savgol_filter_1d(ego_center_ax, 8, 2, 0, 1.0);
-            for (double& v : smooth_lon_accel) v = round_decimals(v, 8);
-        }
-    };
-    auto ensure_smooth_lat = [&]() {
-        if (smooth_lat_accel.empty()) {
-            smooth_lat_accel = savgol_filter_1d(ego_center_ay, 8, 2, 0, 1.0);
-            for (double& v : smooth_lat_accel) v = round_decimals(v, 8);
-        }
-    };
-    auto ensure_unwrapped = [&]() {
-        if (unwrapped_hdg.empty()) unwrapped_hdg = phase_unwrap_vec(ego_headings);
-    };
+    auto ensure_smooth_mag = [&]() { if (smooth_mag_accel.empty()) smooth_mag_accel = savgol_rounded(ego_accel_mag, 8, 2, 0, 1.0); };
+    auto ensure_smooth_lon = [&]() { if (smooth_lon_accel.empty()) smooth_lon_accel = savgol_rounded(ego_center_ax, 8, 2, 0, 1.0); };
+    auto ensure_smooth_lat = [&]() { if (smooth_lat_accel.empty()) smooth_lat_accel = savgol_rounded(ego_center_ay, 8, 2, 0, 1.0); };
+    auto ensure_unwrapped = [&]() { if (unwrapped_hdg.empty()) unwrapped_hdg = phase_unwrap_vec(ego_headings); };
 
     if (mspec.ego_jerk.enabled) {
         ensure_smooth_mag();
-        auto jerk = savgol_filter_1d(smooth_mag_accel, 15, 2, 1, mean_dt_s);
-        for (double& v : jerk) v = round_decimals(v, 8);
-        out.records.push_back(build_within_bound_record(mspec.ego_jerk, "meters_per_second_cubed", ego_ts, jerk, wb_jerk));
+        out.records.push_back(build_within_bound_record(mspec.ego_jerk, "meters_per_second_cubed", ego_ts, savgol_rounded(smooth_mag_accel, 15, 2, 1, mean_dt_s), wb_jerk));
     }
     if (mspec.ego_lat_accel.enabled) {
         ensure_smooth_lat();
@@ -800,21 +791,15 @@ ScenarioMetricsOutput compute_scenario_metrics(
     }
     if (mspec.ego_lon_jerk.enabled) {
         ensure_smooth_lon();
-        auto lon_jerk = savgol_filter_1d(smooth_lon_accel, 15, 2, 1, mean_dt_s);
-        for (double& v : lon_jerk) v = round_decimals(v, 8);
-        out.records.push_back(build_within_bound_record(mspec.ego_lon_jerk, "meters_per_second_cubed", ego_ts, lon_jerk, wb_lon_j));
+        out.records.push_back(build_within_bound_record(mspec.ego_lon_jerk, "meters_per_second_cubed", ego_ts, savgol_rounded(smooth_lon_accel, 15, 2, 1, mean_dt_s), wb_lon_j));
     }
     if (mspec.ego_yaw_accel.enabled) {
         ensure_unwrapped();
-        auto yaw_acc = savgol_filter_1d(unwrapped_hdg, 5, 3, 2, mean_dt_s);
-        for (double& v : yaw_acc) v = round_decimals(v, 8);
-        out.records.push_back(build_within_bound_record(mspec.ego_yaw_accel, "radians_per_second_squared", ego_ts, yaw_acc, wb_yaw_a));
+        out.records.push_back(build_within_bound_record(mspec.ego_yaw_accel, "radians_per_second_squared", ego_ts, savgol_rounded(unwrapped_hdg, 5, 3, 2, mean_dt_s), wb_yaw_a));
     }
     if (mspec.ego_yaw_rate.enabled) {
         ensure_unwrapped();
-        auto yaw_rate = savgol_filter_1d(unwrapped_hdg, 5, 2, 1, mean_dt_s);
-        for (double& v : yaw_rate) v = round_decimals(v, 8);
-        out.records.push_back(build_within_bound_record(mspec.ego_yaw_rate, "radians_per_second", ego_ts, yaw_rate, wb_yaw_r));
+        out.records.push_back(build_within_bound_record(mspec.ego_yaw_rate, "radians_per_second", ego_ts, savgol_rounded(unwrapped_hdg, 5, 2, 1, mean_dt_s), wb_yaw_r));
     }
 
     // ------------------------------------------------------------------------
@@ -826,13 +811,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         expert_route_full = native_get_route(map, sim.expert_ego_centers);
         const auto exp_simp = native_get_route_simplified(expert_route_full);
         const auto& cfg = mspec.ego_progress;
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true, 1.0);
 
         if (exp_simp.empty()) {
             ego_progress_ratio = 1.0;
@@ -963,14 +942,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         }
 
         const auto& cfg = mspec.lane_changes_to_goal;
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.metric_score = score;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true, score);
         rec.stats.push_back(StatEntry::make_int("number_of_" + cfg.name, "count", StatKind::COUNT, final_lc >= 0 ? final_lc : 0));
         rec.stats.push_back(StatEntry::make_bool("did_ego_got_to_goal_lane", "boolean", StatKind::BOOLEAN, final_lc == 0));
         out.records.push_back(std::move(rec));
@@ -1016,23 +988,14 @@ ScenarioMetricsOutput compute_scenario_metrics(
         }
 
         const double da_val = far_from_da ? 0.0 : 1.0;
-        MetricRecord rec1;
-        rec1.metric_computator = cfg.name;
-        rec1.name = cfg.name;
-        rec1.metric_category = cfg.category;
-        rec1.has_score = true;
-        rec1.metric_score = da_val;
-        rec1.has_score_unit = cfg.has_score_unit;
-        rec1.metric_score_unit = cfg.score_unit;
+        MetricRecord rec1 = make_metric_rec(cfg, true, da_val);
         rec1.stats.push_back(StatEntry::make_float(cfg.name, "boolean", StatKind::BOOLEAN, da_val));
         out.records.push_back(std::move(rec1));
 
-        MetricRecord rec2;
-        rec2.metric_computator = cfg.name;
+        MetricRecord rec2 = make_metric_rec(cfg, false);
         rec2.name = "corners_in_drivable_area";
-        rec2.metric_category = cfg.category;
-        rec2.has_score = false;
         rec2.has_score_unit = false;
+        rec2.metric_score_unit.clear();
         rec2.has_ts = true;
         rec2.ts_unit = "boolean";
         rec2.ts_timestamps = ego_ts;
@@ -1058,9 +1021,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
             const bool ego_multi_or_non_da = (common_or_conn_ts_set.count(ts) == 0);
             if (t >= sim.obs_history.size()) continue;
             for (const auto& obs : sim.obs_history[t]) {
-                const uint64_t tkey = (obs.track_key != 0)
-                    ? obs.track_key
-                    : static_cast<uint64_t>(static_cast<uint32_t>(obs.track_id));
+                const uint64_t tkey = obs_track_key(obs);
                 if (collided_tkeys.count(tkey) > 0) continue;
                 if (!obb_intersects(ego.box, obs.box)) continue;
                 collided_tkeys.insert(tkey);
@@ -1096,14 +1057,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
                                         col_score(n_veh, cfg.max_violation_threshold_vehicle) *
                                         col_score(n_obj, cfg.max_violation_threshold_object));
 
-            MetricRecord rec;
-            rec.metric_computator = cfg.name;
-            rec.name = cfg.name;
-            rec.metric_category = cfg.category;
-            rec.has_score = true;
-            rec.metric_score = score;
-            rec.has_score_unit = cfg.has_score_unit;
-            rec.metric_score_unit = cfg.score_unit;
+            MetricRecord rec = make_metric_rec(cfg, true, score);
             rec.stats.push_back(StatEntry::make_bool(cfg.name, "boolean", StatKind::BOOLEAN, n_all == 0));
             rec.stats.push_back(StatEntry::make_int("number_of_all_at_fault_collisions", "count", StatKind::COUNT, n_all));
             rec.stats.push_back(StatEntry::make_int("number_of_at_fault_collisions_with_VRUs", "count", StatKind::COUNT, n_vru));
@@ -1177,9 +1131,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
 
             rel.clear();
             for (const auto& obs : sim.obs_history[t]) {
-                const uint64_t tkey = (obs.track_key != 0)
-                    ? obs.track_key
-                    : static_cast<uint64_t>(static_cast<uint32_t>(obs.track_id));
+                const uint64_t tkey = obs_track_key(obs);
                 if (excl_tkeys.count(tkey) > 0) continue;
                 const double ang = agent_relative_angle(ego.ra_x, ego.ra_y, ego.heading, obs.box.cx, obs.box.cy);
                 const bool ahead = (ang < kRad30);
@@ -1249,14 +1201,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
             if (v < min_ttc) min_ttc = v;
             if (!(cfg.least_min_ttc < v)) all_within = false;
         }
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.metric_score = all_within ? 1.0 : 0.0;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true, all_within ? 1.0 : 0.0);
         rec.has_ts = true;
         rec.ts_unit = "time_to_collision_under_" + cfg.time_horizon_str + "_seconds [s]";
         rec.ts_timestamps = ego_ts;
@@ -1303,29 +1248,21 @@ ScenarioMetricsOutput compute_scenario_metrics(
                 bool all_sl = true;
                 double max_sl = -1.0;
                 bool any_sl = false;
+                auto check_sl = [&](int32_t eid) noexcept -> bool {
+                    const auto& le = map.edges[static_cast<size_t>(eid)];
+                    if (!le.has_speed_limit || le.speed_limit_mps == 0.0) { all_sl = false; return false; }
+                    if (le.speed_limit_mps > max_sl) max_sl = le.speed_limit_mps;
+                    any_sl = true;
+                    return true;
+                };
                 if (e0.is_lane) {
-                    if (!e0.has_speed_limit || e0.speed_limit_mps == 0.0) {
-                        all_sl = false;
-                    } else {
-                        max_sl = e0.speed_limit_mps;
-                        any_sl = true;
-                    }
+                    check_sl(ro[0]);
                 } else {
                     for (int32_t eidx : ro) {
                         const auto& lc = map.edges[static_cast<size_t>(eidx)];
-                        for (int32_t oe : lc.outgoing) {
-                            const auto& le = map.edges[static_cast<size_t>(oe)];
-                            if (!le.has_speed_limit || le.speed_limit_mps == 0.0) { all_sl = false; break; }
-                            if (le.speed_limit_mps > max_sl) max_sl = le.speed_limit_mps;
-                            any_sl = true;
-                        }
+                        for (int32_t oe : lc.outgoing) if (!check_sl(oe)) break;
                         if (!all_sl) break;
-                        for (int32_t ie : lc.incoming) {
-                            const auto& le = map.edges[static_cast<size_t>(ie)];
-                            if (!le.has_speed_limit || le.speed_limit_mps == 0.0) { all_sl = false; break; }
-                            if (le.speed_limit_mps > max_sl) max_sl = le.speed_limit_mps;
-                            any_sl = true;
-                        }
+                        for (int32_t ie : lc.incoming) if (!check_sl(ie)) break;
                         if (!all_sl) break;
                     }
                 }
@@ -1349,13 +1286,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         }
         if (n > 0 && ego_ts.back() != 0 && open_v) close_win(ego_ts.back());
 
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true);
         rec.has_ts = true;
         rec.ts_unit = "over_speeding[meters_per_second]";
         rec.ts_timestamps = ego_ts;
@@ -1401,14 +1332,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
     if (mspec.ego_is_comfortable.enabled) {
         const auto& cfg = mspec.ego_is_comfortable;
         const bool comf = wb_jerk && wb_lat_a && wb_lon_a && wb_lon_j && wb_yaw_a && wb_yaw_r;
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.metric_score = comf ? 1.0 : 0.0;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true, comf ? 1.0 : 0.0);
         rec.stats.push_back(StatEntry::make_bool("ego_is_comfortable", "boolean", StatKind::BOOLEAN, comf));
         out.records.push_back(std::move(rec));
     }
@@ -1419,14 +1343,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
     if (mspec.making_progress.enabled) {
         const auto& cfg = mspec.making_progress;
         const bool mp = (ego_progress_ratio >= cfg.min_progress_threshold);
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.metric_score = mp ? 1.0 : 0.0;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true, mp ? 1.0 : 0.0);
         rec.stats.push_back(StatEntry::make_bool("ego_is_making_progress", "boolean", StatKind::BOOLEAN, mp));
         out.records.push_back(std::move(rec));
     }
@@ -1485,14 +1402,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
         else if (max_neg < cfg.violation_threshold) score = 0.5;
         else score = 0.0;
 
-        MetricRecord rec;
-        rec.metric_computator = cfg.name;
-        rec.name = cfg.name;
-        rec.metric_category = cfg.category;
-        rec.has_score = true;
-        rec.metric_score = score;
-        rec.has_score_unit = cfg.has_score_unit;
-        rec.metric_score_unit = cfg.score_unit;
+        MetricRecord rec = make_metric_rec(cfg, true, score);
         rec.has_ts = true;
         rec.ts_unit = "progress_along_driving_direction_in_last_" + cfg.time_horizon_str + "_seconds_[m]";
         rec.ts_timestamps = ego_ts;
@@ -1531,14 +1441,7 @@ ScenarioMetricsOutput compute_scenario_metrics(
                 }
             }
             const bool passed = (ego_progress_ratio >= max_prog);
-            MetricRecord rec;
-            rec.metric_computator = cfg.name;
-            rec.name = cfg.name;
-            rec.metric_category = cfg.category;
-            rec.has_score = true;
-            rec.metric_score = passed ? 1.0 : 0.0;
-            rec.has_score_unit = cfg.has_score_unit;
-            rec.metric_score_unit = cfg.score_unit;
+            MetricRecord rec = make_metric_rec(cfg, true, passed ? 1.0 : 0.0);
             // Exact upstream EgoSortsObstacleStatistics quirk: stat name is always 'ego_sorts_construction_zone'
             rec.stats.push_back(StatEntry::make_bool("ego_sorts_construction_zone", "boolean", StatKind::BOOLEAN, passed));
             out.records.push_back(std::move(rec));

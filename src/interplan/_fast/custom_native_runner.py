@@ -10,8 +10,6 @@ speedup with exact parity and zero changes to user model code.
 from __future__ import annotations
 
 import concurrent.futures
-import copy
-import dis
 import logging
 import multiprocessing
 import os
@@ -23,39 +21,12 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
-from nuplan.common.actor_state.agent import Agent
-from nuplan.common.actor_state.car_footprint import CarFootprint
-from nuplan.common.actor_state.dynamic_car_state import DynamicCarState
-from nuplan.common.actor_state.ego_state import EgoState
-from nuplan.common.actor_state.oriented_box import OrientedBox
-from nuplan.common.actor_state.scene_object import SceneObjectMetadata
-from nuplan.common.actor_state.state_representation import (
-    StateSE2,
-    StateVector2D,
-    TimePoint,
-)
-from nuplan.common.actor_state.static_object import StaticObject
-from nuplan.common.actor_state.tracked_objects import TrackedObjects
-from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
+from nuplan.common.actor_state.state_representation import StateSE2, TimePoint
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
-from nuplan.common.maps.abstract_map import AbstractMap
-from nuplan.common.maps.maps_datatypes import (
-    TrafficLightStatusData,
-    TrafficLightStatusType,
-)
-from nuplan.common.maps.nuplan_map.nuplan_map import NuPlanMap
-from nuplan.planning.simulation.callback.metric_callback import MetricCallback
-from nuplan.planning.simulation.callback.multi_callback import MultiCallback
-from nuplan.planning.simulation.controller.motion_model.kinematic_bicycle import (
-    KinematicBicycleModel,
-)
-from nuplan.planning.simulation.controller.tracker.lqr import LQRTracker
-from nuplan.planning.simulation.controller.two_stage_controller import TwoStageController
+from nuplan.common.maps.maps_datatypes import TrafficLightStatusData, TrafficLightStatusType
 from nuplan.planning.simulation.history.simulation_history_buffer import (
     SimulationHistoryBuffer,
 )
-from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
 from nuplan.planning.simulation.planner.abstract_planner import (
     AbstractPlanner,
     PlannerInitialization,
@@ -67,22 +38,25 @@ from nuplan.planning.simulation.runner.simulations_runner import SimulationRunne
 from nuplan.planning.simulation.simulation_time_controller.simulation_iteration import (
     SimulationIteration,
 )
-from nuplan.planning.simulation.simulation_time_controller.step_simulation_time_controller import (
-    StepSimulationTimeController,
-)
 from nuplan.planning.utils.multithreading.worker_pool import Task
 
+from interplan._fast._forkserver_worker import _PY_EGO_TYPES_FAST as _PY_EGO_TYPES
+from interplan._fast._forkserver_worker import (
+    _PY_OBS_TYPES_FAST,
+    _build_worker_history_buffer,
+    _extract_traj_step_args,
+    _get_worker_imports,
+    _pack_planner_report_data,
+    _reset_planner_runtime_buffers,
+    is_native_map_enabled,
+    run_session_loop,
+)
 from interplan._fast.hardware_autotune import (
     CustomExecutionPlan,
     resolve_custom_execution_plan,
 )
-from interplan.planning.scenario_builder.nuplan_db.modified_nuplan_scenario import (
-    ModifiedNuPlanScenario,
-)
-from interplan.planning.simulation.observation.idm.idm_modified_agent_manager import (
-    IDMAgentsBehavior,
-)
-from interplan.planning.simulation.observation.idm_modified_agents import IDMAgents
+from interplan._fast.native_runner import _extract_runner_batch_specs_internal
+from interplan._fast.native_runner import is_verified_noop_log_callback as is_verified_noop_log_callback
 
 logger = logging.getLogger(__name__)
 
@@ -92,48 +66,7 @@ _TL_ENUMS: Tuple[TrafficLightStatusType, ...] = (
     TrafficLightStatusType.RED,
     TrafficLightStatusType.UNKNOWN,
 )
-
-_OBJ_TYPES_TUP: Tuple[TrackedObjectType, ...] = (
-    TrackedObjectType.VEHICLE,
-    TrackedObjectType.PEDESTRIAN,
-    TrackedObjectType.BICYCLE,
-    TrackedObjectType.TRAFFIC_CONE,
-    TrackedObjectType.BARRIER,
-    TrackedObjectType.CZONE_SIGN,
-    TrackedObjectType.GENERIC_OBJECT,
-)
-
-_CAT_STRS_TUP: Tuple[str, ...] = (
-    "vehicle",
-    "pedestrian",
-    "bicycle",
-    "traffic_cone",
-    "barrier",
-    "czone_sign",
-    "generic_object",
-)
-
-_PY_OBS_TYPES: Tuple[Any, ...] = (
-    TrackedObjects,
-    Agent,
-    StaticObject,
-    OrientedBox,
-    StateSE2,
-    StateVector2D,
-    SceneObjectMetadata,
-    _OBJ_TYPES_TUP,
-    _CAT_STRS_TUP,
-    TimePoint,
-)
-
-_PY_EGO_TYPES: Tuple[Any, ...] = (
-    EgoState,
-    CarFootprint,
-    DynamicCarState,
-    StateSE2,
-    StateVector2D,
-    TimePoint,
-)
+_PY_OBS_TYPES = _PY_OBS_TYPES_FAST
 
 _FORKSERVER_BLAS_VARS = (
     "OMP_NUM_THREADS",
@@ -143,192 +76,22 @@ _FORKSERVER_BLAS_VARS = (
     "NUMEXPR_NUM_THREADS",
 )
 _FORKSERVER_CTX: Any = None
-
-_OBJ_TYPE_BIT = {
-    TrackedObjectType.VEHICLE: 1 << 0,
-    TrackedObjectType.PEDESTRIAN: 1 << 1,
-    TrackedObjectType.BICYCLE: 1 << 2,
-    TrackedObjectType.TRAFFIC_CONE: 1 << 3,
-    TrackedObjectType.BARRIER: 1 << 4,
-    TrackedObjectType.CZONE_SIGN: 1 << 5,
-    TrackedObjectType.GENERIC_OBJECT: 1 << 6,
-}
-
-_BEH_TO_INT = {
-    "DEFAULT": 1,
-    "ASSERTIVE": 2,
-    "CAUTIOUS": 3,
-    "MIXED": 4,
-}
-
-_CALLBACK_HOOK_NAMES = (
-    "on_initialization_start",
-    "on_initialization_end",
-    "on_step_start",
-    "on_step_end",
-    "on_planner_start",
-    "on_planner_end",
-    "on_simulation_start",
-    "on_simulation_end",
-)
-
-_NOOP_OPNAMES = frozenset({"RESUME", "RETURN_CONST", "LOAD_CONST", "RETURN_VALUE", "NOP"})
-
-# Module-global read-only context populated immediately before POSIX fork() for zero-pickle CoW workers.
 _FORK_CTX: Optional[Dict[str, Any]] = None
 
 
-def is_verified_noop_log_callback(cb: Any) -> bool:
-    """Return True strictly for NoOpSimulationLogCallback instances whose hooks have zero side effects."""
-    cls = type(cb)
-    if cls.__name__ != "NoOpSimulationLogCallback":
-        return False
-    inst_dict = getattr(cb, "__dict__", {})
-    for hname in _CALLBACK_HOOK_NAMES:
-        if hname in inst_dict:
-            return False
-        fn = getattr(cls, hname, None)
-        if fn is None or not hasattr(fn, "__code__"):
-            return False
-        for instr in dis.get_instructions(fn.__code__):
-            if instr.opname not in _NOOP_OPNAMES:
-                return False
-            if instr.opname in ("RETURN_CONST", "LOAD_CONST") and instr.argval is not None:
-                return False
-    return True
+def _LazyNativeMapProxy(map_name: str, scenario: Any, gpkg_path: Optional[str] = None) -> Any:
+    """Create a lazy NuPlanMap/NativeCityMap proxy backed by the shared worker implementation."""
+    return _get_worker_imports()["LazyMapProxy"](
+        str(getattr(scenario, "_map_root", "") or ""),
+        str(getattr(scenario, "_map_version", "") or ""),
+        map_name,
+        gpkg_path=gpkg_path,
+        scenario=scenario,
+    )
 
 
-class _LazyNativeMapProxy(NuPlanMap):
-    """Lightweight NuPlanMap/AbstractMap proxy exposing .map_name at zero cost and loading C++20 NativeCityMap/NuPlanMap lazily."""
-
-    def __init__(
-        self,
-        map_name: str,
-        scenario: ModifiedNuPlanScenario,
-        gpkg_path: Optional[str] = None,
-    ) -> None:
-        self._map_name = str(map_name)
-        self._scenario = scenario
-        self._native_gpkg_path: Optional[str] = gpkg_path
-        self._real_map: Optional[AbstractMap] = None
-
-    def _ensure_real(self) -> AbstractMap:
-        rm = self._real_map
-        if rm is None:
-            if (
-                self._native_gpkg_path
-                and getattr(self._scenario, "_map_api", None) is None
-                and os.environ.get("NUPLAN_FAST", "1") != "0"
-                and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
-                and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
-                and os.environ.get("INTERPLAN_CPP", "1") != "0"
-            ):
-                try:
-                    from nuplan._fast.native_map_api import get_native_backed_map_api
-
-                    map_root = str(getattr(self._scenario, "_map_root", "") or "")
-                    map_version = str(getattr(self._scenario, "_map_version", "") or "")
-                    rm = get_native_backed_map_api(
-                        self._native_gpkg_path, map_root, map_version, self._map_name
-                    )
-                except Exception:
-                    rm = None
-            if rm is None:
-                rm = self._scenario.map_api
-            self._real_map = rm
-        return rm
-
-    @property
-    def map_name(self) -> str:
-        return self._map_name
-
-    def get_available_map_objects(self) -> Any:
-        return self._ensure_real().get_available_map_objects()
-
-    def get_available_raster_layers(self) -> Any:
-        return self._ensure_real().get_available_raster_layers()
-
-    def get_raster_map_layer(self, layer: Any) -> Any:
-        return self._ensure_real().get_raster_map_layer(layer)
-
-    def get_raster_map(self, layers: Any) -> Any:
-        return self._ensure_real().get_raster_map(layers)
-
-    def is_in_layer(self, point: Any, layer: Any) -> bool:
-        return self._ensure_real().is_in_layer(point, layer)
-
-    def get_all_map_objects(self, point: Any, layer: Any) -> Any:
-        return self._ensure_real().get_all_map_objects(point, layer)
-
-    def get_one_map_object(self, point: Any, layer: Any) -> Any:
-        return self._ensure_real().get_one_map_object(point, layer)
-
-    def get_proximal_map_objects(self, point: Any, radius: float, layers: Any) -> Any:
-        return self._ensure_real().get_proximal_map_objects(point, radius, layers)
-
-    def get_map_object(self, object_id: str, layer: Any) -> Any:
-        return self._ensure_real().get_map_object(object_id, layer)
-
-    def get_distance_to_nearest_map_object(self, point: Any, layer: Any) -> Any:
-        return self._ensure_real().get_distance_to_nearest_map_object(point, layer)
-
-    def get_distance_to_nearest_raster_layer(self, point: Any, layer: Any) -> Any:
-        return self._ensure_real().get_distance_to_nearest_raster_layer(point, layer)
-
-    def get_distances_matrix_to_nearest_map_object(self, points: Any, layer: Any) -> Any:
-        return self._ensure_real().get_distances_matrix_to_nearest_map_object(points, layer)
-
-    def initialize_all_layers(self) -> None:
-        self._ensure_real().initialize_all_layers()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._ensure_real(), name)
-
-
-class _LazyDetectionsTracks(DetectionsTracks):
-    """Authentic DetectionsTracks subclass materializing C++ frame objects lazily on first read."""
-
-    __slots__ = ("_cpp", "_cap", "_frame_kind", "_frame_idx", "_cached_to")
-
-    def __init__(self, cpp: Any, cap: Any, frame_kind: int, frame_idx: int) -> None:
-        object.__setattr__(self, "_cpp", cpp)
-        object.__setattr__(self, "_cap", cap)
-        object.__setattr__(self, "_frame_kind", frame_kind)
-        object.__setattr__(self, "_frame_idx", frame_idx)
-        object.__setattr__(self, "_cached_to", None)
-
-    @property
-    def tracked_objects(self) -> TrackedObjects:
-        to = self._cached_to
-        if to is None:
-            to = self._cpp.session_materialize_obs(
-                self._cap, self._frame_kind, self._frame_idx, _PY_OBS_TYPES
-            )
-            object.__setattr__(self, "_cached_to", to)
-            # Release capsule reference once materialized
-            object.__setattr__(self, "_cap", None)
-            object.__setattr__(self, "_cpp", None)
-        return to
-
-    def __deepcopy__(self, memo: Dict[int, Any]) -> DetectionsTracks:
-        return copy.deepcopy(DetectionsTracks(self.tracked_objects), memo)
-
-    def __reduce__(self) -> Tuple[type, Tuple[TrackedObjects]]:
-        return (DetectionsTracks, (self.tracked_objects,))
-
-
-def _pack_planner_report_data(p_rep: Any) -> Any:
-    """Serialize PlannerReport or MLPlannerReport runtimes losslessly for IPC/return tuples."""
-    if p_rep is None:
-        return []
-    comp = list(getattr(p_rep, "compute_trajectory_runtimes", ()))
-    if hasattr(p_rep, "feature_building_runtimes") and hasattr(p_rep, "inference_runtimes"):
-        return {
-            "compute": comp,
-            "feature_building": list(p_rep.feature_building_runtimes),
-            "inference": list(p_rep.inference_runtimes),
-        }
-    return comp
+def _LazyDetectionsTracks(cpp: Any, cap: Any, frame_kind: int, frame_idx: int) -> Any:
+    return _get_worker_imports()["LazyDetectionsTracks"](cpp, cap, frame_kind, frame_idx)
 
 
 def _unpack_planner_report_data(data: Any) -> PlannerReport:
@@ -340,13 +103,6 @@ def _unpack_planner_report_data(data: Any) -> PlannerReport:
             inference_runtimes=list(data.get("inference", ())),
         )
     return PlannerReport(compute_trajectory_runtimes=list(data))
-
-
-def _reset_planner_runtime_buffers(planner: Any) -> None:
-    """Clear accumulated planner runtime lists on failure so shared instances never leak dirty state."""
-    for attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
-        if hasattr(planner, attr):
-            setattr(planner, attr, [])
 
 
 def _full_vp_key(vp: Any) -> Tuple[Any, ...]:
@@ -365,151 +121,6 @@ def _full_vp_key(vp: Any) -> Tuple[Any, ...]:
     )
 
 
-def _ego_from_tuple(t: Tuple[Any, ...], vp: VehicleParameters, cpp: Any = None) -> EgoState:
-    """Build an authentic EgoState from a C++20 SimEgoState 12-tuple (C-API fast path)."""
-    if cpp is not None:
-        return cpp.build_ego_state_fast(
-            t,
-            vp,
-            float(vp.rear_axle_to_center),
-            float(vp.length),
-            float(vp.width),
-            float(vp.height),
-            _PY_EGO_TYPES,
-        )
-    return EgoState.build_from_rear_axle(
-        rear_axle_pose=StateSE2(t[1], t[2], t[3]),
-        rear_axle_velocity_2d=StateVector2D(t[4], t[5]),
-        rear_axle_acceleration_2d=StateVector2D(t[6], t[7]),
-        tire_steering_angle=t[10],
-        time_point=TimePoint(t[0]),
-        vehicle_parameters=vp,
-        is_in_auto_mode=True,
-        angular_vel=t[8],
-        angular_accel=t[9],
-        tire_steering_rate=t[11],
-    )
-
-
-def _extract_traj_step_args(
-    trajectory: Any,
-    cur_ts_us: Optional[int] = None,
-    lqr_dt: Optional[float] = None,
-    tracking_horizon: Optional[int] = None,
-) -> Tuple[Any, ...]:
-    """Extract contiguous trajectory arrays for C++20 session_step_arrays (zero-copy fast path)."""
-    if getattr(trajectory, "_fast_ego_enabled", False):
-        times_us = trajectory._fast_times_us
-        linear = trajectory._fast_linear
-        headings = trajectory._fast_heading_raw
-        if (
-            isinstance(times_us, np.ndarray)
-            and isinstance(linear, np.ndarray)
-            and isinstance(headings, np.ndarray)
-            and times_us.dtype == np.int64
-            and linear.dtype == np.float64
-            and linear.ndim == 2
-            and linear.shape[1] == 8
-            and headings.dtype == np.float64
-            and times_us.shape[0] == linear.shape[0] == headings.shape[0]
-            and times_us.shape[0] >= 2
-        ):
-            if not times_us.flags.c_contiguous:
-                times_us = np.ascontiguousarray(times_us, dtype=np.int64)
-            if not linear.flags.c_contiguous:
-                linear = np.ascontiguousarray(linear, dtype=np.float64)
-            if not headings.flags.c_contiguous:
-                headings = np.ascontiguousarray(headings, dtype=np.float64)
-            return (times_us, linear, headings)
-
-    from nuplan.planning.simulation.trajectory.interpolated_trajectory import (
-        InterpolatedTrajectory,
-    )
-
-    states = None
-    # Non-InterpolatedTrajectory subclasses may implement non-linear spline interpolation in
-    # get_state_at_times(); sample exact LQR tracking times directly to preserve parity.
-    if (
-        cur_ts_us is not None
-        and lqr_dt is not None
-        and tracking_horizon is not None
-        and not isinstance(trajectory, InterpolatedTrajectory)
-        and callable(getattr(trajectory, "get_state_at_times", None))
-    ):
-        try:
-            t_start = int(trajectory.start_time.time_us)
-            t_end = int(trajectory.end_time.time_us)
-            dt_us = max(1, int(float(lqr_dt) * 1_000_000.0))
-            if t_end > t_start and (t_end - t_start) // dt_us <= 4096:
-                grid_us = list(range(t_start, t_end + 1, dt_us))
-                if grid_us[-1] < t_end:
-                    grid_us.append(t_end)
-                cur_q = int(cur_ts_us)
-                if t_start < cur_q < t_end and (cur_q - t_start) % dt_us != 0:
-                    grid_us.append(cur_q)
-                    grid_us.sort()
-                if len(grid_us) >= 2:
-                    states = trajectory.get_state_at_times([TimePoint(q) for q in grid_us])
-        except Exception:
-            states = None
-
-    if states is None:
-        states = trajectory.get_sampled_trajectory()
-    n = len(states)
-    if n < 2:
-        raise ValueError(f"Trajectory must contain at least 2 states, got {n}")
-    times_us = np.empty(n, dtype=np.int64)
-    ra_x = np.empty(n, dtype=np.float64)
-    ra_y = np.empty(n, dtype=np.float64)
-    headings = np.empty(n, dtype=np.float64)
-    for i, st in enumerate(states):
-        times_us[i] = int(st.time_us)
-        ra = st.rear_axle
-        ra_x[i] = float(ra.x)
-        ra_y[i] = float(ra.y)
-        headings[i] = float(ra.heading)
-    return (times_us, ra_x, ra_y, headings)
-
-
-def _extract_custom_callbacks(
-    callback: Any,
-    extract_metrics_spec_fn: Any,
-) -> Tuple[bool, Optional[Path], Dict[str, Any]]:
-    """Validate callback stack for custom planners: MetricCallback + NoOpSimulationLogCallback only.
-
-    Callbacks with external side effects (SimulationLogCallback, TimingCallback, custom callbacks)
-    return ``(False, None, {})`` to trigger clean Layer-A fallback.
-    """
-    cbs: List[Any]
-    if callback is None:
-        cbs = []
-    elif type(callback) is MultiCallback:
-        cbs = list(callback.callbacks)
-    elif type(callback) is MetricCallback or is_verified_noop_log_callback(callback):
-        cbs = [callback]
-    else:
-        return False, None, {}
-
-    metric_cbs: List[MetricCallback] = []
-    for cb in cbs:
-        if type(cb) is MetricCallback:
-            metric_cbs.append(cb)
-        elif is_verified_noop_log_callback(cb):
-            continue
-        else:
-            return False, None, {}
-
-    if len(metric_cbs) > 1:
-        return False, None, {}
-    if len(metric_cbs) == 0:
-        return True, None, {"enabled": False}
-
-    m_ok, m_dir, md = extract_metrics_spec_fn(metric_cbs[0])
-    if not m_ok:
-        return False, None, {}
-    return True, m_dir, md
-
-
 def extract_custom_runner_batch_specs(
     runners: List[SimulationRunner],
     sim_cls: type,
@@ -526,237 +137,15 @@ def extract_custom_runner_batch_specs(
     ]
 ]:
     """Validate and extract C++20 batch specs for arbitrary custom AbstractPlanner runners."""
-    if not runners:
-        return None
-
-    gpkg_index: Dict[str, int] = {}
-    gpkg_paths: List[str] = []
-    db_req_index: Dict[Tuple[str, str, int, float, float, float, int], int] = {}
-    base_db_reqs: List[Tuple[str, str, int, float, float, float, int]] = []
-    specs: List[Dict[str, Any]] = []
-    shared_metric_dir: Optional[Path] = None
-    metric_dir_set = False
-    cb_cache: Dict[int, Tuple[bool, Optional[Path], Dict[str, Any]]] = {}
-
-    for runner in runners:
-        if type(runner) is not SimulationRunner:
-            return None
-        sim = runner.simulation
-        if type(sim) is not sim_cls:
-            return None
-        sc = sim.scenario
-        if type(sc) is not ModifiedNuPlanScenario:
-            return None
-        planner = runner.planner
-        if not isinstance(planner, AbstractPlanner):
-            return None
-        if planner.observation_type() is not DetectionsTracks:
-            return None
-        ctrl = sim._ego_controller
-        if type(ctrl) is not TwoStageController:
-            return None
-        tracker = ctrl._tracker
-        mm = ctrl._motion_model
-        if type(tracker) is not LQRTracker or type(mm) is not KinematicBicycleModel:
-            return None
-        obs = sim._observations
-        if type(obs) is not IDMAgents:
-            return None
-        if obs._planned_trajectory_samples or obs._planned_trajectory_sample_interval:
-            return None
-        if type(sim._time_controller) is not StepSimulationTimeController:
-            return None
-
-        cb = sim._callback
-        cb_key = id(cb)
-        cached_cb = cb_cache.get(cb_key)
-        if cached_cb is None:
-            cached_cb = _extract_custom_callbacks(cb, extract_metrics_spec_fn)
-            cb_cache[cb_key] = cached_cb
-        m_ok, m_dir, metrics_dict = cached_cb
-        if not m_ok:
-            return None
-        if not metric_dir_set:
-            shared_metric_dir = m_dir
-            metric_dir_set = True
-        elif m_dir != shared_metric_dir:
-            return None
-
-        log_file = sc._log_file
-        if not log_file or not Path(log_file).is_file():
-            return None
-        gpkg = resolve_gpkg_fn(sc._map_root, sc._map_version, sc._map_name)
-        if gpkg is None:
-            return None
-
-        map_idx = gpkg_index.get(gpkg)
-        if map_idx is None:
-            map_idx = len(gpkg_paths)
-            gpkg_index[gpkg] = map_idx
-            gpkg_paths.append(gpkg)
-
-        db_interval = float(sc.database_interval)
-        if pickle_buffer_compat:
-            buf_dur = float(sim._simulation_history_buffer_duration) + db_interval
-            buf_size = int(buf_dur / db_interval) + 1
-        else:
-            buf_size = int(sim._history_buffer_size)
-
-        ext_info = sc._scenario_extraction_info
-        if ext_info is None:
-            return None
-        db_key = (
-            log_file,
-            str(sc._initial_lidar_token),
-            int(sc._initial_lidar_timestamp),
-            float(ext_info.scenario_duration),
-            float(ext_info.extraction_offset),
-            float(ext_info.subsample_ratio),
-            int(buf_size),
-            not bool(sc._augment_agents_flag),
-        )
-        base_db_idx = db_req_index.get(db_key)
-        if base_db_idx is None:
-            base_db_idx = len(base_db_reqs)
-            db_req_index[db_key] = base_db_idx
-            base_db_reqs.append(db_key)
-
-        mod = sc.modification or {}
-        mod_details = sc.mod_details or {}
-        has_special = "special_scenario" in mod
-        special_key = str(mod["special_scenario"]) if has_special else ""
-        special_num = int(mod["special_scenario"]) if has_special else 0
-        sp_map = (
-            mod_details.get("special_scenario", {})
-            if (has_special and isinstance(mod_details, dict))
-            else {}
-        )
-        sp_dict = (
-            sp_map.get(special_key) or sp_map.get(special_num) or {}
-            if isinstance(sp_map, dict)
-            else {}
-        )
-
-        rb_pts: List[Tuple[float, float]] = []
-        if isinstance(mod_details, dict) and "roadblock_locations_to_spawn_agents" in mod_details:
-            if has_special and isinstance(sp_dict, dict) and "roadblock_locations_to_spawn_agents" in sp_dict:
-                raw_locs = sp_dict["roadblock_locations_to_spawn_agents"]
-            else:
-                raw_locs = mod_details["roadblock_locations_to_spawn_agents"]
-            for loc in raw_locs:
-                rb_pts.append((float(loc[0]), float(loc[1])))
-
-        extra_agents: List[Tuple[float, float, float, bool, int]] = []
-        if isinstance(mod_details, dict) and "extra_agents_to_spawn" in mod_details:
-            for ag in mod_details["extra_agents_to_spawn"]:
-                meta = ag[3] if len(ag) > 3 and isinstance(ag[3], dict) else {}
-                snap = bool(meta.get("snap", False))
-                beh = 1 if meta.get("behavior") == "default" else 3
-                extra_agents.append((float(ag[0]), float(ag[1]), float(ag[2]), snap, beh))
-
-        stopped_vehicles: List[Tuple[float, float, float]] = []
-        stopped_buses: List[Tuple[float, float, float]] = []
-        pedestrians: List[Tuple[float, float, float, float, int]] = []
-        cones: List[Tuple[float, float, float]] = []
-        if has_special and isinstance(sp_dict, dict):
-            for v in sp_dict.get("stopped_vehicle", ()):
-                stopped_vehicles.append((float(v[0]), float(v[1]), float(v[2])))
-            for b in sp_dict.get("stopped_bus", ()):
-                stopped_buses.append((float(b[0]), float(b[1]), float(b[2])))
-            for p in sp_dict.get("pedestrian", ()):
-                act = int(p[4]) if (len(p) > 4 and p[4]) else 0
-                pedestrians.append((float(p[0]), float(p[1]), float(p[2]), float(p[3]), act))
-            for c in sp_dict.get("cones", ()):
-                cones.append((float(c[0]), float(c[1]), 0.0))
-
-        ol_mask = 0
-        for ot in obs._open_loop_detections_types:
-            ol_mask |= _OBJ_TYPE_BIT.get(ot, 0)
-
-        beh_val = obs.IDM_agents_behavior
-        if isinstance(beh_val, IDMAgentsBehavior):
-            beh_int = int(beh_val.value)
-        else:
-            beh_key = str(beh_val).upper()
-            if beh_key not in _BEH_TO_INT:
-                return None
-            beh_int = _BEH_TO_INT[beh_key]
-
-        vp = mm._vehicle
-        q_lat_diag = tracker._q_lateral.diagonal()
-
-        specs.append(
-            {
-                "map_idx": map_idx,
-                "base_db_idx": base_db_idx,
-                "map_root": str(sc._map_root),
-                "map_version": str(sc._map_version),
-                "map_name": str(sc._map_name),
-                "scenario_name": str(sc.scenario_name),
-                "scenario_type": str(sc.scenario_type),
-                "log_name": str(sc.log_name),
-                "planner_name": str(planner.name()),
-                "token": str(sc.token),
-                "augment_agents": bool(sc._augment_agents_flag),
-                "has_amount_of_agents": "amount_of_agents" in mod,
-                "amount_of_agents": float(mod.get("amount_of_agents", 1.0)),
-                "has_density": "density" in mod,
-                "density_char": str(mod.get("density", "l")),
-                "has_goal": "goal" in mod,
-                "goal_char": str(mod.get("goal", "s")),
-                "has_goal_location": sc.goal_location is not None,
-                "goal_x": float(sc.goal_location.x) if sc.goal_location is not None else 0.0,
-                "goal_y": float(sc.goal_location.y) if sc.goal_location is not None else 0.0,
-                "has_special_scenario": has_special,
-                "special_scenario_num": special_num,
-                "am_dmax": float(mod["decel_max"]) if "decel_max" in mod else 2.0,
-                "am_acomf": float(mod["accel_max"]) if "accel_max" in mod else 1.0,
-                "history_buffer_size": buf_size,
-                "roadblock_spawn_pts": rb_pts,
-                "extra_agents": extra_agents,
-                "stopped_vehicles": stopped_vehicles,
-                "stopped_buses": stopped_buses,
-                "pedestrians": pedestrians,
-                "cones": cones,
-                "metrics": metrics_dict,
-                "controller": {
-                    "q_lon": float(tracker._q_longitudinal[0, 0]),
-                    "r_lon": float(tracker._r_longitudinal[0, 0]),
-                    "q_lat0": float(q_lat_diag[0]),
-                    "q_lat1": float(q_lat_diag[1]),
-                    "q_lat2": float(q_lat_diag[2]),
-                    "r_lat": float(tracker._r_lateral[0, 0]),
-                    "lqr_dt": float(tracker._discretization_time),
-                    "tracking_horizon": int(tracker._tracking_horizon),
-                    "jerk_penalty": float(tracker._jerk_penalty),
-                    "curvature_rate_penalty": float(tracker._curvature_rate_penalty),
-                    "init_curvature_penalty": 1e-10,
-                    "stopping_kp": float(tracker._stopping_proportional_gain),
-                    "stopping_velocity": float(tracker._stopping_velocity),
-                    "max_steering_angle": float(mm._max_steering_angle),
-                    "accel_time_constant": float(mm._accel_time_constant),
-                    "steering_angle_time_constant": float(mm._steering_angle_time_constant),
-                    "veh_width": float(vp.width),
-                    "veh_length": float(vp.length),
-                    "veh_height": float(vp.height),
-                    "wheel_base": float(vp.wheel_base),
-                    "rear_axle_to_center": float(vp.rear_axle_to_center),
-                },
-                "obs": {
-                    "target_velocity": float(obs._target_velocity),
-                    "min_gap_to_lead_agent": float(obs._min_gap_to_lead_agent),
-                    "headway_time": float(obs._headway_time),
-                    "accel_max": float(obs._accel_max),
-                    "decel_max": float(obs._decel_max),
-                    "minimum_path_length": float(obs._minimum_path_length),
-                    "radius": float(obs._radius),
-                    "idm_behavior": beh_int,
-                    "open_loop_mask": ol_mask,
-                },
-            }
-        )
-
-    return gpkg_paths, base_db_reqs, specs, shared_metric_dir
+    return _extract_runner_batch_specs_internal(
+        runners,
+        sim_cls,
+        pickle_buffer_compat=pickle_buffer_compat,
+        extract_metrics=True,
+        custom_mode=True,
+        resolve_gpkg_fn=resolve_gpkg_fn,
+        extract_metrics_spec_fn=extract_metrics_spec_fn,
+    )
 
 
 def _build_history_buffer_from_session(
@@ -764,38 +153,26 @@ def _build_history_buffer_from_session(
     cap: Any,
     info: Dict[str, Any],
     vp: VehicleParameters,
-) -> Tuple[SimulationHistoryBuffer, EgoState]:
+) -> Tuple[SimulationHistoryBuffer, Any]:
     """Build exact SimulationHistoryBuffer keeping ego/obs aligned and respecting buf_size >= 1."""
-    buf_size = max(1, int(info["history_buffer_size"]))
-    db_interval = float(info["database_interval"])
-    n_pe = len(info["past_ego"])
-    n_past_obs = int(info["n_past_obs"])
-
-    # SimulationHistoryBuffer requires len(ego_dq) == len(obs_dq) <= buf_size; reserve 1 slot for t=0.
-    n_keep = min(n_pe, n_past_obs, max(0, buf_size - 1))
-    pe_start = n_pe - n_keep
-    po_start = n_past_obs - n_keep
-
-    r2c = float(vp.rear_axle_to_center)
-    v_len = float(vp.length)
-    v_wid = float(vp.width)
-    v_hgt = float(vp.height)
-    ego0, past_egos = cpp.session_init_ego_states(
-        cap, vp, r2c, v_len, v_wid, v_hgt, _PY_EGO_TYPES, pe_start
+    return _build_worker_history_buffer(
+        cpp, cap, info, vp, _get_worker_imports()["LazyDetectionsTracks"], SimulationHistoryBuffer
     )
-    ego_dq: deque[EgoState] = deque(past_egos[-n_keep:] if n_keep > 0 else (), maxlen=buf_size)
-    ego_dq.append(ego0)
-
-    obs_dq: deque[Any] = deque(maxlen=buf_size)
-    if n_keep > 0:
-        for fi in range(po_start, n_past_obs):
-            obs_dq.append(_LazyDetectionsTracks(cpp, cap, 0, fi))
-    obs_dq.append(_LazyDetectionsTracks(cpp, cap, 1, 0))
-    return SimulationHistoryBuffer(ego_dq, obs_dq, sample_interval=db_interval), ego0
 
 
 def _build_tl_list(cpp: Any, cap: Any, iter_idx: int, ts_us: int) -> List[TrafficLightStatusData]:
     return cpp.session_get_traffic_lights_py(cap, iter_idx, ts_us, TrafficLightStatusData, _TL_ENUMS)
+
+
+def _unpack_indexed_results(
+    rows: Any,
+    n: int,
+    missing_msg: str,
+) -> List[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]:
+    ordered: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
+    for idx, ok, err, elapsed_s, runtimes, blob in rows:
+        ordered[idx] = (ok, err, elapsed_s, runtimes, blob)
+    return [r if r is not None else (False, missing_msg, 0.0, [], None) for r in ordered]
 
 
 _MAP_USAGE_NAMES = frozenset(
@@ -861,13 +238,7 @@ def _planner_may_use_map(runners: List[SimulationRunner]) -> bool:
 
 
 def _preload_nuplan_native_maps_if_enabled(gpkg_paths: List[str], cpp_threads: int) -> None:
-    if (
-        not gpkg_paths
-        or os.environ.get("NUPLAN_FAST", "1") == "0"
-        or os.environ.get("NUPLAN_FAST_CPP", "1") == "0"
-        or os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") == "0"
-        or os.environ.get("INTERPLAN_CPP", "1") == "0"
-    ):
+    if not gpkg_paths or not is_native_map_enabled():
         return
     try:
         from nuplan._fast import _fast_sim_cpp as _np_cpp  # type: ignore[attr-defined]
@@ -893,72 +264,23 @@ def _run_single_custom_session(
     planner = runner.planner
     sim = runner.simulation
     vp = sim._ego_controller._motion_model._vehicle
-    r2c = float(vp.rear_axle_to_center)
-    v_len = float(vp.length)
-    v_wid = float(vp.width)
-    v_hgt = float(vp.height)
-    metrics_dict = spec["metrics"]
     ctrl_cfg = spec["controller"]
-    lqr_dt = float(ctrl_cfg["lqr_dt"])
-    track_h = int(ctrl_cfg["tracking_horizon"])
 
     try:
         cap, info = cpp.create_sim_session(gpkg_path, base_db_req, spec, True, map_load_threads)
-        history_buf, cur_ego_py = _build_history_buffer_from_session(cpp, cap, info, vp)
-
-        mg = info["mission_goal"]
-        mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-        map_proxy = _LazyNativeMapProxy(spec["map_name"], sim.scenario, gpkg_path=gpkg_path)
-        p_init = PlannerInitialization(
-            route_roadblock_ids=info["route_roadblock_ids"],
-            mission_goal=mission_goal,  # type: ignore[arg-type]
-            map_api=map_proxy,
+        runtimes, metric_blob = run_session_loop(
+            cpp,
+            cap,
+            info,
+            planner,
+            vp,
+            float(ctrl_cfg["lqr_dt"]),
+            int(ctrl_cfg["tracking_horizon"]),
+            _LazyNativeMapProxy(spec["map_name"], sim.scenario, gpkg_path=gpkg_path),
+            spec["metrics"],
         )
-        planner.initialize(p_init)
-
-        iter_idx = 0
-        cur_ts_us = int(cur_ego_py._time_point.time_us)
-        tl_data = _build_tl_list(cpp, cap, 0, cur_ts_us)
-        step_build = cpp.session_step_build_fast
-
-        while True:
-            p_input = PlannerInput(
-                iteration=SimulationIteration(TimePoint(cur_ts_us), iter_idx),
-                history=history_buf,
-                traffic_light_data=tl_data,
-            )
-            trajectory = planner.compute_trajectory(p_input)
-            step_args = _extract_traj_step_args(trajectory, cur_ts_us, lqr_dt, track_h)
-            still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_build(
-                cap,
-                step_args,
-                vp,
-                r2c,
-                v_len,
-                v_wid,
-                v_hgt,
-                _PY_EGO_TYPES,
-                TrafficLightStatusData,
-                _TL_ENUMS,
-            )
-            if not still_running:
-                break
-
-            history_buf.append(next_ego_py, _LazyDetectionsTracks(cpp, cap, 1, next_iter))
-            iter_idx = next_iter
-            cur_ts_us = int(next_ts_us)
-            tl_data = next_tl
-
-        metric_blob: Optional[bytes] = None
-        if metrics_dict.get("enabled", False):
-            metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
-
-        p_rep = planner.generate_planner_report()
-        runtimes = _pack_planner_report_data(p_rep)
-        elapsed_s = time.perf_counter() - t_start
-        return True, None, elapsed_s, runtimes, metric_blob
+        return True, None, time.perf_counter() - t_start, runtimes, metric_blob
     except Exception:
-        # Clear accumulated runtimes on failure so shared planner instances don't leak into next scenario.
         _reset_planner_runtime_buffers(planner)
         if exit_on_failure:
             raise
@@ -1072,8 +394,63 @@ def _run_gpu_pipeline_batch(
                 )
                 init_futs.append((sc_idx, fut))
 
+        def _complete_session(cap: Any, sc_idx: int, t_start: float, planner: Any, sp: Dict[str, Any], runtimes: Any) -> None:
+            if sp["metrics"].get("enabled", False):
+                mf = cpp_pool.submit(cpp.session_compute_metrics_blob, cap, sp["metrics"])
+                metric_futs.append((mf, sc_idx, t_start, runtimes))
+            else:
+                results[sc_idx] = (True, None, time.perf_counter() - t_start, runtimes, None)
+
+        def _init_session_state(
+            sc_idx: int, cap: Any, info: Dict[str, Any], t_start: float
+        ) -> Tuple[Dict[str, Any], PlannerInitialization]:
+            runner = runners[sc_idx]
+            sim = runner.simulation
+            vp = sim._ego_controller._motion_model._vehicle
+            sp = specs[sc_idx]
+            ctrl_cfg = sp["controller"]
+            hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
+            mg = info["mission_goal"]
+            mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
+            map_proxy = _LazyNativeMapProxy(
+                sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
+            )
+            p_init = PlannerInitialization(
+                route_roadblock_ids=info["route_roadblock_ids"],
+                mission_goal=mission_goal,  # type: ignore[arg-type]
+                map_api=map_proxy,
+            )
+            cur_ts_us = int(ego0._time_point.time_us)
+            st = {
+                "sc_idx": sc_idx,
+                "t_start": t_start,
+                "planner": runner.planner,
+                "cap": cap,
+                "hbuf": hbuf,
+                "vp": vp,
+                "r2c": float(vp.rear_axle_to_center),
+                "v_len": float(vp.length),
+                "v_wid": float(vp.width),
+                "v_hgt": float(vp.height),
+                "lqr_dt": float(ctrl_cfg["lqr_dt"]),
+                "track_h": int(ctrl_cfg["tracking_horizon"]),
+                "sp": sp,
+                "iter_idx": 0,
+                "ts_us": cur_ts_us,
+                "tl_data": _build_tl_list(cpp, cap, 0, cur_ts_us),
+                "runtimes": [],
+                "step_fut": None,
+                "p_init": p_init,
+            }
+            return st, p_init
+
+        def _advance_session_state(st: Dict[str, Any], next_iter: int, next_ts_us: int, next_ego_py: Any, next_tl: Any) -> None:
+            st["hbuf"].append(next_ego_py, _LazyDetectionsTracks(cpp, st["cap"], 1, next_iter))
+            st["iter_idx"] = next_iter
+            st["ts_us"] = int(next_ts_us)
+            st["tl_data"] = next_tl
+
         if not supports_batched and distinct_planners and n >= 2 and plan.cpp_threads >= 2:
-            # Pipelined ring: overlap GIL-free C++20 session steps with GPU inference across distinct planners!
             ring_depth = min(n, max(2, min(8, plan.cpp_threads)))
             ring: deque[Dict[str, Any]] = deque()
 
@@ -1082,172 +459,70 @@ def _run_gpu_pipeline_batch(
                 while len(ring) < ring_depth and init_futs:
                     sc_idx, init_fut = init_futs.popleft()
                     t_start = time.perf_counter()
-                    runner = runners[sc_idx]
-                    planner = runner.planner
-                    sim = runner.simulation
-                    vp = sim._ego_controller._motion_model._vehicle
-                    sp = specs[sc_idx]
-                    ctrl_cfg = sp["controller"]
+                    planner = runners[sc_idx].planner
                     try:
                         cap, info = init_fut.result()
-                        hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
-                        mg = info["mission_goal"]
-                        mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-                        map_proxy = _LazyNativeMapProxy(
-                            sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
-                        )
-                        planner.initialize(
-                            PlannerInitialization(
-                                route_roadblock_ids=info["route_roadblock_ids"],
-                                mission_goal=mission_goal,  # type: ignore[arg-type]
-                                map_api=map_proxy,
-                            )
-                        )
-                        cur_ts_us = int(ego0._time_point.time_us)
-                        ring.append(
-                            {
-                                "sc_idx": sc_idx,
-                                "t_start": t_start,
-                                "planner": planner,
-                                "cap": cap,
-                                "hbuf": hbuf,
-                                "vp": vp,
-                                "r2c": float(vp.rear_axle_to_center),
-                                "v_len": float(vp.length),
-                                "v_wid": float(vp.width),
-                                "v_hgt": float(vp.height),
-                                "lqr_dt": float(ctrl_cfg["lqr_dt"]),
-                                "track_h": int(ctrl_cfg["tracking_horizon"]),
-                                "sp": sp,
-                                "iter_idx": 0,
-                                "ts_us": cur_ts_us,
-                                "tl_data": _build_tl_list(cpp, cap, 0, cur_ts_us),
-                                "step_fut": None,
-                            }
-                        )
+                        st, p_init = _init_session_state(sc_idx, cap, info, t_start)
+                        planner.initialize(p_init)
+                        ring.append(st)
                     except Exception:
                         _reset_planner_runtime_buffers(planner)
                         if exit_on_failure:
                             raise
-                        results[sc_idx] = (
-                            False,
-                            traceback.format_exc(),
-                            time.perf_counter() - t_start,
-                            [],
-                            None,
-                        )
+                        results[sc_idx] = (False, traceback.format_exc(), time.perf_counter() - t_start, [], None)
                 _fill_init_prefetch(max(prefetch_depth, ring_depth))
+
+            def _apply_step_res(st: Dict[str, Any], step_res: Tuple[Any, ...]) -> bool:
+                still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_res
+                if not still_running:
+                    runtimes = _pack_planner_report_data(st["planner"].generate_planner_report())
+                    _complete_session(st["cap"], st["sc_idx"], st["t_start"], st["planner"], st["sp"], runtimes)
+                    _admit_into_ring()
+                    return False
+                _advance_session_state(st, next_iter, next_ts_us, next_ego_py, next_tl)
+                return True
 
             _admit_into_ring()
             while ring:
                 st = ring.popleft()
                 sc_idx = st["sc_idx"]
                 planner = st["planner"]
-                sp = st["sp"]
                 try:
                     sfut = st["step_fut"]
                     if sfut is not None:
-                        still_running, next_iter, next_ts_us, next_ego_py, next_tl = sfut.result()
                         st["step_fut"] = None
-                        if not still_running:
-                            p_rep = planner.generate_planner_report()
-                            runtimes = _pack_planner_report_data(p_rep)
-                            if sp["metrics"].get("enabled", False):
-                                mf = cpp_pool.submit(
-                                    cpp.session_compute_metrics_blob, st["cap"], sp["metrics"]
-                                )
-                                metric_futs.append((mf, sc_idx, st["t_start"], runtimes))
-                            else:
-                                results[sc_idx] = (
-                                    True,
-                                    None,
-                                    time.perf_counter() - st["t_start"],
-                                    runtimes,
-                                    None,
-                                )
-                            _admit_into_ring()
+                        if not _apply_step_res(st, sfut.result()):
                             continue
-                        st["hbuf"].append(
-                            next_ego_py, _LazyDetectionsTracks(cpp, st["cap"], 1, next_iter)
-                        )
-                        st["iter_idx"] = next_iter
-                        st["ts_us"] = int(next_ts_us)
-                        st["tl_data"] = next_tl
-
                     p_input = PlannerInput(
                         iteration=SimulationIteration(TimePoint(st["ts_us"]), st["iter_idx"]),
                         history=st["hbuf"],
                         traffic_light_data=st["tl_data"],
                     )
-                    traj = planner.compute_trajectory(p_input)
                     step_args = _extract_traj_step_args(
-                        traj, st["ts_us"], st["lqr_dt"], st["track_h"]
+                        planner.compute_trajectory(p_input), st["ts_us"], st["lqr_dt"], st["track_h"]
+                    )
+                    step_call = (
+                        st["cap"],
+                        step_args,
+                        st["vp"],
+                        st["r2c"],
+                        st["v_len"],
+                        st["v_wid"],
+                        st["v_hgt"],
+                        _PY_EGO_TYPES,
+                        TrafficLightStatusData,
+                        _TL_ENUMS,
                     )
                     if len(ring) > 0:
-                        st["step_fut"] = cpp_pool.submit(
-                            step_build,
-                            st["cap"],
-                            step_args,
-                            st["vp"],
-                            st["r2c"],
-                            st["v_len"],
-                            st["v_wid"],
-                            st["v_hgt"],
-                            _PY_EGO_TYPES,
-                            TrafficLightStatusData,
-                            _TL_ENUMS,
-                        )
+                        st["step_fut"] = cpp_pool.submit(step_build, *step_call)
                         ring.append(st)
-                    else:
-                        # Last remaining active scenario: step inline with zero Future overhead
-                        still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_build(
-                            st["cap"],
-                            step_args,
-                            st["vp"],
-                            st["r2c"],
-                            st["v_len"],
-                            st["v_wid"],
-                            st["v_hgt"],
-                            _PY_EGO_TYPES,
-                            TrafficLightStatusData,
-                            _TL_ENUMS,
-                        )
-                        if not still_running:
-                            p_rep = planner.generate_planner_report()
-                            runtimes = _pack_planner_report_data(p_rep)
-                            if sp["metrics"].get("enabled", False):
-                                mf = cpp_pool.submit(
-                                    cpp.session_compute_metrics_blob, st["cap"], sp["metrics"]
-                                )
-                                metric_futs.append((mf, sc_idx, st["t_start"], runtimes))
-                            else:
-                                results[sc_idx] = (
-                                    True,
-                                    None,
-                                    time.perf_counter() - st["t_start"],
-                                    runtimes,
-                                    None,
-                                )
-                            _admit_into_ring()
-                        else:
-                            st["hbuf"].append(
-                                next_ego_py, _LazyDetectionsTracks(cpp, st["cap"], 1, next_iter)
-                            )
-                            st["iter_idx"] = next_iter
-                            st["ts_us"] = int(next_ts_us)
-                            st["tl_data"] = next_tl
-                            ring.append(st)
+                    elif _apply_step_res(st, step_build(*step_call)):
+                        ring.append(st)
                 except Exception:
                     _reset_planner_runtime_buffers(planner)
                     if exit_on_failure:
                         raise
-                    results[sc_idx] = (
-                        False,
-                        traceback.format_exc(),
-                        time.perf_counter() - st["t_start"],
-                        [],
-                        None,
-                    )
+                    results[sc_idx] = (False, traceback.format_exc(), time.perf_counter() - st["t_start"], [], None)
                     _admit_into_ring()
 
         elif not supports_batched:
@@ -1260,77 +535,28 @@ def _run_gpu_pipeline_batch(
                 planner = runner.planner
                 sim = runner.simulation
                 vp = sim._ego_controller._motion_model._vehicle
-                r2c = float(vp.rear_axle_to_center)
-                v_len = float(vp.length)
-                v_wid = float(vp.width)
-                v_hgt = float(vp.height)
                 sp = specs[sc_idx]
                 ctrl_cfg = sp["controller"]
-                lqr_dt = float(ctrl_cfg["lqr_dt"])
-                track_h = int(ctrl_cfg["tracking_horizon"])
                 try:
                     cap, info = init_fut.result()
-                    history_buf, cur_ego_py = _build_history_buffer_from_session(cpp, cap, info, vp)
-                    mg = info["mission_goal"]
-                    mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-                    map_proxy = _LazyNativeMapProxy(
-                        sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
+                    runtimes, _ = run_session_loop(
+                        cpp,
+                        cap,
+                        info,
+                        planner,
+                        vp,
+                        float(ctrl_cfg["lqr_dt"]),
+                        int(ctrl_cfg["tracking_horizon"]),
+                        _LazyNativeMapProxy(sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]),
+                        sp["metrics"],
+                        compute_metrics=False,
                     )
-                    planner.initialize(
-                        PlannerInitialization(
-                            route_roadblock_ids=info["route_roadblock_ids"],
-                            mission_goal=mission_goal,  # type: ignore[arg-type]
-                            map_api=map_proxy,
-                        )
-                    )
-                    iter_idx = 0
-                    cur_ts_us = int(cur_ego_py._time_point.time_us)
-                    tl_data = _build_tl_list(cpp, cap, 0, cur_ts_us)
-                    while True:
-                        p_input = PlannerInput(
-                            iteration=SimulationIteration(TimePoint(cur_ts_us), iter_idx),
-                            history=history_buf,
-                            traffic_light_data=tl_data,
-                        )
-                        traj = planner.compute_trajectory(p_input)
-                        step_args = _extract_traj_step_args(traj, cur_ts_us, lqr_dt, track_h)
-                        still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_build(
-                            cap,
-                            step_args,
-                            vp,
-                            r2c,
-                            v_len,
-                            v_wid,
-                            v_hgt,
-                            _PY_EGO_TYPES,
-                            TrafficLightStatusData,
-                            _TL_ENUMS,
-                        )
-                        if not still_running:
-                            break
-                        history_buf.append(next_ego_py, _LazyDetectionsTracks(cpp, cap, 1, next_iter))
-                        iter_idx = next_iter
-                        cur_ts_us = int(next_ts_us)
-                        tl_data = next_tl
-
-                    p_rep = planner.generate_planner_report()
-                    runtimes = _pack_planner_report_data(p_rep)
-                    if sp["metrics"].get("enabled", False):
-                        mf = cpp_pool.submit(cpp.session_compute_metrics_blob, cap, sp["metrics"])
-                        metric_futs.append((mf, sc_idx, t_start, runtimes))
-                    else:
-                        results[sc_idx] = (True, None, time.perf_counter() - t_start, runtimes, None)
+                    _complete_session(cap, sc_idx, t_start, planner, sp, runtimes)
                 except Exception:
                     _reset_planner_runtime_buffers(planner)
                     if exit_on_failure:
                         raise
-                    results[sc_idx] = (
-                        False,
-                        traceback.format_exc(),
-                        time.perf_counter() - t_start,
-                        [],
-                        None,
-                    )
+                    results[sc_idx] = (False, traceback.format_exc(), time.perf_counter() - t_start, [], None)
         else:
             # Batched wave execution for explicit consume_batched_inputs planners
             bs = max(1, min(n, plan.batch_size))
@@ -1390,52 +616,16 @@ def _run_gpu_pipeline_batch(
                     if enforce_same_init_wave and wave_map_idx is None:
                         wave_map_idx = int(specs[sc_idx]["map_idx"])
                         wave_init_sig = cand_sig
-                    runner = runners[sc_idx]
-                    sim = runner.simulation
-                    vp = sim._ego_controller._motion_model._vehicle
-                    sp = specs[sc_idx]
-                    ctrl_cfg = sp["controller"]
                     try:
-                        hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
-                        mg = info["mission_goal"]
-                        mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-                        map_proxy = _LazyNativeMapProxy(
-                            sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]
-                        )
-                        p_init = PlannerInitialization(
-                            route_roadblock_ids=info["route_roadblock_ids"],
-                            mission_goal=mission_goal,  # type: ignore[arg-type]
-                            map_api=map_proxy,
-                        )
-                        cur_ts_us = int(ego0._time_point.time_us)
+                        st, p_init = _init_session_state(sc_idx, cap, info, t_start)
+                        st["init_sig"] = cand_sig
                         new_inits.append((sc_idx, p_init))
-                        active[sc_idx] = {
-                            "t_start": t_start,
-                            "cap": cap,
-                            "hbuf": hbuf,
-                            "vp": vp,
-                            "r2c": float(vp.rear_axle_to_center),
-                            "v_len": float(vp.length),
-                            "v_wid": float(vp.width),
-                            "v_hgt": float(vp.height),
-                            "lqr_dt": float(ctrl_cfg["lqr_dt"]),
-                            "track_h": int(ctrl_cfg["tracking_horizon"]),
-                            "iter_idx": 0,
-                            "ts_us": cur_ts_us,
-                            "tl_data": _build_tl_list(cpp, cap, 0, cur_ts_us),
-                            "runtimes": [],
-                            "p_init": p_init,
-                            "init_sig": cand_sig,
-                        }
+                        active[sc_idx] = st
                     except Exception:
                         if exit_on_failure:
                             raise
                         results[sc_idx] = (
-                            False,
-                            traceback.format_exc(),
-                            time.perf_counter() - t_start,
-                            [],
-                            None,
+                            False, traceback.format_exc(), time.perf_counter() - t_start, [], None,
                         )
                 if callable(init_batch_fn):
                     # Always keep initialize_batch synchronized 1-to-1 with the exact active wave!
@@ -1499,113 +689,56 @@ def _run_gpu_pipeline_batch(
                         )
 
                 step_outs: List[Tuple[int, Any]] = []
-                if len(step_jobs) >= 3 and plan.cpp_threads >= 2:
-                    try:
-                        batch_items = [
-                            (
-                                active[sc_idx]["cap"],
-                                step_args,
-                                active[sc_idx]["vp"],
-                                active[sc_idx]["r2c"],
-                                active[sc_idx]["v_len"],
-                                active[sc_idx]["v_wid"],
-                                active[sc_idx]["v_hgt"],
-                            )
-                            for sc_idx, step_args in step_jobs
-                        ]
-                        raw_outs = batch_step_build(
-                            batch_items,
-                            plan.cpp_threads,
-                            _PY_EGO_TYPES,
-                            TrafficLightStatusData,
-                            _TL_ENUMS,
-                        )
-                        step_outs = [(sc_idx, ro) for (sc_idx, _), ro in zip(step_jobs, raw_outs)]
-                    except Exception:
-                        if exit_on_failure:
-                            raise
-                        # Fall back to per-scenario stepping to isolate any malformed trajectory
-                        for sc_idx, step_args in step_jobs:
-                            st = active[sc_idx]
-                            try:
-                                ro = step_build(
-                                    st["cap"],
-                                    step_args,
-                                    st["vp"],
-                                    st["r2c"],
-                                    st["v_len"],
-                                    st["v_wid"],
-                                    st["v_hgt"],
-                                    _PY_EGO_TYPES,
-                                    TrafficLightStatusData,
-                                    _TL_ENUMS,
-                                )
-                                step_outs.append((sc_idx, ro))
-                            except Exception:
-                                active.pop(sc_idx, None)
-                                finished_any = True
-                                results[sc_idx] = (
-                                    False,
-                                    traceback.format_exc(),
-                                    time.perf_counter() - st["t_start"],
-                                    [],
-                                    None,
-                                )
-                else:
+
+                def _step_sequential(respect_exit: bool) -> None:
+                    nonlocal finished_any
                     for sc_idx, step_args in step_jobs:
                         st = active[sc_idx]
                         try:
                             ro = step_build(
-                                st["cap"],
-                                step_args,
-                                st["vp"],
-                                st["r2c"],
-                                st["v_len"],
-                                st["v_wid"],
-                                st["v_hgt"],
-                                _PY_EGO_TYPES,
-                                TrafficLightStatusData,
-                                _TL_ENUMS,
+                                st["cap"], step_args, st["vp"], st["r2c"],
+                                st["v_len"], st["v_wid"], st["v_hgt"],
+                                _PY_EGO_TYPES, TrafficLightStatusData, _TL_ENUMS,
                             )
                             step_outs.append((sc_idx, ro))
                         except Exception:
                             active.pop(sc_idx, None)
                             finished_any = True
-                            if exit_on_failure:
+                            if respect_exit and exit_on_failure:
                                 raise
                             results[sc_idx] = (
-                                False,
-                                traceback.format_exc(),
-                                time.perf_counter() - st["t_start"],
-                                [],
-                                None,
+                                False, traceback.format_exc(), time.perf_counter() - st["t_start"], [], None,
                             )
+
+                if len(step_jobs) >= 3 and plan.cpp_threads >= 2:
+                    try:
+                        batch_items = [
+                            (
+                                active[sc_idx]["cap"], step_args, active[sc_idx]["vp"],
+                                active[sc_idx]["r2c"], active[sc_idx]["v_len"],
+                                active[sc_idx]["v_wid"], active[sc_idx]["v_hgt"],
+                            )
+                            for sc_idx, step_args in step_jobs
+                        ]
+                        raw_outs = batch_step_build(
+                            batch_items, plan.cpp_threads, _PY_EGO_TYPES, TrafficLightStatusData, _TL_ENUMS
+                        )
+                        step_outs = [(sc_idx, ro) for (sc_idx, _), ro in zip(step_jobs, raw_outs)]
+                    except Exception:
+                        if exit_on_failure:
+                            raise
+                        _step_sequential(respect_exit=False)
+                else:
+                    _step_sequential(respect_exit=True)
 
                 for sc_idx, (still_running, next_iter, next_ts_us, next_ego_py, next_tl) in step_outs:
                     st = active[sc_idx]
                     if still_running:
-                        st["hbuf"].append(
-                            next_ego_py, _LazyDetectionsTracks(cpp, st["cap"], 1, next_iter)
-                        )
-                        st["iter_idx"] = next_iter
-                        st["ts_us"] = int(next_ts_us)
-                        st["tl_data"] = next_tl
+                        _advance_session_state(st, next_iter, next_ts_us, next_ego_py, next_tl)
                     else:
                         finished_any = True
                         active.pop(sc_idx)
-                        sp = specs[sc_idx]
-                        runtimes = list(st["runtimes"])
-                        if sp["metrics"].get("enabled", False):
-                            mf = cpp_pool.submit(cpp.session_compute_metrics_blob, st["cap"], sp["metrics"])
-                            metric_futs.append((mf, sc_idx, st["t_start"], runtimes))
-                        else:
-                            results[sc_idx] = (
-                                True,
-                                None,
-                                time.perf_counter() - st["t_start"],
-                                runtimes,
-                                None,
-                            )
+                        _complete_session(st["cap"], sc_idx, st["t_start"], st["planner"], st["sp"], list(st["runtimes"]))
                 if finished_any:
                     _refill_active(wave_changed=True)
 
@@ -2037,19 +1170,13 @@ def execute_native_custom_batch(
             if needs_nuplan_map:
                 _preload_nuplan_native_maps_if_enabled(gpkg_paths, plan.cpp_threads)
         else:
-            ordered_cz: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
-            for idx, ok, err, elapsed_s, runtimes, blob in rows:
-                ordered_cz[idx] = (ok, err, elapsed_s, runtimes, blob)
+            raw_results = _unpack_indexed_results(rows, n, "missing cow_zygote worker result")
             if exit_on_failure:
-                for sp_chk, r_chk in zip(specs, ordered_cz):
-                    if r_chk is not None and not r_chk[0]:
+                for sp_chk, r_chk in zip(specs, raw_results):
+                    if not r_chk[0]:
                         raise RuntimeError(
                             f"Native interPlanX custom simulation failed for {sp_chk['scenario_name']}: {r_chk[1]}"
                         )
-            raw_results = [
-                r if r is not None else (False, "missing cow_zygote worker result", 0.0, [], None)
-                for r in ordered_cz
-            ]
 
     if effective_backend == "cow_zygote":
         pass
@@ -2060,25 +1187,17 @@ def execute_native_custom_batch(
             runners, gpkg_paths, base_db_reqs, specs, plan.num_workers, exit_on_failure
         )
         n_w = max(1, min(plan.num_workers, len(payloads)))
-        ctx = _get_forkserver_context()
-        with ctx.Pool(processes=n_w) as pool:
+        with _get_forkserver_context().Pool(processes=n_w) as pool:
             chunk_outs = list(pool.imap_unordered(run_forkserver_city_chunk, payloads, chunksize=1))
-
-        ordered_fs: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
-        for co in chunk_outs:
-            for idx, ok, err, elapsed_s, runtimes, blob in co:
-                ordered_fs[idx] = (ok, err, elapsed_s, runtimes, blob)
-        raw_results = [
-            r if r is not None else (False, "missing forkserver worker result", 0.0, [], None)
-            for r in ordered_fs
-        ]
+        raw_results = _unpack_indexed_results(
+            [item for co in chunk_outs for item in co], n, "missing forkserver worker result"
+        )
 
     elif effective_backend == "fork_cow":
         global _FORK_CTX
         order = _lpt_order_indices(specs)
         n_w = max(1, min(plan.num_workers, n))
         chunksize = max(1, min(4, n // max(1, n_w * 4)))
-
         _FORK_CTX = {
             "cpp": cpp,
             "gpkg_paths": gpkg_paths,
@@ -2088,19 +1207,11 @@ def execute_native_custom_batch(
             "exit_on_failure": exit_on_failure,
         }
         try:
-            ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(processes=n_w) as pool:
+            with multiprocessing.get_context("fork").Pool(processes=n_w) as pool:
                 outs = list(pool.imap_unordered(_fork_worker_run_one, order, chunksize=chunksize))
         finally:
             _FORK_CTX = None
-
-        ordered: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
-        for idx, ok, err, elapsed_s, runtimes, blob in outs:
-            ordered[idx] = (ok, err, elapsed_s, runtimes, blob)
-        raw_results = [
-            r if r is not None else (False, "missing worker result", 0.0, [], None)
-            for r in ordered
-        ]
+        raw_results = _unpack_indexed_results(outs, n, "missing worker result")
 
     elif effective_backend == "gpu_pipeline":
         raw_results = _run_gpu_pipeline_batch(
@@ -2109,38 +1220,29 @@ def execute_native_custom_batch(
 
     elif effective_backend == "thread_pool":
         order = _lpt_order_indices(specs)
-        ordered_t: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
 
-        def _run_idx(sc_idx: int) -> Tuple[int, Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]:
+        def _run_idx(sc_idx: int) -> Tuple[int, bool, Optional[str], float, List[float], Optional[bytes]]:
             sp = specs[sc_idx]
-            return sc_idx, _run_single_custom_session(
-                cpp,
-                runners[sc_idx],
-                gpkg_paths[sp["map_idx"]],
-                base_db_reqs[sp["base_db_idx"]],
-                sp,
-                exit_on_failure,
-                map_load_threads=1,
+            return (
+                sc_idx,
+                *_run_single_custom_session(
+                    cpp,
+                    runners[sc_idx],
+                    gpkg_paths[sp["map_idx"]],
+                    base_db_reqs[sp["base_db_idx"]],
+                    sp,
+                    exit_on_failure,
+                    map_load_threads=1,
+                ),
             )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=plan.num_workers) as pool:
-            for sc_idx, res_tup in pool.map(_run_idx, order):
-                ordered_t[sc_idx] = res_tup
-        raw_results = [
-            r if r is not None else (False, "missing thread result", 0.0, [], None)
-            for r in ordered_t
-        ]
+            raw_results = _unpack_indexed_results(pool.map(_run_idx, order), n, "missing thread result")
 
     elif effective_backend == "ray_worker_native":
         ray_load_th = max(1, min(4, int(num_cpus))) if num_cpus is not None else 1
         ray_chunks = _build_ray_city_chunks(
-            runners,
-            gpkg_paths,
-            base_db_reqs,
-            specs,
-            plan.num_workers,
-            ray_load_th,
-            exit_on_failure,
+            runners, gpkg_paths, base_db_reqs, specs, plan.num_workers, ray_load_th, exit_on_failure
         )
         chunk_outs_ray = list(
             worker.map(
@@ -2149,14 +1251,9 @@ def execute_native_custom_batch(
                 verbose=verbose,
             )
         )
-        ordered_ray: List[Optional[Tuple[bool, Optional[str], float, List[float], Optional[bytes]]]] = [None] * n
-        for co in chunk_outs_ray:
-            for idx, ok, err, elapsed_s, runtimes, blob in co:
-                ordered_ray[idx] = (ok, err, elapsed_s, runtimes, blob)
-        raw_results = [
-            r if r is not None else (False, "missing ray worker result", 0.0, [], None)
-            for r in ordered_ray
-        ]
+        raw_results = _unpack_indexed_results(
+            [item for co in chunk_outs_ray for item in co], n, "missing ray worker result"
+        )
 
     else:  # "sequential"
         raw_results = []

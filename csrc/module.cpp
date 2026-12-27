@@ -217,6 +217,142 @@ inline bool get_bool(PyObject* d, const char* k, bool def = false) {
     return PyObject_IsTrue(v) != 0;
 }
 
+template <typename Fn>
+bool parse_py_seq_list(PyObject* d, const char* key, Py_ssize_t need, const char* msg, Fn&& fn) {
+    PyObject* lst = PyDict_GetItemString(d, key);
+    if (!lst || !PyList_Check(lst)) return true;
+    for (Py_ssize_t k = 0; k < PyList_GET_SIZE(lst); ++k) {
+        PyObject* fast = PySequence_Fast(PyList_GET_ITEM(lst, k), msg);
+        if (!fast) return false;
+        if (PySequence_Fast_GET_SIZE(fast) < need) {
+            Py_DECREF(fast);
+            PyErr_SetString(PyExc_ValueError, msg);
+            return false;
+        }
+        fn(PySequence_Fast_ITEMS(fast));
+        Py_DECREF(fast);
+        if (PyErr_Occurred()) return false;
+    }
+    return true;
+}
+
+bool parse_pose2d_list(PyObject* d, const char* key, const char* msg, std::vector<Pose2D>& out) {
+    return parse_py_seq_list(d, key, 3, msg, [&](PyObject** items) {
+        out.push_back({PyFloat_AsDouble(items[0]), PyFloat_AsDouble(items[1]), PyFloat_AsDouble(items[2])});
+    });
+}
+
+inline void set_steal_cstr(PyObject* d, const char* k, PyObject* v) {
+    PyDict_SetItemString(d, k, v);
+    Py_DECREF(v);
+}
+
+template <typename Fn>
+void run_indexed_pool(size_t n, int num_threads, bool force_single, Fn&& fn) {
+    const int n_th = std::min<int>(std::max(1, num_threads), static_cast<int>(n));
+    if (n_th <= 1 || force_single) {
+        for (size_t i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::thread> ths;
+    ths.reserve(static_cast<size_t>(n_th));
+    for (int t = 0; t < n_th; ++t) {
+        ths.emplace_back([&]() {
+            while (true) {
+                const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) break;
+                fn(i);
+            }
+        });
+    }
+    for (auto& th : ths) th.join();
+}
+
+template <typename DbVec, typename LoadDbsFn, typename Frame0Fn, typename RunOneFn>
+void run_parallel_lpt_scenarios(
+    const std::vector<ScenarioSpec>& specs,
+    const std::vector<std::string>& gpkgs,
+    const std::vector<BaseScenarioRequest>& reqs,
+    int num_threads,
+    LoadDbsFn&& load_dbs_fn,
+    Frame0Fn&& frame0_fn,
+    RunOneFn&& run_one_fn,
+    double& load_ms,
+    double& run_ms) {
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::shared_ptr<const NativeMap>> maps(gpkgs.size());
+    DbVec dbs;
+    if (num_threads <= 1) {
+        for (size_t i = 0; i < gpkgs.size(); ++i) maps[i] = load_native_map(gpkgs[i], 1);
+        dbs = load_dbs_fn(1);
+    } else {
+        const int db_th = reqs.empty() ? 1 : std::max(1, std::min<int>(num_threads, static_cast<int>(reqs.size())));
+        const int map_th = std::min(24, std::max(4, num_threads));
+        std::vector<std::thread> lth;
+        for (size_t i = 0; i < gpkgs.size(); ++i) {
+            lth.emplace_back([&, i, map_th]() { maps[i] = load_native_map(gpkgs[i], map_th); });
+        }
+        dbs = load_dbs_fn(db_th);
+        for (auto& th : lth) th.join();
+    }
+    auto t1 = std::chrono::steady_clock::now();
+
+    // LPT order: high-density and highest-agent-count scenarios first for minimal tail latency.
+    std::vector<size_t> order(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) order[i] = i;
+    auto prio = [](const ScenarioSpec& s) -> int {
+        if (!s.has_density) return 3;
+        if (s.density_char == 'h') return 0;
+        if (s.density_char == 'm') return 1;
+        return 2;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const int pa = prio(specs[a]);
+        const int pb = prio(specs[b]);
+        if (pa != pb) return pa < pb;
+        return frame0_fn(dbs, specs[a].base_db_idx) > frame0_fn(dbs, specs[b].base_db_idx);
+    });
+
+    run_indexed_pool(order.size(), num_threads, false, [&](size_t oi) {
+        run_one_fn(order[oi], maps, dbs);
+    });
+    auto t2 = std::chrono::steady_clock::now();
+    load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    run_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+}
+
+inline std::array<size_t, 7> compute_obs_bucket_offsets(const std::vector<SimObj>& objs, size_t base_offset) {
+    std::array<size_t, 7> bcounts{};
+    for (const auto& o : objs) ++bcounts[std::min<size_t>(static_cast<size_t>(o.type), 6)];
+    std::array<size_t, 7> boff{};
+    size_t acc = base_offset;
+    for (size_t b = 0; b < 7; ++b) {
+        boff[b] = acc;
+        acc += bcounts[b];
+    }
+    return boff;
+}
+
+inline PyObject* resolve_obs_tok_str(SessionHolder* holder, const SimObj& o, bool& owned_tok) {
+    if (o.tok_idx >= 0 && static_cast<size_t>(o.tok_idx) < holder->py_tok_strs.size() &&
+        holder->py_tok_strs[static_cast<size_t>(o.tok_idx)]) {
+        owned_tok = false;
+        return holder->py_tok_strs[static_cast<size_t>(o.tok_idx)];
+    }
+    owned_tok = true;
+    const std::string fallback = std::to_string(o.track_id);
+    return PyUnicode_FromStringAndSize(fallback.data(), static_cast<Py_ssize_t>(fallback.size()));
+}
+
+inline PyObject* make_step_arrays_tuple(SessionHolder* holder, bool sr) {
+    PyObject* py_next_ego = sr ? ego_state_to_tuple(holder->session.current_ego()) : (Py_INCREF(Py_None), Py_None);
+    if (!py_next_ego) return nullptr;
+    PyObject* ret = Py_BuildValue("(OnO)", sr ? Py_True : Py_False, static_cast<Py_ssize_t>(holder->session.current_iter()), py_next_ego);
+    Py_DECREF(py_next_ego);
+    return ret;
+}
+
 // Parse one Python scenario spec dict into ScenarioSpec.
 bool parse_one_scenario_spec(PyObject* d, ScenarioSpec& s) {
     if (!PyDict_Check(d)) {
@@ -249,93 +385,25 @@ bool parse_one_scenario_spec(PyObject* d, ScenarioSpec& s) {
     s.am_acomf = get_f64(d, "am_acomf", 1.0);
     s.history_buffer_size = static_cast<int>(get_i64(d, "history_buffer_size", 23));
 
-    auto parse_seq_exact = [](PyObject* obj, Py_ssize_t need, const char* msg) -> PyObject* {
-        PyObject* fast = PySequence_Fast(obj, msg);
-        if (!fast) return nullptr;
-        if (PySequence_Fast_GET_SIZE(fast) < need) {
-            Py_DECREF(fast);
-            PyErr_SetString(PyExc_ValueError, msg);
-            return nullptr;
-        }
-        return fast;
-    };
-
-    if (PyObject* pts = PyDict_GetItemString(d, "roadblock_spawn_pts"); pts && PyList_Check(pts)) {
-        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(pts); ++k) {
-            PyObject* p = parse_seq_exact(PyList_GET_ITEM(pts, k), 2, "roadblock_spawn_pts item must have >= 2 elements");
-            if (!p) return false;
-            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
-            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
-            Py_DECREF(p);
-            if (PyErr_Occurred()) return false;
-            s.roadblock_spawn_pts.push_back({x, y});
-        }
-    }
-    if (PyObject* ea = PyDict_GetItemString(d, "extra_agents"); ea && PyList_Check(ea)) {
-        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(ea); ++k) {
-            PyObject* p = parse_seq_exact(PyList_GET_ITEM(ea, k), 5, "extra_agents item must have >= 5 elements");
-            if (!p) return false;
-            ExtraAgentSpec e{};
-            e.x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
-            e.y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
-            e.speed = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
-            e.snap = PyObject_IsTrue(PySequence_Fast_GET_ITEM(p, 3)) != 0;
-            e.behavior = static_cast<AgentBehavior>(PyLong_AsLong(PySequence_Fast_GET_ITEM(p, 4)));
-            Py_DECREF(p);
-            if (PyErr_Occurred()) return false;
-            s.extra_agents.push_back(e);
-        }
-    }
-    if (PyObject* sv = PyDict_GetItemString(d, "stopped_vehicles"); sv && PyList_Check(sv)) {
-        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(sv); ++k) {
-            PyObject* p = parse_seq_exact(PyList_GET_ITEM(sv, k), 3, "stopped_vehicles item must have >= 3 elements");
-            if (!p) return false;
-            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
-            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
-            const double h = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
-            Py_DECREF(p);
-            if (PyErr_Occurred()) return false;
-            s.stopped_vehicles.push_back({x, y, h});
-        }
-    }
-    if (PyObject* sb = PyDict_GetItemString(d, "stopped_buses"); sb && PyList_Check(sb)) {
-        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(sb); ++k) {
-            PyObject* p = parse_seq_exact(PyList_GET_ITEM(sb, k), 3, "stopped_buses item must have >= 3 elements");
-            if (!p) return false;
-            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
-            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
-            const double h = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
-            Py_DECREF(p);
-            if (PyErr_Occurred()) return false;
-            s.stopped_buses.push_back({x, y, h});
-        }
-    }
-    if (PyObject* peds = PyDict_GetItemString(d, "pedestrians"); peds && PyList_Check(peds)) {
-        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(peds); ++k) {
-            PyObject* p = parse_seq_exact(PyList_GET_ITEM(peds, k), 5, "pedestrians item must have >= 5 elements");
-            if (!p) return false;
-            PedSpec ps{};
-            ps.x0 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
-            ps.y0 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
-            ps.x1 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
-            ps.y1 = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 3));
-            ps.iter_to_activate = static_cast<int>(PyLong_AsLong(PySequence_Fast_GET_ITEM(p, 4)));
-            Py_DECREF(p);
-            if (PyErr_Occurred()) return false;
-            s.pedestrians.push_back(ps);
-        }
-    }
-    if (PyObject* cs = PyDict_GetItemString(d, "cones"); cs && PyList_Check(cs)) {
-        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(cs); ++k) {
-            PyObject* p = parse_seq_exact(PyList_GET_ITEM(cs, k), 3, "cones item must have >= 3 elements");
-            if (!p) return false;
-            const double x = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0));
-            const double y = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1));
-            const double h = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 2));
-            Py_DECREF(p);
-            if (PyErr_Occurred()) return false;
-            s.cones.push_back({x, y, h});
-        }
+    if (!parse_py_seq_list(d, "roadblock_spawn_pts", 2, "roadblock_spawn_pts item must have >= 2 elements",
+            [&](PyObject** it) { s.roadblock_spawn_pts.push_back({PyFloat_AsDouble(it[0]), PyFloat_AsDouble(it[1])}); }) ||
+        !parse_py_seq_list(d, "extra_agents", 5, "extra_agents item must have >= 5 elements",
+            [&](PyObject** it) {
+                s.extra_agents.push_back({
+                    PyFloat_AsDouble(it[0]), PyFloat_AsDouble(it[1]), PyFloat_AsDouble(it[2]),
+                    PyObject_IsTrue(it[3]) != 0, static_cast<AgentBehavior>(PyLong_AsLong(it[4]))});
+            }) ||
+        !parse_pose2d_list(d, "stopped_vehicles", "stopped_vehicles item must have >= 3 elements", s.stopped_vehicles) ||
+        !parse_pose2d_list(d, "stopped_buses", "stopped_buses item must have >= 3 elements", s.stopped_buses) ||
+        !parse_py_seq_list(d, "pedestrians", 5, "pedestrians item must have >= 5 elements",
+            [&](PyObject** it) {
+                s.pedestrians.push_back({
+                    PyFloat_AsDouble(it[0]), PyFloat_AsDouble(it[1]),
+                    PyFloat_AsDouble(it[2]), PyFloat_AsDouble(it[3]),
+                    static_cast<int>(PyLong_AsLong(it[4]))});
+            }) ||
+        !parse_pose2d_list(d, "cones", "cones item must have >= 3 elements", s.cones)) {
+        return false;
     }
 
     // PlannerParams
@@ -433,86 +501,30 @@ PyObject* py_run_sims_summary(PyObject* /*self*/, PyObject* args) {
     double load_ms = 0.0, sim_ms = 0.0;
 
     Py_BEGIN_ALLOW_THREADS
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::shared_ptr<const NativeMap>> maps(gpkgs.size());
-    std::vector<BaseScenarioDbData> dbs;
-    {
-        if (num_threads <= 1) {
-            for (size_t i = 0; i < gpkgs.size(); ++i) maps[i] = load_native_map(gpkgs[i], 1);
-            dbs = load_base_scenarios_parallel(reqs, 1);
-        } else {
-            const int db_th = reqs.empty() ? 1 : std::max(1, std::min<int>(num_threads, static_cast<int>(reqs.size())));
-            const int map_th = std::min(24, std::max(4, num_threads));
-            std::vector<std::thread> lth;
-            for (size_t i = 0; i < gpkgs.size(); ++i) {
-                lth.emplace_back([&, i, map_th]() { maps[i] = load_native_map(gpkgs[i], map_th); });
-            }
-            dbs = load_base_scenarios_parallel(reqs, db_th);
-            for (auto& th : lth) th.join();
-        }
-    }
-    auto t1 = std::chrono::steady_clock::now();
-
-    // LPT order: high-density and highest-agent-count scenarios first for minimal tail latency!
-    std::vector<size_t> order(specs.size());
-    for (size_t i = 0; i < specs.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        auto prio = [&](const ScenarioSpec& s) -> int {
-            if (s.has_density && s.density_char == 'h') return 0;
-            if (s.has_density && s.density_char == 'm') return 1;
-            if (s.has_density) return 2;
-            return 3;
-        };
-        const int pa = prio(specs[a]);
-        const int pb = prio(specs[b]);
-        if (pa != pb) return pa < pb;
-        const size_t oa = (specs[a].base_db_idx >= 0 && static_cast<size_t>(specs[a].base_db_idx) < dbs.size())
-                              ? dbs[static_cast<size_t>(specs[a].base_db_idx)].frame0_objects.size()
-                              : 0;
-        const size_t ob = (specs[b].base_db_idx >= 0 && static_cast<size_t>(specs[b].base_db_idx) < dbs.size())
-                              ? dbs[static_cast<size_t>(specs[b].base_db_idx)].frame0_objects.size()
-                              : 0;
-        return oa > ob;
-    });
-
-    std::atomic<size_t> next_job{0};
-    const int n_th = std::min<int>(std::max(1, num_threads), static_cast<int>(specs.size()));
-    auto worker = [&]() {
-        while (true) {
-            const size_t oi = next_job.fetch_add(1, std::memory_order_relaxed);
-            if (oi >= order.size()) break;
-            const size_t idx = order[oi];
+    run_parallel_lpt_scenarios<std::vector<BaseScenarioDbData>>(
+        specs, gpkgs, reqs, num_threads,
+        [&](int db_th) { return load_base_scenarios_parallel(reqs, db_th); },
+        [](const std::vector<BaseScenarioDbData>& dbs, int32_t db_i) -> size_t {
+            return (db_i >= 0 && static_cast<size_t>(db_i) < dbs.size())
+                ? dbs[static_cast<size_t>(db_i)].frame0_objects.size() : 0;
+        },
+        [&](size_t idx, const auto& maps, const auto& dbs) {
             const auto& sp = specs[idx];
-            if (sp.map_idx < 0 || static_cast<size_t>(sp.map_idx) >= maps.size() || !maps[static_cast<size_t>(sp.map_idx)]) continue;
-            if (sp.base_db_idx < 0 || static_cast<size_t>(sp.base_db_idx) >= dbs.size()) continue;
+            if (sp.map_idx < 0 || static_cast<size_t>(sp.map_idx) >= maps.size() || !maps[static_cast<size_t>(sp.map_idx)]) return;
+            if (sp.base_db_idx < 0 || static_cast<size_t>(sp.base_db_idx) >= dbs.size()) return;
             SimResult r = simulate_scenario(sp, *maps[static_cast<size_t>(sp.map_idx)], dbs[static_cast<size_t>(sp.base_db_idx)]);
             auto& sm = summaries[idx];
             sm.ok = r.ok;
             sm.n_iters = r.n_iters;
             if (!r.ego_history.empty()) {
-                sm.x0 = r.ego_history.front().cx;
-                sm.y0 = r.ego_history.front().cy;
-                sm.h0 = r.ego_history.front().heading;
-                sm.v0 = r.ego_history.front().speed();
-                sm.xf = r.ego_history.back().cx;
-                sm.yf = r.ego_history.back().cy;
-                sm.hf = r.ego_history.back().heading;
-                sm.vf = r.ego_history.back().speed();
+                sm.x0 = r.ego_history.front().cx; sm.y0 = r.ego_history.front().cy;
+                sm.h0 = r.ego_history.front().heading; sm.v0 = r.ego_history.front().speed();
+                sm.xf = r.ego_history.back().cx; sm.yf = r.ego_history.back().cy;
+                sm.hf = r.ego_history.back().heading; sm.vf = r.ego_history.back().speed();
                 sm.n_obs0 = r.obs_history.empty() ? 0 : static_cast<int>(r.obs_history.front().size());
             }
-        }
-    };
-    if (n_th <= 1) {
-        worker();
-    } else {
-        std::vector<std::thread> ths;
-        ths.reserve(static_cast<size_t>(n_th));
-        for (int t = 0; t < n_th; ++t) ths.emplace_back(worker);
-        for (auto& th : ths) th.join();
-    }
-    auto t2 = std::chrono::steady_clock::now();
-    load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    sim_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        },
+        load_ms, sim_ms);
     Py_END_ALLOW_THREADS
 
     PyObject* out_list = PyList_New(static_cast<Py_ssize_t>(summaries.size()));
@@ -908,33 +920,29 @@ void pack_outputs_to_py(
             }
 
             PyObject* gdict = PyDict_New();
-            auto set_steal = [&](const char* k, PyObject* v) {
-                PyDict_SetItemString(gdict, k, v);
-                Py_DECREF(v);
-            };
-            set_steal("n_rows", PyLong_FromSize_t(R));
-            set_steal("log_name", l_log);
-            set_steal("scenario_name", l_sname);
-            set_steal("scenario_type", l_stype);
-            set_steal("planner_name", l_pname);
-            set_steal("metric_computator", l_comp);
-            set_steal("metric_statistics_name", l_mname);
-            set_steal("metric_score", l_score);
-            set_steal("metric_score_unit", l_sunit);
-            set_steal("metric_category", l_cat);
-            set_steal("any_score", PyBool_FromLong(any_score ? 1 : 0));
-            set_steal("any_score_unit", PyBool_FromLong(any_score_unit ? 1 : 0));
-            set_steal("has_missing_stats", PyBool_FromLong(any_missing_stat ? 1 : 0));
-            set_steal("stat_cols", py_stat_cols);
-            set_steal("has_any_ts", PyBool_FromLong(has_any_ts ? 1 : 0));
-            set_steal("has_null_ts", PyBool_FromLong(has_null_ts ? 1 : 0));
-            set_steal("ts_unit", l_ts_unit);
+            set_steal_cstr(gdict, "n_rows", PyLong_FromSize_t(R));
+            set_steal_cstr(gdict, "log_name", l_log);
+            set_steal_cstr(gdict, "scenario_name", l_sname);
+            set_steal_cstr(gdict, "scenario_type", l_stype);
+            set_steal_cstr(gdict, "planner_name", l_pname);
+            set_steal_cstr(gdict, "metric_computator", l_comp);
+            set_steal_cstr(gdict, "metric_statistics_name", l_mname);
+            set_steal_cstr(gdict, "metric_score", l_score);
+            set_steal_cstr(gdict, "metric_score_unit", l_sunit);
+            set_steal_cstr(gdict, "metric_category", l_cat);
+            set_steal_cstr(gdict, "any_score", PyBool_FromLong(any_score ? 1 : 0));
+            set_steal_cstr(gdict, "any_score_unit", PyBool_FromLong(any_score_unit ? 1 : 0));
+            set_steal_cstr(gdict, "has_missing_stats", PyBool_FromLong(any_missing_stat ? 1 : 0));
+            set_steal_cstr(gdict, "stat_cols", py_stat_cols);
+            set_steal_cstr(gdict, "has_any_ts", PyBool_FromLong(has_any_ts ? 1 : 0));
+            set_steal_cstr(gdict, "has_null_ts", PyBool_FromLong(has_null_ts ? 1 : 0));
+            set_steal_cstr(gdict, "ts_unit", l_ts_unit);
             if (has_any_ts) {
-                set_steal("ts_offsets", b_off);
-                set_steal("ts_timestamps", b_ts);
-                set_steal("ts_values", b_val);
+                set_steal_cstr(gdict, "ts_offsets", b_off);
+                set_steal_cstr(gdict, "ts_timestamps", b_ts);
+                set_steal_cstr(gdict, "ts_values", b_val);
                 if (b_mask) {
-                    set_steal("ts_null_mask", b_mask);
+                    set_steal_cstr(gdict, "ts_null_mask", b_mask);
                 } else {
                     PyDict_SetItemString(gdict, "ts_null_mask", Py_None);
                 }
@@ -960,50 +968,43 @@ void pack_outputs_to_py(
             for (size_t r = 0; r < mo.records.size(); ++r) {
                 const auto& rec = mo.records[r];
                 PyObject* d = PyDict_New();
-                auto set_steal = [&](const char* k, PyObject* v) {
-                    PyDict_SetItemString(d, k, v);
-                    Py_DECREF(v);
-                };
-                set_steal("log_name", PyUnicode_FromString(sp.log_name.c_str()));
-                set_steal("scenario_name", PyUnicode_FromString(sp.scenario_name.c_str()));
-                set_steal("scenario_type", PyUnicode_FromString(sp.scenario_type.c_str()));
-                set_steal("planner_name", PyUnicode_FromString(sp.planner_name.c_str()));
-                set_steal("metric_computator", PyUnicode_FromString(rec.metric_computator.c_str()));
-                set_steal("metric_statistics_name", PyUnicode_FromString(rec.name.c_str()));
+                set_steal_cstr(d, "log_name", PyUnicode_FromString(sp.log_name.c_str()));
+                set_steal_cstr(d, "scenario_name", PyUnicode_FromString(sp.scenario_name.c_str()));
+                set_steal_cstr(d, "scenario_type", PyUnicode_FromString(sp.scenario_type.c_str()));
+                set_steal_cstr(d, "planner_name", PyUnicode_FromString(sp.planner_name.c_str()));
+                set_steal_cstr(d, "metric_computator", PyUnicode_FromString(rec.metric_computator.c_str()));
+                set_steal_cstr(d, "metric_statistics_name", PyUnicode_FromString(rec.name.c_str()));
                 if (rec.has_score) {
-                    set_steal("metric_score", PyFloat_FromDouble(rec.metric_score));
+                    set_steal_cstr(d, "metric_score", PyFloat_FromDouble(rec.metric_score));
                 } else {
                     PyDict_SetItemString(d, "metric_score", Py_None);
                 }
                 if (rec.has_score_unit) {
-                    set_steal("metric_score_unit", PyUnicode_FromString(rec.metric_score_unit.c_str()));
+                    set_steal_cstr(d, "metric_score_unit", PyUnicode_FromString(rec.metric_score_unit.c_str()));
                 } else {
                     PyDict_SetItemString(d, "metric_score_unit", Py_None);
                 }
-                set_steal("metric_category", PyUnicode_FromString(rec.metric_category.c_str()));
+                set_steal_cstr(d, "metric_category", PyUnicode_FromString(rec.metric_category.c_str()));
                 for (const auto& se : rec.stats) {
-                    const std::string kt = se.name + "_stat_type";
-                    const std::string ku = se.name + "_stat_unit";
-                    const std::string kv = se.name + "_stat_value";
-                    set_steal(kt.c_str(), PyUnicode_FromString(stat_kind_str(se.kind)));
+                    set_steal_cstr(d, (se.name + "_stat_type").c_str(), PyUnicode_FromString(stat_kind_str(se.kind)));
                     PyObject* lu = PyList_New(1);
                     PyList_SET_ITEM(lu, 0, PyUnicode_FromString(se.unit.c_str()));
-                    set_steal(ku.c_str(), lu);
+                    set_steal_cstr(d, (se.name + "_stat_unit").c_str(), lu);
                     PyObject* lv = PyList_New(1);
                     PyList_SET_ITEM(lv, 0, stat_val_to_py(se));
-                    set_steal(kv.c_str(), lv);
+                    set_steal_cstr(d, (se.name + "_stat_value").c_str(), lv);
                 }
                 if (!rec.has_ts) {
                     for (const char* tk : {"time_series_unit", "time_series_timestamps", "time_series_values", "time_series_selected_frames"}) {
                         PyObject* nl = PyList_New(1);
                         Py_INCREF(Py_None);
                         PyList_SET_ITEM(nl, 0, Py_None);
-                        set_steal(tk, nl);
+                        set_steal_cstr(d, tk, nl);
                     }
                 } else {
                     PyObject* lu = PyList_New(1);
                     PyList_SET_ITEM(lu, 0, PyUnicode_FromString(rec.ts_unit.c_str()));
-                    set_steal("time_series_unit", lu);
+                    set_steal_cstr(d, "time_series_unit", lu);
 
                     PyObject* tsl = PyList_New(static_cast<Py_ssize_t>(rec.ts_timestamps.size()));
                     for (size_t k = 0; k < rec.ts_timestamps.size(); ++k) {
@@ -1011,7 +1012,7 @@ void pack_outputs_to_py(
                     }
                     PyObject* lt = PyList_New(1);
                     PyList_SET_ITEM(lt, 0, tsl);
-                    set_steal("time_series_timestamps", lt);
+                    set_steal_cstr(d, "time_series_timestamps", lt);
 
                     PyObject* vsl = PyList_New(static_cast<Py_ssize_t>(rec.ts_values.size()));
                     for (size_t k = 0; k < rec.ts_values.size(); ++k) {
@@ -1019,12 +1020,12 @@ void pack_outputs_to_py(
                     }
                     PyObject* lv = PyList_New(1);
                     PyList_SET_ITEM(lv, 0, vsl);
-                    set_steal("time_series_values", lv);
+                    set_steal_cstr(d, "time_series_values", lv);
 
                     PyObject* lsf = PyList_New(1);
                     Py_INCREF(Py_None);
                     PyList_SET_ITEM(lsf, 0, Py_None);
-                    set_steal("time_series_selected_frames", lsf);
+                    set_steal_cstr(d, "time_series_selected_frames", lsf);
                 }
                 PyList_SET_ITEM(recs_list, static_cast<Py_ssize_t>(r), d);
             }
@@ -1060,87 +1061,34 @@ PyObject* py_run_batch_sim_and_metrics(PyObject* /*self*/, PyObject* args) {
     double load_ms = 0.0, sim_metrics_ms = 0.0;
 
     Py_BEGIN_ALLOW_THREADS
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::shared_ptr<const NativeMap>> maps(gpkgs.size());
-    std::vector<std::shared_ptr<const BaseScenarioDbData>> dbs;
-    {
-        if (num_threads <= 1) {
-            for (size_t i = 0; i < gpkgs.size(); ++i) maps[i] = load_native_map(gpkgs[i], 1);
-            dbs = load_base_scenarios_cached(reqs, 1);
-        } else {
-            const int db_th = reqs.empty() ? 1 : std::max(1, std::min<int>(num_threads, static_cast<int>(reqs.size())));
-            const int map_th = std::min(24, std::max(4, num_threads));
-            std::vector<std::thread> lth;
-            for (size_t i = 0; i < gpkgs.size(); ++i) {
-                lth.emplace_back([&, i, map_th]() { maps[i] = load_native_map(gpkgs[i], map_th); });
-            }
-            dbs = load_base_scenarios_cached(reqs, db_th);
-            for (auto& th : lth) th.join();
-        }
-    }
-    auto t1 = std::chrono::steady_clock::now();
-
-    // LPT order: high-density and highest-agent-count scenarios first for minimal tail latency
-    std::vector<size_t> order(specs.size());
-    for (size_t i = 0; i < specs.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        auto prio = [&](const ScenarioSpec& s) -> int {
-            if (s.has_density && s.density_char == 'h') return 0;
-            if (s.has_density && s.density_char == 'm') return 1;
-            if (s.has_density) return 2;
-            return 3;
-        };
-        const int pa = prio(specs[a]);
-        const int pb = prio(specs[b]);
-        if (pa != pb) return pa < pb;
-        const size_t oa = (specs[a].base_db_idx >= 0 && static_cast<size_t>(specs[a].base_db_idx) < dbs.size() && dbs[static_cast<size_t>(specs[a].base_db_idx)])
-                              ? dbs[static_cast<size_t>(specs[a].base_db_idx)]->frame0_objects.size()
-                              : 0;
-        const size_t ob = (specs[b].base_db_idx >= 0 && static_cast<size_t>(specs[b].base_db_idx) < dbs.size() && dbs[static_cast<size_t>(specs[b].base_db_idx)])
-                              ? dbs[static_cast<size_t>(specs[b].base_db_idx)]->frame0_objects.size()
-                              : 0;
-        return oa > ob;
-    });
-
-    std::atomic<size_t> next_job{0};
-    const int n_th = std::min<int>(std::max(1, num_threads), static_cast<int>(specs.size()));
-    auto worker = [&]() {
-        while (true) {
-            const size_t oi = next_job.fetch_add(1, std::memory_order_relaxed);
-            if (oi >= order.size()) break;
-            const size_t idx = order[oi];
+    run_parallel_lpt_scenarios<std::vector<std::shared_ptr<const BaseScenarioDbData>>>(
+        specs, gpkgs, reqs, num_threads,
+        [&](int db_th) { return load_base_scenarios_cached(reqs, db_th); },
+        [](const auto& dbs, int32_t db_i) -> size_t {
+            return (db_i >= 0 && static_cast<size_t>(db_i) < dbs.size() && dbs[static_cast<size_t>(db_i)])
+                ? dbs[static_cast<size_t>(db_i)]->frame0_objects.size() : 0;
+        },
+        [&](size_t idx, const auto& maps, const auto& dbs) {
             const auto& sp = specs[idx];
             auto ts0 = std::chrono::steady_clock::now();
             if (sp.map_idx < 0 || static_cast<size_t>(sp.map_idx) >= maps.size() || !maps[static_cast<size_t>(sp.map_idx)]) {
                 outputs[idx].ok = false;
                 outputs[idx].error = "map failed to load";
-                continue;
+                return;
             }
             if (sp.base_db_idx < 0 || static_cast<size_t>(sp.base_db_idx) >= dbs.size() || !dbs[static_cast<size_t>(sp.base_db_idx)]) {
                 outputs[idx].ok = false;
                 outputs[idx].error = "base db missing";
-                continue;
+                return;
             }
             const auto& map_ref = *maps[static_cast<size_t>(sp.map_idx)];
             const auto& db_ref = *dbs[static_cast<size_t>(sp.base_db_idx)];
             SimResult sim = simulate_scenario(sp, map_ref, db_ref);
             ScenarioMetricsOutput mo = compute_scenario_metrics(sp, mspecs[idx], map_ref, db_ref, sim);
-            auto ts1 = std::chrono::steady_clock::now();
-            mo.elapsed_s = std::chrono::duration<double>(ts1 - ts0).count();
+            mo.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
             outputs[idx] = std::move(mo);
-        }
-    };
-    if (n_th <= 1) {
-        worker();
-    } else {
-        std::vector<std::thread> ths;
-        ths.reserve(static_cast<size_t>(n_th));
-        for (int t = 0; t < n_th; ++t) ths.emplace_back(worker);
-        for (auto& th : ths) th.join();
-    }
-    auto t2 = std::chrono::steady_clock::now();
-    load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    sim_metrics_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        },
+        load_ms, sim_metrics_ms);
     Py_END_ALLOW_THREADS
 
     const size_t n_sc = specs.size();
@@ -1156,19 +1104,15 @@ PyObject* py_run_batch_sim_and_metrics(PyObject* /*self*/, PyObject* args) {
     pack_outputs_to_py(specs, outputs, columnar_handoff, py_groups, py_per_scen);
 
     PyObject* res = PyDict_New();
-    auto set_res = [&](const char* k, PyObject* v) {
-        PyDict_SetItemString(res, k, v);
-        Py_DECREF(v);
-    };
-    set_res("load_ms", PyFloat_FromDouble(load_ms));
-    set_res("sim_metrics_ms", PyFloat_FromDouble(sim_metrics_ms));
-    set_res("reports", py_reports);
+    set_steal_cstr(res, "load_ms", PyFloat_FromDouble(load_ms));
+    set_steal_cstr(res, "sim_metrics_ms", PyFloat_FromDouble(sim_metrics_ms));
+    set_steal_cstr(res, "reports", py_reports);
     if (columnar_handoff) {
-        set_res("metric_groups", py_groups);
+        set_steal_cstr(res, "metric_groups", py_groups);
         PyDict_SetItemString(res, "per_scenario_records", Py_None);
     } else {
         PyDict_SetItemString(res, "metric_groups", Py_None);
-        set_res("per_scenario_records", py_per_scen);
+        set_steal_cstr(res, "per_scenario_records", py_per_scen);
     }
     return res;
 }
@@ -1323,18 +1267,14 @@ PyObject* py_create_sim_session(PyObject* /*self*/, PyObject* args) {
     PyObject* py_mg = sess.has_mission_goal() ? Py_BuildValue("(ddd)", mg.x, mg.y, mg.heading) : (Py_INCREF(Py_None), Py_None);
 
     PyObject* info = PyDict_New();
-    auto set_steal = [&](const char* k, PyObject* v) {
-        PyDict_SetItemString(info, k, v);
-        Py_DECREF(v);
-    };
-    set_steal("n_frames", PyLong_FromSize_t(sess.num_frames()));
-    set_steal("database_interval", PyFloat_FromDouble(sess.database_interval()));
-    set_steal("history_buffer_size", PyLong_FromLong(sess.history_buffer_size()));
-    set_steal("route_roadblock_ids", py_rbs);
-    set_steal("mission_goal", py_mg);
-    set_steal("past_ego", py_past_ego);
-    set_steal("n_past_obs", PyLong_FromSize_t(sess.past_obs().size()));
-    set_steal("ego0", py_ego0);
+    set_steal_cstr(info, "n_frames", PyLong_FromSize_t(sess.num_frames()));
+    set_steal_cstr(info, "database_interval", PyFloat_FromDouble(sess.database_interval()));
+    set_steal_cstr(info, "history_buffer_size", PyLong_FromLong(sess.history_buffer_size()));
+    set_steal_cstr(info, "route_roadblock_ids", py_rbs);
+    set_steal_cstr(info, "mission_goal", py_mg);
+    set_steal_cstr(info, "past_ego", py_past_ego);
+    set_steal_cstr(info, "n_past_obs", PyLong_FromSize_t(sess.past_obs().size()));
+    set_steal_cstr(info, "ego0", py_ego0);
 
     PyObject* cap = PyCapsule_New(holder.release(), kSessionCapsuleName, session_capsule_destructor);
     if (!cap) {
@@ -1457,14 +1397,7 @@ PyObject* py_session_step_arrays(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
 
-    PyObject* py_next_ego = still_running ? ego_state_to_tuple(holder->session.current_ego()) : (Py_INCREF(Py_None), Py_None);
-    PyObject* ret = Py_BuildValue(
-        "(OnO)",
-        still_running ? Py_True : Py_False,
-        static_cast<Py_ssize_t>(holder->session.current_iter()),
-        py_next_ego);
-    Py_DECREF(py_next_ego);
-    return ret;
+    return make_step_arrays_tuple(holder, still_running);
 }
 
 // Step a batch of NativeSimSessions in parallel C++20 threads (single GIL-free wave for batched GPU planners).
@@ -1506,26 +1439,9 @@ PyObject* py_session_batch_step_arrays(PyObject* /*self*/, PyObject* args) {
 
     std::vector<uint8_t> running(static_cast<size_t>(n), 0);
     Py_BEGIN_ALLOW_THREADS
-    const int n_th = std::max(1, std::min<int>(num_threads, static_cast<int>(n)));
-    if (n_th <= 1 || n <= 2) {
-        for (size_t i = 0; i < static_cast<size_t>(n); ++i) {
-            running[i] = holders[i]->session.step(trajs[i]) ? 1 : 0;
-        }
-    } else {
-        std::atomic<size_t> next_idx{0};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(n_th));
-        for (int t = 0; t < n_th; ++t) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= static_cast<size_t>(n)) break;
-                    running[i] = holders[i]->session.step(trajs[i]) ? 1 : 0;
-                }
-            });
-        }
-        for (auto& w : workers) w.join();
-    }
+    run_indexed_pool(static_cast<size_t>(n), num_threads, n <= 2, [&](size_t i) {
+        running[i] = holders[i]->session.step(trajs[i]) ? 1 : 0;
+    });
     Py_END_ALLOW_THREADS
 
     for (Py_ssize_t i = 0; i < n; ++i) {
@@ -1539,15 +1455,7 @@ PyObject* py_session_batch_step_arrays(PyObject* /*self*/, PyObject* args) {
     PyObject* out = PyList_New(n);
     if (!out) return nullptr;
     for (Py_ssize_t i = 0; i < n; ++i) {
-        const bool sr = running[static_cast<size_t>(i)] != 0;
-        auto* h = holders[static_cast<size_t>(i)];
-        PyObject* py_next_ego = sr ? ego_state_to_tuple(h->session.current_ego()) : (Py_INCREF(Py_None), Py_None);
-        PyObject* tup = Py_BuildValue(
-            "(OnO)",
-            sr ? Py_True : Py_False,
-            static_cast<Py_ssize_t>(h->session.current_iter()),
-            py_next_ego);
-        Py_DECREF(py_next_ego);
+        PyObject* tup = make_step_arrays_tuple(holders[static_cast<size_t>(i)], running[static_cast<size_t>(i)] != 0);
         if (!tup) { Py_DECREF(out); return nullptr; }
         PyList_SET_ITEM(out, i, tup);
     }
@@ -1775,17 +1683,7 @@ PyObject* py_session_materialize_obs(PyObject* /*self*/, PyObject* args) {
         auto* tp_meta = reinterpret_cast<PyTypeObject*>(cls_meta);
         auto* tp_tp = reinterpret_cast<PyTypeObject*>(cls_tp);
 
-        // O(N) stable bucket counting sort by tracked_object_type.value (0..6)
-        std::array<size_t, 7> bcounts{};
-        for (size_t i = 0; i < n_objs; ++i) {
-            ++bcounts[std::min<size_t>(static_cast<size_t>(objs[i].type), 6)];
-        }
-        std::array<size_t, 7> boff{};
-        size_t acc = 0;
-        for (size_t b = 0; b < 7; ++b) {
-            boff[b] = acc;
-            acc += bcounts[b];
-        }
+        auto boff = compute_obs_bucket_offsets(objs, 0);
 
         for (size_t i = 0; i < n_objs; ++i) {
             const auto& o = objs[i];
@@ -1812,16 +1710,9 @@ PyObject* py_session_materialize_obs(PyObject* /*self*/, PyObject* args) {
             }
             Py_DECREF(obb_d);
 
-            PyObject* py_tok_str = nullptr;
             bool owned_tok = false;
-            if (o.tok_idx >= 0 && static_cast<size_t>(o.tok_idx) < holder->py_tok_strs.size() && holder->py_tok_strs[static_cast<size_t>(o.tok_idx)]) {
-                py_tok_str = holder->py_tok_strs[static_cast<size_t>(o.tok_idx)];
-            } else {
-                const std::string fallback = std::to_string(o.track_id);
-                py_tok_str = PyUnicode_FromStringAndSize(fallback.data(), static_cast<Py_ssize_t>(fallback.size()));
-                if (!py_tok_str) { Py_DECREF(py_obb); Py_DECREF(obj_list); return nullptr; }
-                owned_tok = true;
-            }
+            PyObject* py_tok_str = resolve_obs_tok_str(holder, o, owned_tok);
+            if (!py_tok_str) { Py_DECREF(py_obb); Py_DECREF(obj_list); return nullptr; }
 
             PyObject* py_meta = tp_meta->tp_alloc(tp_meta, 0);
             if (!py_meta) {
@@ -1920,15 +1811,9 @@ PyObject* py_session_materialize_obs(PyObject* /*self*/, PyObject* args) {
         Py_DECREF(py_se2); Py_DECREF(pl); Py_DECREF(pw); Py_DECREF(pht);
         if (!py_obb) { Py_DECREF(obj_list); return nullptr; }
 
-        PyObject* py_tok_str = nullptr;
         bool owned_tok = false;
-        if (o.tok_idx >= 0 && static_cast<size_t>(o.tok_idx) < holder->py_tok_strs.size() && holder->py_tok_strs[static_cast<size_t>(o.tok_idx)]) {
-            py_tok_str = holder->py_tok_strs[static_cast<size_t>(o.tok_idx)];
-        } else {
-            const std::string fallback = std::to_string(o.track_id);
-            py_tok_str = PyUnicode_FromStringAndSize(fallback.data(), static_cast<Py_ssize_t>(fallback.size()));
-            owned_tok = true;
-        }
+        PyObject* py_tok_str = resolve_obs_tok_str(holder, o, owned_tok);
+        if (!py_tok_str) { Py_DECREF(py_obb); Py_DECREF(obj_list); return nullptr; }
         PyObject* py_tid = PyLong_FromLong(static_cast<long>(o.track_id));
         PyObject* meta_args[5] = {py_ts, py_tok_str, py_tid, py_tok_str, py_cat};
         PyObject* py_meta = PyObject_Vectorcall(cls_meta, meta_args, 5, nullptr);
@@ -2021,16 +1906,7 @@ PyObject* py_session_export_obs_frames_raw(PyObject* /*self*/, PyObject* args) {
     for (size_t f = 0; f < specs.size(); ++f) {
         const auto& objs = holder->session.get_obs_frame(specs[f].first, specs[f].second);
         const size_t nf = objs.size();
-        std::array<size_t, 7> bcounts{};
-        for (size_t i = 0; i < nf; ++i) {
-            ++bcounts[std::min<size_t>(static_cast<size_t>(objs[i].type), 6)];
-        }
-        std::array<size_t, 7> boff{};
-        size_t acc = cursor;
-        for (size_t b = 0; b < 7; ++b) {
-            boff[b] = acc;
-            acc += bcounts[b];
-        }
+        auto boff = compute_obs_bucket_offsets(objs, cursor);
         for (size_t i = 0; i < nf; ++i) {
             const auto& o = objs[i];
             const size_t ti = std::min<size_t>(static_cast<size_t>(o.type), 6);
@@ -2083,16 +1959,7 @@ PyObject* py_session_export_single_obs_boxes_raw(PyObject* /*self*/, PyObject* a
     if (!b_box) return nullptr;
     auto* box_p = reinterpret_cast<double*>(PyBytes_AS_STRING(b_box));
 
-    std::array<size_t, 7> bcounts{};
-    for (size_t i = 0; i < n; ++i) {
-        ++bcounts[std::min<size_t>(static_cast<size_t>(objs[i].type), 6)];
-    }
-    std::array<size_t, 7> boff{};
-    size_t acc = 0;
-    for (size_t b = 0; b < 7; ++b) {
-        boff[b] = acc;
-        acc += bcounts[b];
-    }
+    auto boff = compute_obs_bucket_offsets(objs, 0);
     for (size_t i = 0; i < n; ++i) {
         const auto& o = objs[i];
         const size_t ti = std::min<size_t>(static_cast<size_t>(o.type), 6);
@@ -2508,26 +2375,9 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
 
     std::vector<uint8_t> running(static_cast<size_t>(n), 0);
     Py_BEGIN_ALLOW_THREADS
-    const int n_th = std::max(1, std::min<int>(num_threads, static_cast<int>(n)));
-    if (n_th <= 1 || n <= 2) {
-        for (size_t i = 0; i < static_cast<size_t>(n); ++i) {
-            running[i] = meta[i].holder->session.step(trajs[i]) ? 1 : 0;
-        }
-    } else {
-        std::atomic<size_t> next_idx{0};
-        std::vector<std::thread> workers;
-        workers.reserve(static_cast<size_t>(n_th));
-        for (int t = 0; t < n_th; ++t) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= static_cast<size_t>(n)) break;
-                    running[i] = meta[i].holder->session.step(trajs[i]) ? 1 : 0;
-                }
-            });
-        }
-        for (auto& w : workers) w.join();
-    }
+    run_indexed_pool(static_cast<size_t>(n), num_threads, n <= 2, [&](size_t i) {
+        running[i] = meta[i].holder->session.step(trajs[i]) ? 1 : 0;
+    });
     Py_END_ALLOW_THREADS
 
     for (Py_ssize_t i = 0; i < n; ++i) {

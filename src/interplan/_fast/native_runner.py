@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import dis
 import logging
 import math
 import os
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 from nuplan._fast.metrics import _get_pandas_pyarrow_str_type
@@ -83,6 +84,8 @@ from nuplan.planning.simulation.controller.motion_model.kinematic_bicycle import
 from nuplan.planning.simulation.controller.tracker.lqr import LQRTracker
 from nuplan.planning.simulation.controller.two_stage_controller import TwoStageController
 from nuplan.planning.simulation.observation.idm.idm_policy import IDMPolicy
+from nuplan.planning.simulation.observation.observation_type import DetectionsTracks
+from nuplan.planning.simulation.planner.abstract_planner import AbstractPlanner
 from nuplan.planning.simulation.runner.runner_report import RunnerReport
 from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
 from nuplan.planning.simulation.simulation_time_controller.step_simulation_time_controller import (
@@ -93,10 +96,6 @@ from nuplan.planning.utils.multithreading.worker_parallel import (
 )
 from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 
-from interplan._fast.custom_native_runner import (
-    execute_native_custom_batch,
-    is_verified_noop_log_callback,
-)
 from interplan.planning.metrics.evaluation_metrics.common.lane_changes_to_goal import (
     LaneChangesToGoalStatistics,
 )
@@ -197,6 +196,38 @@ _BEH_TO_INT = {
     "MIXED": 4,
 }
 
+_CALLBACK_HOOK_NAMES = (
+    "on_initialization_start",
+    "on_initialization_end",
+    "on_step_start",
+    "on_step_end",
+    "on_planner_start",
+    "on_planner_end",
+    "on_simulation_start",
+    "on_simulation_end",
+)
+_NOOP_OPNAMES = frozenset({"RESUME", "RETURN_CONST", "LOAD_CONST", "RETURN_VALUE", "NOP"})
+
+
+def is_verified_noop_log_callback(cb: Any) -> bool:
+    """Return True strictly for NoOpSimulationLogCallback instances whose hooks have zero side effects."""
+    cls = type(cb)
+    if cls.__name__ != "NoOpSimulationLogCallback":
+        return False
+    inst_dict = getattr(cb, "__dict__", {})
+    for hname in _CALLBACK_HOOK_NAMES:
+        if hname in inst_dict:
+            return False
+        fn = getattr(cls, hname, None)
+        if fn is None or not hasattr(fn, "__code__"):
+            return False
+        for instr in dis.get_instructions(fn.__code__):
+            if instr.opname not in _NOOP_OPNAMES or (
+                instr.opname in ("RETURN_CONST", "LOAD_CONST") and instr.argval is not None
+            ):
+                return False
+    return True
+
 
 def resolve_local_gpkg_path(map_root: str, map_version: str, map_name: str) -> Optional[str]:
     """Locate local NuPlan GeoPackage (.gpkg) for (map_root, map_version, map_name), honoring map_version first."""
@@ -226,6 +257,91 @@ def resolve_local_gpkg_path(map_root: str, map_version: str, map_name: str) -> O
     return None
 
 
+_SYM_BOUND_METRICS: Dict[type, Tuple[str, str]] = {
+    EgoJerkStatistics: ("ego_jerk", "_max_abs_mag_jerk"),
+    EgoLatAccelerationStatistics: ("ego_lat_accel", "_max_abs_lat_accel"),
+    EgoLonJerkStatistics: ("ego_lon_jerk", "_max_abs_lon_jerk"),
+    EgoYawAccelerationStatistics: ("ego_yaw_accel", "_max_abs_yaw_accel"),
+    EgoYawRateStatistics: ("ego_yaw_rate", "_max_abs_yaw_rate"),
+}
+
+
+def _extract_sym_bounds(m: Any, legacy_attr: str) -> Tuple[float, float]:
+    if hasattr(m, legacy_attr):
+        v = float(getattr(m, legacy_attr))
+        return -v, v
+    return float(m._min_within_bound_threshold), float(m._max_within_bound_threshold)
+
+
+_CUSTOM_METRIC_SPECS: Dict[type, Tuple[str, Optional[Callable[[Any], Dict[str, Any]]]]] = {
+    EgoLaneChangeStatistics: ("ego_lane_change", lambda m: {"max_fail_rate": float(m._max_fail_rate)}),
+    EgoLonAccelerationStatistics: (
+        "ego_lon_accel",
+        lambda m: {
+            "min_bound": float(m._min_lon_accel if hasattr(m, "_min_lon_accel") else m._min_within_bound_threshold),
+            "max_bound": float(m._max_lon_accel if hasattr(m, "_max_lon_accel") else m._max_within_bound_threshold),
+        },
+    ),
+    EgoProgressAlongExpertRouteStatistics: (
+        "ego_progress",
+        lambda m: {"score_progress_threshold": float(m._score_progress_threshold)},
+    ),
+    LaneChangesToGoalStatistics: ("lane_changes_to_goal", None),
+    DrivableAreaComplianceStatistics: (
+        "drivable_area",
+        lambda m: {"max_violation_threshold": float(m._max_violation_threshold)},
+    ),
+    EgoAtFaultCollisionStatistics: (
+        "collisions",
+        lambda m: {
+            "max_violation_threshold_vru": int(m._max_violation_threshold_vru),
+            "max_violation_threshold_vehicle": int(m._max_violation_threshold_vehicle),
+            "max_violation_threshold_object": int(m._max_violation_threshold_object),
+        },
+    ),
+    TimeToCollisionStatistics: (
+        "ttc",
+        lambda m: {
+            "time_step_size": float(m._time_step_size),
+            "time_horizon": float(m._time_horizon),
+            "least_min_ttc": float(m._least_min_ttc),
+            "time_horizon_str": f"{m._time_horizon}",
+        },
+    ),
+    SpeedLimitComplianceStatistics: (
+        "speed_limit",
+        lambda m: {
+            "max_violation_threshold": int(m._max_violation_threshold),
+            "max_overspeed_value_threshold": float(m._max_overspeed_value_threshold),
+        },
+    ),
+    EgoIsComfortableStatistics: ("ego_is_comfortable", None),
+    EgoIsMakingProgressStatistics: (
+        "making_progress",
+        lambda m: {"min_progress_threshold": float(m._min_progress_threshold)},
+    ),
+    DrivingDirectionComplianceStatistics: (
+        "driving_direction",
+        lambda m: {
+            "compliance_threshold": float(m._driving_direction_compliance_threshold),
+            "violation_threshold": float(m._driving_direction_violation_threshold),
+            "time_horizon": float(m._time_horizon),
+            "time_horizon_str": f"{m._time_horizon}",
+        },
+    ),
+}
+
+_SINGLE_METRIC_DEPS = (
+    ("making_progress", "_ego_progress_along_expert_route_metric", "ego_progress", True),
+    ("collisions", "_ego_lane_change_metric", "ego_lane_change", True),
+    ("ttc", "_ego_lane_change_metric", "ego_lane_change", True),
+    ("ttc", "_no_ego_at_fault_collisions_metric", "collisions", True),
+    ("driving_direction", "_lane_change_metric", "ego_lane_change", False),
+    ("drivable_area", "_lane_change_metric", "ego_lane_change", False),
+    ("speed_limit", "_lane_change_metric", "ego_lane_change", False),
+)
+
+
 def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str, Any]]:
     """Validate simulation callback & dynamically extract all metric parameters.
 
@@ -233,9 +349,8 @@ def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str
     unsupported callback (e.g., SimulationLogCallback, TimingCallback, custom callback)
     or unknown metric class is present, triggering clean Layer-A fallback.
     """
-    cbs: List[Any] = []
     if callback is None:
-        cbs = []
+        cbs: List[Any] = []
     elif type(callback) is MultiCallback:
         cbs = list(callback.callbacks)
     elif type(callback) is MetricCallback or is_verified_noop_log_callback(callback):
@@ -249,9 +364,7 @@ def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str
             if metric_cb is not None:
                 return False, None, {}
             metric_cb = cb
-        elif is_verified_noop_log_callback(cb):
-            continue
-        else:
+        elif not is_verified_noop_log_callback(cb):
             return False, None, {}
 
     if metric_cb is None:
@@ -266,194 +379,50 @@ def _extract_metrics_spec(callback: Any) -> Tuple[bool, Optional[Path], Dict[str
     sorts_list: List[Dict[str, Any]] = []
     metric_by_key: Dict[str, Any] = {}
 
-    def _base(m: Any) -> Dict[str, Any]:
-        return {
+    for m in engine.metrics:
+        tm = type(m)
+        base = {
             "name": str(m.name),
             "category": str(m.category),
             "score_unit": str(m.metric_score_unit) if m.metric_score_unit is not None else None,
         }
-
-    for m in engine.metrics:
-        tm = type(m)
-        if tm is EgoLaneChangeStatistics:
-            if "ego_lane_change" in md:
+        if tm in _SYM_BOUND_METRICS:
+            key, attr = _SYM_BOUND_METRICS[tm]
+            if key in md:
                 return False, None, {}
-            d = _base(m)
-            d["max_fail_rate"] = float(m._max_fail_rate)
-            md["ego_lane_change"] = d
-            metric_by_key["ego_lane_change"] = m
-        elif tm is EgoJerkStatistics:
-            if "ego_jerk" in md:
+            base["min_bound"], base["max_bound"] = _extract_sym_bounds(m, attr)
+        elif tm in _CUSTOM_METRIC_SPECS:
+            key, extra_fn = _CUSTOM_METRIC_SPECS[tm]
+            if key in md:
                 return False, None, {}
-            d = _base(m)
-            v = float(m._max_abs_mag_jerk)
-            d["min_bound"] = -v
-            d["max_bound"] = v
-            md["ego_jerk"] = d
-            metric_by_key["ego_jerk"] = m
-        elif tm is EgoLatAccelerationStatistics:
-            if "ego_lat_accel" in md:
-                return False, None, {}
-            d = _base(m)
-            v = float(m._max_abs_lat_accel)
-            d["min_bound"] = -v
-            d["max_bound"] = v
-            md["ego_lat_accel"] = d
-            metric_by_key["ego_lat_accel"] = m
-        elif tm is EgoLonAccelerationStatistics:
-            if "ego_lon_accel" in md:
-                return False, None, {}
-            d = _base(m)
-            d["min_bound"] = float(m._min_lon_accel)
-            d["max_bound"] = float(m._max_lon_accel)
-            md["ego_lon_accel"] = d
-            metric_by_key["ego_lon_accel"] = m
-        elif tm is EgoLonJerkStatistics:
-            if "ego_lon_jerk" in md:
-                return False, None, {}
-            d = _base(m)
-            v = float(m._max_abs_lon_jerk)
-            d["min_bound"] = -v
-            d["max_bound"] = v
-            md["ego_lon_jerk"] = d
-            metric_by_key["ego_lon_jerk"] = m
-        elif tm is EgoYawAccelerationStatistics:
-            if "ego_yaw_accel" in md:
-                return False, None, {}
-            d = _base(m)
-            v = float(m._max_abs_yaw_accel)
-            d["min_bound"] = -v
-            d["max_bound"] = v
-            md["ego_yaw_accel"] = d
-            metric_by_key["ego_yaw_accel"] = m
-        elif tm is EgoYawRateStatistics:
-            if "ego_yaw_rate" in md:
-                return False, None, {}
-            d = _base(m)
-            v = float(m._max_abs_yaw_rate)
-            d["min_bound"] = -v
-            d["max_bound"] = v
-            md["ego_yaw_rate"] = d
-            metric_by_key["ego_yaw_rate"] = m
-        elif tm is EgoProgressAlongExpertRouteStatistics:
-            if "ego_progress" in md:
-                return False, None, {}
-            d = _base(m)
-            d["score_progress_threshold"] = float(m._score_progress_threshold)
-            md["ego_progress"] = d
-            metric_by_key["ego_progress"] = m
-        elif tm is LaneChangesToGoalStatistics:
-            if "lane_changes_to_goal" in md:
-                return False, None, {}
-            md["lane_changes_to_goal"] = _base(m)
-            metric_by_key["lane_changes_to_goal"] = m
-        elif tm is DrivableAreaComplianceStatistics:
-            if "drivable_area" in md:
-                return False, None, {}
-            d = _base(m)
-            d["max_violation_threshold"] = float(m._max_violation_threshold)
-            md["drivable_area"] = d
-            metric_by_key["drivable_area"] = m
-        elif tm is EgoAtFaultCollisionStatistics:
-            if "collisions" in md:
-                return False, None, {}
-            d = _base(m)
-            d["max_violation_threshold_vru"] = int(m._max_violation_threshold_vru)
-            d["max_violation_threshold_vehicle"] = int(m._max_violation_threshold_vehicle)
-            d["max_violation_threshold_object"] = int(m._max_violation_threshold_object)
-            md["collisions"] = d
-            metric_by_key["collisions"] = m
-        elif tm is TimeToCollisionStatistics:
-            if "ttc" in md:
-                return False, None, {}
-            d = _base(m)
-            d["time_step_size"] = float(m._time_step_size)
-            d["time_horizon"] = float(m._time_horizon)
-            d["least_min_ttc"] = float(m._least_min_ttc)
-            d["time_horizon_str"] = f"{m._time_horizon}"
-            md["ttc"] = d
-            metric_by_key["ttc"] = m
-        elif tm is SpeedLimitComplianceStatistics:
-            if "speed_limit" in md:
-                return False, None, {}
-            d = _base(m)
-            d["max_violation_threshold"] = int(m._max_violation_threshold)
-            d["max_overspeed_value_threshold"] = float(m._max_overspeed_value_threshold)
-            md["speed_limit"] = d
-            metric_by_key["speed_limit"] = m
-        elif tm is EgoIsComfortableStatistics:
-            if "ego_is_comfortable" in md:
-                return False, None, {}
-            md["ego_is_comfortable"] = _base(m)
-            metric_by_key["ego_is_comfortable"] = m
-        elif tm is EgoIsMakingProgressStatistics:
-            if "making_progress" in md:
-                return False, None, {}
-            d = _base(m)
-            d["min_progress_threshold"] = float(m._min_progress_threshold)
-            md["making_progress"] = d
-            metric_by_key["making_progress"] = m
-        elif tm is DrivingDirectionComplianceStatistics:
-            if "driving_direction" in md:
-                return False, None, {}
-            d = _base(m)
-            d["compliance_threshold"] = float(m._driving_direction_compliance_threshold)
-            d["violation_threshold"] = float(m._driving_direction_violation_threshold)
-            d["time_horizon"] = float(m._time_horizon)
-            d["time_horizon_str"] = f"{m._time_horizon}"
-            md["driving_direction"] = d
-            metric_by_key["driving_direction"] = m
+            if extra_fn is not None:
+                base.update(extra_fn(m))
         elif tm is EgoSortsObstacleStatistics:
-            d = _base(m)
-            d["obstacle_type"] = str(m.obstacle_type)
-            sorts_list.append(d)
+            base["obstacle_type"] = str(m.obstacle_type)
+            sorts_list.append(base)
+            continue
         else:
             return False, None, {}
+        md[key] = base
+        metric_by_key[key] = m
 
-    # Validate high-level metric dependency wiring matches the exact instances in engine.metrics
     if "ego_is_comfortable" in metric_by_key:
-        comf_keys = (
-            "ego_jerk",
-            "ego_lat_accel",
-            "ego_lon_accel",
-            "ego_lon_jerk",
-            "ego_yaw_accel",
-            "ego_yaw_rate",
-        )
+        comf_keys = tuple(k for k, _ in _SYM_BOUND_METRICS.values()) + ("ego_lon_accel",)
         if not all(k in metric_by_key for k in comf_keys):
             return False, None, {}
-        expected_ids = {id(metric_by_key[k]) for k in comf_keys}
         actual_deps = getattr(metric_by_key["ego_is_comfortable"], "_comfortability_metrics", None)
-        if actual_deps is None or {id(x) for x in actual_deps} != expected_ids:
+        if actual_deps is None or {id(x) for x in actual_deps} != {id(metric_by_key[k]) for k in comf_keys}:
             return False, None, {}
-    if "making_progress" in metric_by_key:
-        if "ego_progress" not in metric_by_key:
+
+    for mkey, attr_name, target_key, required in _SINGLE_METRIC_DEPS:
+        if mkey not in metric_by_key:
+            continue
+        dep_obj = getattr(metric_by_key[mkey], attr_name, None)
+        if (required or dep_obj is not None) and (
+            target_key not in metric_by_key or dep_obj is not metric_by_key[target_key]
+        ):
             return False, None, {}
-        if getattr(metric_by_key["making_progress"], "_ego_progress_along_expert_route_metric", None) is not metric_by_key["ego_progress"]:
-            return False, None, {}
-    if "collisions" in metric_by_key:
-        if "ego_lane_change" not in metric_by_key:
-            return False, None, {}
-        if getattr(metric_by_key["collisions"], "_ego_lane_change_metric", None) is not metric_by_key["ego_lane_change"]:
-            return False, None, {}
-    if "ttc" in metric_by_key:
-        if "ego_lane_change" not in metric_by_key or "collisions" not in metric_by_key:
-            return False, None, {}
-        if getattr(metric_by_key["ttc"], "_ego_lane_change_metric", None) is not metric_by_key["ego_lane_change"]:
-            return False, None, {}
-        if getattr(metric_by_key["ttc"], "_no_ego_at_fault_collisions_metric", None) is not metric_by_key["collisions"]:
-            return False, None, {}
-    for dep_key, attr_name in (
-        ("driving_direction", "_lane_change_metric"),
-        ("drivable_area", "_lane_change_metric"),
-        ("speed_limit", "_lane_change_metric"),
-    ):
-        if dep_key in metric_by_key:
-            dep_obj = getattr(metric_by_key[dep_key], attr_name, None)
-            if dep_obj is not None and (
-                "ego_lane_change" not in metric_by_key or dep_obj is not metric_by_key["ego_lane_change"]
-            ):
-                return False, None, {}
+
     if sorts_list:
         for m in engine.metrics:
             if type(m) is EgoSortsObstacleStatistics:
@@ -491,10 +460,13 @@ def _extract_runner_batch_specs_internal(
     *,
     pickle_buffer_compat: bool = False,
     extract_metrics: bool = False,
+    custom_mode: bool = False,
+    resolve_gpkg_fn: Any = resolve_local_gpkg_path,
+    extract_metrics_spec_fn: Any = _extract_metrics_spec,
 ) -> Optional[
     Tuple[
         List[str],
-        List[Tuple[str, str, int, float, float, float]],
+        List[Any],
         List[Dict[str, Any]],
         Optional[Path],
     ]
@@ -504,12 +476,11 @@ def _extract_runner_batch_specs_internal(
 
     gpkg_index: Dict[str, int] = {}
     gpkg_paths: List[str] = []
-    db_req_index: Dict[Tuple[str, str, int, float, float, float], int] = {}
-    base_db_reqs: List[Tuple[str, str, int, float, float, float]] = []
+    db_req_index: Dict[Tuple[Any, ...], int] = {}
+    base_db_reqs: List[Any] = []
     specs: List[Dict[str, Any]] = []
     shared_metric_dir: Optional[Path] = None
     metric_dir_set = False
-    # Cache parsed metrics dict by MetricEngine object id (all scenarios of same type share 1 MetricEngine!)
     engine_metrics_cache: Dict[int, Tuple[bool, Optional[Path], Dict[str, Any]]] = {}
 
     for runner in runners:
@@ -522,10 +493,14 @@ def _extract_runner_batch_specs_internal(
         if type(sc) is not ModifiedNuPlanScenario:
             return None
         planner = runner.planner
-        if type(planner) is not IDMMobilPlanner or type(planner._policy) is not IDMPolicy:
-            return None
-        if any(k in planner.__dict__ for k in ("compute_planner_trajectory", "initialize", "name")):
-            return None
+        if custom_mode:
+            if not isinstance(planner, AbstractPlanner) or planner.observation_type() is not DetectionsTracks:
+                return None
+        else:
+            if type(planner) is not IDMMobilPlanner or type(planner._policy) is not IDMPolicy:
+                return None
+            if any(k in planner.__dict__ for k in ("compute_planner_trajectory", "initialize", "name")):
+                return None
         ctrl = sim._ego_controller
         if type(ctrl) is not TwoStageController:
             return None
@@ -534,9 +509,7 @@ def _extract_runner_batch_specs_internal(
         if type(tracker) is not LQRTracker or type(mm) is not KinematicBicycleModel:
             return None
         obs = sim._observations
-        if type(obs) is not IDMAgents:
-            return None
-        if obs._planned_trajectory_samples or obs._planned_trajectory_sample_interval:
+        if type(obs) is not IDMAgents or obs._planned_trajectory_samples or obs._planned_trajectory_sample_interval:
             return None
         if type(sim._time_controller) is not StepSimulationTimeController:
             return None
@@ -551,7 +524,23 @@ def _extract_runner_batch_specs_internal(
                 cb_key = id(cb.metric_engine)
             cached_m = engine_metrics_cache.get(cb_key)
             if cached_m is None:
-                cached_m = _extract_metrics_spec(cb)
+                if custom_mode and extract_metrics_spec_fn is not _extract_metrics_spec:
+                    # Honor custom metric-extractor hook when provided on MetricCallback-only stacks
+                    if type(cb) is MetricCallback:
+                        cached_m = extract_metrics_spec_fn(cb)
+                    elif type(cb) is MultiCallback:
+                        cbs = list(cb.callbacks)
+                        mcbs = [c for c in cbs if type(c) is MetricCallback]
+                        if len(mcbs) <= 1 and all(type(c) is MetricCallback or is_verified_noop_log_callback(c) for c in cbs):
+                            cached_m = extract_metrics_spec_fn(mcbs[0]) if mcbs else (True, None, {"enabled": False})
+                        else:
+                            cached_m = (False, None, {})
+                    elif cb is None or is_verified_noop_log_callback(cb):
+                        cached_m = (True, None, {"enabled": False})
+                    else:
+                        cached_m = (False, None, {})
+                else:
+                    cached_m = extract_metrics_spec_fn(cb)
                 engine_metrics_cache[cb_key] = cached_m
             m_ok, m_dir, metrics_dict = cached_m
             if not m_ok:
@@ -565,7 +554,7 @@ def _extract_runner_batch_specs_internal(
         log_file = sc._log_file
         if not log_file or not os.path.isfile(log_file):
             return None
-        gpkg = resolve_local_gpkg_path(sc._map_root, sc._map_version, sc._map_name)
+        gpkg = resolve_gpkg_fn(sc._map_root, sc._map_version, sc._map_name)
         if gpkg is None:
             return None
 
@@ -574,6 +563,12 @@ def _extract_runner_batch_specs_internal(
             map_idx = len(gpkg_paths)
             gpkg_index[gpkg] = map_idx
             gpkg_paths.append(gpkg)
+
+        db_interval = float(sc.database_interval)
+        if pickle_buffer_compat:
+            buf_size = int((float(sim._simulation_history_buffer_duration) + db_interval) / db_interval) + 1
+        else:
+            buf_size = int(sim._history_buffer_size)
 
         ext_info = sc._scenario_extraction_info
         if ext_info is None:
@@ -585,7 +580,7 @@ def _extract_runner_batch_specs_internal(
             float(ext_info.scenario_duration),
             float(ext_info.extraction_offset),
             float(ext_info.subsample_ratio),
-            0,
+            int(buf_size) if custom_mode else 0,
             not bool(sc._augment_agents_flag),
         )
         base_db_idx = db_req_index.get(db_key)
@@ -600,43 +595,37 @@ def _extract_runner_batch_specs_internal(
         special_key = str(mod["special_scenario"]) if has_special else ""
         special_num = int(mod["special_scenario"]) if has_special else 0
         sp_map = mod_details.get("special_scenario", {}) if (has_special and isinstance(mod_details, dict)) else {}
-        sp_dict = (
-            sp_map.get(special_key) or sp_map.get(special_num) or {}
-            if isinstance(sp_map, dict)
-            else {}
-        )
+        sp_dict = sp_map.get(special_key) or sp_map.get(special_num) or {} if isinstance(sp_map, dict) else {}
 
         rb_pts: List[Tuple[float, float]] = []
         if isinstance(mod_details, dict) and "roadblock_locations_to_spawn_agents" in mod_details:
-            if has_special and isinstance(sp_dict, dict) and "roadblock_locations_to_spawn_agents" in sp_dict:
-                raw_locs = sp_dict["roadblock_locations_to_spawn_agents"]
-            else:
-                raw_locs = mod_details["roadblock_locations_to_spawn_agents"]
-            for loc in raw_locs:
-                rb_pts.append((float(loc[0]), float(loc[1])))
+            raw_locs = (
+                sp_dict["roadblock_locations_to_spawn_agents"]
+                if (has_special and isinstance(sp_dict, dict) and "roadblock_locations_to_spawn_agents" in sp_dict)
+                else mod_details["roadblock_locations_to_spawn_agents"]
+            )
+            rb_pts = [(float(loc[0]), float(loc[1])) for loc in raw_locs]
 
         extra_agents: List[Tuple[float, float, float, bool, int]] = []
         if isinstance(mod_details, dict) and "extra_agents_to_spawn" in mod_details:
             for ag in mod_details["extra_agents_to_spawn"]:
                 meta = ag[3] if len(ag) > 3 and isinstance(ag[3], dict) else {}
-                snap = bool(meta.get("snap", False))
-                beh = 1 if meta.get("behavior") == "default" else 3
-                extra_agents.append((float(ag[0]), float(ag[1]), float(ag[2]), snap, beh))
+                extra_agents.append(
+                    (float(ag[0]), float(ag[1]), float(ag[2]), bool(meta.get("snap", False)), 1 if meta.get("behavior") == "default" else 3)
+                )
 
         stopped_vehicles: List[Tuple[float, float, float]] = []
         stopped_buses: List[Tuple[float, float, float]] = []
         pedestrians: List[Tuple[float, float, float, float, int]] = []
         cones: List[Tuple[float, float, float]] = []
         if has_special and isinstance(sp_dict, dict):
-            for v in sp_dict.get("stopped_vehicle", ()):
-                stopped_vehicles.append((float(v[0]), float(v[1]), float(v[2])))
-            for b in sp_dict.get("stopped_bus", ()):
-                stopped_buses.append((float(b[0]), float(b[1]), float(b[2])))
-            for p in sp_dict.get("pedestrian", ()):
-                act = int(p[4]) if (len(p) > 4 and p[4]) else 0
-                pedestrians.append((float(p[0]), float(p[1]), float(p[2]), float(p[3]), act))
-            for c in sp_dict.get("cones", ()):
-                cones.append((float(c[0]), float(c[1]), 0.0))
+            stopped_vehicles = [(float(v[0]), float(v[1]), float(v[2])) for v in sp_dict.get("stopped_vehicle", ())]
+            stopped_buses = [(float(b[0]), float(b[1]), float(b[2])) for b in sp_dict.get("stopped_bus", ())]
+            pedestrians = [
+                (float(p[0]), float(p[1]), float(p[2]), float(p[3]), int(p[4]) if (len(p) > 4 and p[4]) else 0)
+                for p in sp_dict.get("pedestrian", ())
+            ]
+            cones = [(float(c[0]), float(c[1]), 0.0) for c in sp_dict.get("cones", ())]
 
         ol_mask = 0
         for ot in obs._open_loop_detections_types:
@@ -651,97 +640,94 @@ def _extract_runner_batch_specs_internal(
                 return None
             beh_int = _BEH_TO_INT[beh_key]
 
-        db_interval = float(sc.database_interval)
-        if pickle_buffer_compat:
-            buf_dur = float(sim._simulation_history_buffer_duration) + db_interval
-            buf_size = int(buf_dur / db_interval) + 1
-        else:
-            buf_size = int(sim._history_buffer_size)
-
         vp = mm._vehicle
-        pol = planner._policy
         q_lat_diag = tracker._q_lateral.diagonal()
 
-        specs.append(
-            {
-                "map_idx": map_idx,
-                "base_db_idx": base_db_idx,
-                "scenario_name": str(sc.scenario_name),
-                "scenario_type": str(sc.scenario_type),
-                "log_name": str(sc.log_name),
-                "planner_name": str(planner.name()),
-                "token": str(sc.token),
-                "augment_agents": bool(sc._augment_agents_flag),
-                "has_amount_of_agents": "amount_of_agents" in mod,
-                "amount_of_agents": float(mod.get("amount_of_agents", 1.0)),
-                "has_density": "density" in mod,
-                "density_char": str(mod.get("density", "l")),
-                "has_goal": "goal" in mod,
-                "goal_char": str(mod.get("goal", "s")),
-                "has_goal_location": sc.goal_location is not None,
-                "goal_x": float(sc.goal_location.x) if sc.goal_location is not None else 0.0,
-                "goal_y": float(sc.goal_location.y) if sc.goal_location is not None else 0.0,
-                "has_special_scenario": has_special,
-                "special_scenario_num": special_num,
-                "am_dmax": float(mod["decel_max"]) if "decel_max" in mod else 2.0,
-                "am_acomf": float(mod["accel_max"]) if "accel_max" in mod else 1.0,
-                "history_buffer_size": buf_size,
-                "roadblock_spawn_pts": rb_pts,
-                "extra_agents": extra_agents,
-                "stopped_vehicles": stopped_vehicles,
-                "stopped_buses": stopped_buses,
-                "pedestrians": pedestrians,
-                "cones": cones,
-                "metrics": metrics_dict,
-                "planner": {
-                    "target_velocity": float(pol._target_velocity),
-                    "min_gap_to_lead_agent": float(pol._min_gap_to_lead_agent),
-                    "headway_time": float(pol._headway_time),
-                    "accel_max": float(pol._accel_max),
-                    "decel_max": float(pol._decel_max),
-                    "planned_trajectory_samples": int(planner._planned_trajectory_samples),
-                    "planned_trajectory_sample_interval": float(planner._planned_trajectory_sample_interval),
-                    "occupancy_map_radius": float(planner._occupancy_map_radius),
-                    "politeness_factor": float(planner.politeness_factor),
-                    "changing_threshold": float(planner.changing_threshold),
-                    "push_lane_change": bool(planner.push_lane_change),
-                },
-                "controller": {
-                    "q_lon": float(tracker._q_longitudinal[0, 0]),
-                    "r_lon": float(tracker._r_longitudinal[0, 0]),
-                    "q_lat0": float(q_lat_diag[0]),
-                    "q_lat1": float(q_lat_diag[1]),
-                    "q_lat2": float(q_lat_diag[2]),
-                    "r_lat": float(tracker._r_lateral[0, 0]),
-                    "lqr_dt": float(tracker._discretization_time),
-                    "tracking_horizon": int(tracker._tracking_horizon),
-                    "jerk_penalty": float(tracker._jerk_penalty),
-                    "curvature_rate_penalty": float(tracker._curvature_rate_penalty),
-                    "init_curvature_penalty": 1e-10,
-                    "stopping_kp": float(tracker._stopping_proportional_gain),
-                    "stopping_velocity": float(tracker._stopping_velocity),
-                    "max_steering_angle": float(mm._max_steering_angle),
-                    "accel_time_constant": float(mm._accel_time_constant),
-                    "steering_angle_time_constant": float(mm._steering_angle_time_constant),
-                    "veh_width": float(vp.width),
-                    "veh_length": float(vp.length),
-                    "veh_height": float(vp.height),
-                    "wheel_base": float(vp.wheel_base),
-                    "rear_axle_to_center": float(vp.rear_axle_to_center),
-                },
-                "obs": {
-                    "target_velocity": float(obs._target_velocity),
-                    "min_gap_to_lead_agent": float(obs._min_gap_to_lead_agent),
-                    "headway_time": float(obs._headway_time),
-                    "accel_max": float(obs._accel_max),
-                    "decel_max": float(obs._decel_max),
-                    "minimum_path_length": float(obs._minimum_path_length),
-                    "radius": float(obs._radius),
-                    "idm_behavior": beh_int,
-                    "open_loop_mask": ol_mask,
-                },
+        sp_entry: Dict[str, Any] = {
+            "map_idx": map_idx,
+            "base_db_idx": base_db_idx,
+            "scenario_name": str(sc.scenario_name),
+            "scenario_type": str(sc.scenario_type),
+            "log_name": str(sc.log_name),
+            "planner_name": str(planner.name()),
+            "token": str(sc.token),
+            "augment_agents": bool(sc._augment_agents_flag),
+            "has_amount_of_agents": "amount_of_agents" in mod,
+            "amount_of_agents": float(mod.get("amount_of_agents", 1.0)),
+            "has_density": "density" in mod,
+            "density_char": str(mod.get("density", "l")),
+            "has_goal": "goal" in mod,
+            "goal_char": str(mod.get("goal", "s")),
+            "has_goal_location": sc.goal_location is not None,
+            "goal_x": float(sc.goal_location.x) if sc.goal_location is not None else 0.0,
+            "goal_y": float(sc.goal_location.y) if sc.goal_location is not None else 0.0,
+            "has_special_scenario": has_special,
+            "special_scenario_num": special_num,
+            "am_dmax": float(mod["decel_max"]) if "decel_max" in mod else 2.0,
+            "am_acomf": float(mod["accel_max"]) if "accel_max" in mod else 1.0,
+            "history_buffer_size": buf_size,
+            "roadblock_spawn_pts": rb_pts,
+            "extra_agents": extra_agents,
+            "stopped_vehicles": stopped_vehicles,
+            "stopped_buses": stopped_buses,
+            "pedestrians": pedestrians,
+            "cones": cones,
+            "metrics": metrics_dict,
+            "controller": {
+                "q_lon": float(tracker._q_longitudinal[0, 0]),
+                "r_lon": float(tracker._r_longitudinal[0, 0]),
+                "q_lat0": float(q_lat_diag[0]),
+                "q_lat1": float(q_lat_diag[1]),
+                "q_lat2": float(q_lat_diag[2]),
+                "r_lat": float(tracker._r_lateral[0, 0]),
+                "lqr_dt": float(tracker._discretization_time),
+                "tracking_horizon": int(tracker._tracking_horizon),
+                "jerk_penalty": float(tracker._jerk_penalty),
+                "curvature_rate_penalty": float(tracker._curvature_rate_penalty),
+                "init_curvature_penalty": 1e-10,
+                "stopping_kp": float(tracker._stopping_proportional_gain),
+                "stopping_velocity": float(tracker._stopping_velocity),
+                "max_steering_angle": float(mm._max_steering_angle),
+                "accel_time_constant": float(mm._accel_time_constant),
+                "steering_angle_time_constant": float(mm._steering_angle_time_constant),
+                "veh_width": float(vp.width),
+                "veh_length": float(vp.length),
+                "veh_height": float(vp.height),
+                "wheel_base": float(vp.wheel_base),
+                "rear_axle_to_center": float(vp.rear_axle_to_center),
+            },
+            "obs": {
+                "target_velocity": float(obs._target_velocity),
+                "min_gap_to_lead_agent": float(obs._min_gap_to_lead_agent),
+                "headway_time": float(obs._headway_time),
+                "accel_max": float(obs._accel_max),
+                "decel_max": float(obs._decel_max),
+                "minimum_path_length": float(obs._minimum_path_length),
+                "radius": float(obs._radius),
+                "idm_behavior": beh_int,
+                "open_loop_mask": ol_mask,
+            },
+        }
+        if custom_mode:
+            sp_entry["map_root"] = str(sc._map_root)
+            sp_entry["map_version"] = str(sc._map_version)
+            sp_entry["map_name"] = str(sc._map_name)
+        else:
+            pol = planner._policy
+            sp_entry["planner"] = {
+                "target_velocity": float(pol._target_velocity),
+                "min_gap_to_lead_agent": float(pol._min_gap_to_lead_agent),
+                "headway_time": float(pol._headway_time),
+                "accel_max": float(pol._accel_max),
+                "decel_max": float(pol._decel_max),
+                "planned_trajectory_samples": int(planner._planned_trajectory_samples),
+                "planned_trajectory_sample_interval": float(planner._planned_trajectory_sample_interval),
+                "occupancy_map_radius": float(planner._occupancy_map_radius),
+                "politeness_factor": float(planner.politeness_factor),
+                "changing_threshold": float(planner.changing_threshold),
+                "push_lane_change": bool(planner.push_lane_change),
             }
-        )
+        specs.append(sp_entry)
 
     return gpkg_paths, base_db_reqs, specs, shared_metric_dir
 
@@ -930,6 +916,30 @@ def _write_per_scenario_pickles(
             save_object_as_pickle(save_p, recs)
 
 
+def _deliver_packed_metrics(
+    *,
+    metric_dir: Path,
+    specs: List[Dict[str, Any]],
+    packed: Any,
+    want_columnar: bool,
+    handoff_active: bool,
+    direct_out_dir: Optional[Path],
+    num_threads: int,
+) -> None:
+    if want_columnar:
+        if packed:
+            tables = _build_pyarrow_tables_from_groups(packed)
+            if tables:
+                if handoff_active:
+                    if not submit_metric_file_tables(metric_dir, tables):
+                        _write_pyarrow_tables_parallel(metric_dir, tables, num_threads)
+                else:
+                    assert direct_out_dir is not None
+                    _write_pyarrow_tables_parallel(direct_out_dir, tables, num_threads)
+    elif packed is not None:
+        _write_per_scenario_pickles(metric_dir, specs, packed, num_threads)
+
+
 def _deliver_native_metric_blobs(
     *,
     cpp: Any,
@@ -943,24 +953,16 @@ def _deliver_native_metric_blobs(
     handoff_active = is_metric_file_handoff_active(metric_dir)
     direct_out_dir = None if handoff_active else _resolve_direct_parquet_output_dir(metric_dir)
     want_columnar = handoff_active or (direct_out_dir is not None)
-
     packed = cpp.pack_metric_blobs_to_py(meta_list, blob_list, want_columnar)
-    if want_columnar:
-        groups = packed
-        if groups:
-            tables = _build_pyarrow_tables_from_groups(groups)
-            if tables:
-                if handoff_active:
-                    submitted = submit_metric_file_tables(metric_dir, tables)
-                    if not submitted:
-                        _write_pyarrow_tables_parallel(metric_dir, tables, num_threads)
-                else:
-                    assert direct_out_dir is not None
-                    _write_pyarrow_tables_parallel(direct_out_dir, tables, num_threads)
-    else:
-        per_scen = packed
-        if per_scen is not None:
-            _write_per_scenario_pickles(metric_dir, specs, per_scen, num_threads)
+    _deliver_packed_metrics(
+        metric_dir=metric_dir,
+        specs=specs,
+        packed=packed,
+        want_columnar=want_columnar,
+        handoff_active=handoff_active,
+        direct_out_dir=direct_out_dir,
+        num_threads=num_threads,
+    )
 
 
 def summarize_native_reports(
@@ -1037,6 +1039,8 @@ def execute_native_interplan_batch(
         extracted = None
 
     if extracted is None:
+        from interplan._fast.custom_native_runner import execute_native_custom_batch
+
         # Fast path 2: universal C++20 NativeSimSession + C++20 MetricsEngine for ANY custom AbstractPlanner
         custom_reports = execute_native_custom_batch(
             runners,
@@ -1101,22 +1105,15 @@ def execute_native_interplan_batch(
         )
 
     if metric_dir is not None:
-        if want_columnar:
-            groups = raw["metric_groups"]
-            if groups:
-                tables = _build_pyarrow_tables_from_groups(groups)
-                if tables:
-                    if handoff_active:
-                        submitted = submit_metric_file_tables(metric_dir, tables)
-                        if not submitted:
-                            _write_pyarrow_tables_parallel(metric_dir, tables, num_threads)
-                    else:
-                        assert direct_out_dir is not None
-                        _write_pyarrow_tables_parallel(direct_out_dir, tables, num_threads)
-        else:
-            per_scen = raw["per_scenario_records"]
-            if per_scen is not None:
-                _write_per_scenario_pickles(metric_dir, specs, per_scen, num_threads)
+        _deliver_packed_metrics(
+            metric_dir=metric_dir,
+            specs=specs,
+            packed=raw["metric_groups"] if want_columnar else raw["per_scenario_records"],
+            want_columnar=want_columnar,
+            handoff_active=handoff_active,
+            direct_out_dir=direct_out_dir,
+            num_threads=num_threads,
+        )
 
     if verbose:
         logger.info(

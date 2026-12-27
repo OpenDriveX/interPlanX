@@ -147,72 +147,26 @@ def _get_starting_segment_fast(
 
     agent_h = float(center.heading)
     best_seg = segments[0]
+    best_diff = math.inf
     best_pose_xyh: Optional[Tuple[float, float, float]] = None
     best_pose_obj: Optional[StateSE2] = None
-    if lane_cap_cache is not None:
-        bl0, cap_info0 = _get_lane_cap_info(best_seg, lane_cap_cache, exact_mode)
-        if cap_info0 is not None:
-            best_pose_xyh = cap_info0[1](cap_info0[0], cx, cy, cap_info0[3])
-            best_diff = (
-                abs(principal_value(best_pose_xyh[2] - agent_h))
-                if exact_mode
-                else abs(best_pose_xyh[2] - agent_h)
-            )
+    for seg in segments:
+        bls, cap_s = _get_lane_cap_info(seg, lane_cap_cache, exact_mode) if lane_cap_cache is not None else (seg.baseline_path, None)
+        if cap_s is not None:
+            px, py, ph = cap_s[1](cap_s[0], cx, cy, cap_s[3])
+            diff = abs(principal_value(ph - agent_h)) if exact_mode else abs(ph - agent_h)
+            if diff < best_diff:
+                best_diff, best_seg, best_pose_xyh, best_pose_obj = diff, seg, (px, py, ph), None
         else:
-            best_pose_obj = bl0.get_nearest_pose_from_position(center)
-            best_diff = (
-                abs(principal_value(best_pose_obj.heading - agent_h))
-                if exact_mode
-                else abs(best_pose_obj.heading - agent_h)
-            )
-        for seg in segments[1:]:
-            bls, cap_s = _get_lane_cap_info(seg, lane_cap_cache, exact_mode)
-            if cap_s is not None:
-                px, py, ph = cap_s[1](cap_s[0], cx, cy, cap_s[3])
-                diff = abs(principal_value(ph - agent_h)) if exact_mode else abs(ph - agent_h)
-                if diff < best_diff:
-                    best_diff = diff
-                    best_seg = seg
-                    best_pose_xyh = (px, py, ph)
-                    best_pose_obj = None
-            else:
-                pose = bls.get_nearest_pose_from_position(center)
-                diff = (
-                    abs(principal_value(pose.heading - agent_h))
-                    if exact_mode
-                    else abs(pose.heading - agent_h)
-                )
-                if diff < best_diff:
-                    best_diff = diff
-                    best_seg = seg
-                    best_pose_xyh = None
-                    best_pose_obj = pose
-        bl_b, cap_b = _get_lane_cap_info(best_seg, lane_cap_cache, exact_mode)
-        progress = float(cap_b[2](cap_b[0], cx, cy)) if cap_b is not None else bl_b.get_nearest_arc_length_from_position(center)
-        if best_pose_obj is None and best_pose_xyh is not None:
-            best_pose_obj = StateSE2(best_pose_xyh[0], best_pose_xyh[1], best_pose_xyh[2])
-        return best_seg, progress, best_pose_obj
-
-    best_pose = best_seg.baseline_path.get_nearest_pose_from_position(center)
-    best_diff = (
-        abs(principal_value(best_pose.heading - agent_h))
-        if exact_mode
-        else abs(best_pose.heading - agent_h)
-    )
-    for seg in segments[1:]:
-        pose = seg.baseline_path.get_nearest_pose_from_position(center)
-        diff = (
-            abs(principal_value(pose.heading - agent_h))
-            if exact_mode
-            else abs(pose.heading - agent_h)
-        )
-        if diff < best_diff:
-            best_diff = diff
-            best_seg = seg
-            best_pose = pose
-
-    progress = best_seg.baseline_path.get_nearest_arc_length_from_position(center)
-    return best_seg, progress, best_pose
+            pose = bls.get_nearest_pose_from_position(center)
+            diff = abs(principal_value(pose.heading - agent_h)) if exact_mode else abs(pose.heading - agent_h)
+            if diff < best_diff:
+                best_diff, best_seg, best_pose_xyh, best_pose_obj = diff, seg, None, pose
+    bl_b, cap_b = _get_lane_cap_info(best_seg, lane_cap_cache, exact_mode) if lane_cap_cache is not None else (best_seg.baseline_path, None)
+    progress = float(cap_b[2](cap_b[0], cx, cy)) if cap_b is not None else bl_b.get_nearest_arc_length_from_position(center)
+    if best_pose_obj is None and best_pose_xyh is not None:
+        best_pose_obj = StateSE2(best_pose_xyh[0], best_pose_xyh[1], best_pose_xyh[2])
+    return best_seg, progress, best_pose_obj
 
 
 def get_starting_segment(

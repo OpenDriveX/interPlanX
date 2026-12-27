@@ -40,30 +40,15 @@ struct InterpPath {
         pts.resize(raw_poses.size());
         progress = raw_prog;
         unwrapped_h.resize(raw_poses.size());
-        chunks.clear();
         aabb = AABB{};
         for (size_t i = 0; i < raw_poses.size(); ++i) {
             pts[i] = {raw_poses[i].x, raw_poses[i].y};
             aabb.expand(pts[i].x, pts[i].y);
-            if (i == 0) {
-                unwrapped_h[0] = raw_poses[0].heading;
-            } else {
-                double dh = raw_poses[i].heading - raw_poses[i - 1].heading;
-                while (dh > kPi) dh -= kTwoPi;
-                while (dh < -kPi) dh += kTwoPi;
-                unwrapped_h[i] = unwrapped_h[i - 1] + dh;
-            }
+            unwrapped_h[i] = (i == 0)
+                                 ? raw_poses[0].heading
+                                 : (unwrapped_h[i - 1] + principal_value(raw_poses[i].heading - raw_poses[i - 1].heading));
         }
-        if (pts.size() > 32) {
-            const uint32_t nseg = static_cast<uint32_t>(pts.size() - 1);
-            chunks.reserve((nseg + kChunkSz - 1) / kChunkSz);
-            for (uint32_t b = 0; b < nseg; b += kChunkSz) {
-                const uint32_t e = std::min<uint32_t>(b + kChunkSz, nseg);
-                Chunk ch{b, e, AABB{}};
-                for (uint32_t i = b; i <= e; ++i) ch.aabb.expand(pts[i].x, pts[i].y);
-                chunks.push_back(ch);
-            }
-        }
+        build_polyline_chunks(pts, chunks, kChunkSz);
     }
 
     // Exact match to nuplan.planning.simulation.observation.idm.utils.create_path_from_se2
@@ -83,10 +68,8 @@ struct InterpPath {
         std::vector<double> kept_prog;
         kept_poses.reserve(n);
         kept_prog.reserve(n);
-        // Match zip(states, progress_list, np.isclose(np.diff(progress_list), 0.0))
         for (size_t i = 0; i + 1 < n; ++i) {
-            const double diff = prog[i + 1] - prog[i];
-            if (std::abs(diff) > 1e-8) {
+            if (std::abs(prog[i + 1] - prog[i]) > 1e-8) {
                 kept_poses.push_back(states[i]);
                 kept_prog.push_back(prog[i]);
             }
@@ -113,66 +96,11 @@ struct InterpPath {
     }
 
     Pose2D interp_pose(double s) const noexcept {
-        const size_t n = pts.size();
-        if (n == 0) return {0.0, 0.0, 0.0};
-        if (n == 1 || s <= progress.front()) return {pts[0].x, pts[0].y, principal_value(unwrapped_h[0])};
-        if (s >= progress.back()) return {pts.back().x, pts.back().y, principal_value(unwrapped_h.back())};
-        auto it = std::upper_bound(progress.begin(), progress.end(), s);
-        size_t i = (it == progress.begin()) ? 0 : static_cast<size_t>((it - progress.begin()) - 1);
-        if (i + 1 >= n) i = n - 2;
-        const double seg = progress[i + 1] - progress[i];
-        const double t = (seg > 0.0) ? std::clamp((s - progress[i]) / seg, 0.0, 1.0) : 0.0;
-        const double x = pts[i].x + t * (pts[i + 1].x - pts[i].x);
-        const double y = pts[i].y + t * (pts[i + 1].y - pts[i].y);
-        const double h = unwrapped_h[i] + t * (unwrapped_h[i + 1] - unwrapped_h[i]);
-        return {x, y, principal_value(h)};
+        return interp_polyline_pose(pts, progress, unwrapped_h, s);
     }
 
     double project(double px, double py) const noexcept {
-        const size_t n = pts.size();
-        if (n < 2) return progress.empty() ? 0.0 : progress[0];
-        double best_d2 = std::numeric_limits<double>::infinity();
-        double best_s = progress[0];
-        size_t best_seg = n;
-        auto scan_range = [&](size_t b, size_t e) noexcept {
-            for (size_t i = b; i < e; ++i) {
-                const double ax = pts[i].x, ay = pts[i].y;
-                const double dx = pts[i + 1].x - ax;
-                const double dy = pts[i + 1].y - ay;
-                const double l2 = dx * dx + dy * dy;
-                double t = 0.0;
-                if (l2 > 0.0) {
-                    t = ((px - ax) * dx + (py - ay) * dy) / l2;
-                    if (t < 0.0) t = 0.0;
-                    else if (t > 1.0) t = 1.0;
-                }
-                const double ex = px - (ax + t * dx);
-                const double ey = py - (ay + t * dy);
-                const double d2 = ex * ex + ey * ey;
-                if (d2 < best_d2 || (d2 == best_d2 && i < best_seg)) {
-                    best_d2 = d2;
-                    best_s = progress[i] + t * (progress[i + 1] - progress[i]);
-                    best_seg = i;
-                }
-            }
-        };
-        if (chunks.empty()) {
-            scan_range(0, n - 1);
-            return best_s;
-        }
-        size_t seed_ci = 0;
-        double seed_d2 = chunks[0].aabb.min_dist_sq(px, py);
-        for (size_t ci = 1; ci < chunks.size(); ++ci) {
-            const double cd2 = chunks[ci].aabb.min_dist_sq(px, py);
-            if (cd2 < seed_d2) { seed_d2 = cd2; seed_ci = ci; }
-        }
-        scan_range(chunks[seed_ci].b, chunks[seed_ci].e);
-        for (size_t ci = 0; ci < chunks.size(); ++ci) {
-            if (ci == seed_ci) continue;
-            if (chunks[ci].aabb.min_dist_sq(px, py) > best_d2) continue;
-            scan_range(chunks[ci].b, chunks[ci].e);
-        }
-        return best_s;
+        return project_polyline_pts(pts, progress, chunks, px, py);
     }
 
     void trim_xy(double s0, double s1, std::vector<Vec2>& out) const {
@@ -1126,53 +1054,7 @@ struct NativeMobilPlanner {
         const bool cap_s = (lo == start_p);
         const bool cap_e = (hi == end_p);
         path.trim_xy(lo, hi, sub_pts);
-        if (cap_s && cap_e) return corridor_pts_intersects_poly(sub_pts, hw, true, poly);
-        // Handle asymmetric cap cleanly on the tiny sub_pts (typically 5-20 pts)
-        const size_t sn = sub_pts.size();
-        if (sn < 2) return false;
-        size_t last_valid_i = sn;
-        for (size_t k = sn - 1; k-- > 0;) {
-            if (std::hypot(sub_pts[k + 1].x - sub_pts[k].x, sub_pts[k + 1].y - sub_pts[k].y) > 1e-12) {
-                last_valid_i = k;
-                break;
-            }
-        }
-        const double pad = hw * 1.4142135623730951 + 1e-9;
-        const double tx0 = poly.aabb.x0 - pad, tx1 = poly.aabb.x1 + pad;
-        const double ty0 = poly.aabb.y0 - pad, ty1 = poly.aabb.y1 + pad;
-        bool has_prev = false;
-        double prev_ux = 0.0, prev_uy = 0.0;
-        for (size_t i = 0; i + 1 < sn; ++i) {
-            const double x0 = sub_pts[i].x, y0 = sub_pts[i].y;
-            const double x1 = sub_pts[i + 1].x, y1 = sub_pts[i + 1].y;
-            const double dx = x1 - x0, dy = y1 - y0;
-            const double sl = std::hypot(dx, dy);
-            if (sl <= 1e-12) continue;
-            const double il = 1.0 / sl;
-            const double ux = dx * il, uy = dy * il;
-            if (!((x0 < tx0 && x1 < tx0) || (x0 > tx1 && x1 > tx1) ||
-                  (y0 < ty0 && y1 < ty0) || (y0 > ty1 && y1 > ty1))) {
-                const double es = (cap_s && !has_prev) ? hw : 0.0;
-                const double ee = (cap_e && i == last_valid_i) ? hw : 0.0;
-                const double fl = sl + es + ee;
-                const double sh = 0.5 * (ee - es);
-                if (poly.intersects_obb(OBB::make_dir(0.5 * (x0 + x1) + sh * ux, 0.5 * (y0 + y1) + sh * uy, ux, uy, 2.0 * hw, fl))) {
-                    return true;
-                }
-                if (has_prev) {
-                    const double cr = prev_ux * uy - prev_uy * ux;
-                    const double dp = prev_ux * ux + prev_uy * uy;
-                    if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                        const JoinWedge w{x0, y0, prev_ux, prev_uy, ux, uy};
-                        if (poly.wedge_intersects(w, hw)) return true;
-                    }
-                }
-            }
-            prev_ux = ux;
-            prev_uy = uy;
-            has_prev = true;
-        }
-        return false;
+        return corridor_pts_intersects_poly(sub_pts, hw, cap_s, cap_e, poly);
     }
 
     LeadRes query_leading_object(
@@ -2573,41 +2455,30 @@ struct NativeSimSession::Impl {
         }
 
         // 5d. Validate trajectory & controller preconditions before stepping (exact Python parity)
-        const int64_t next_t_us = db.timestamps_us[iter + 1];
-        const double tspan = static_cast<double>(next_t_us - cur_ego.timestamp_us) * 1e-6;
-        if (planned_traj.size() < 2) {
-            res.error = "planned_traj must contain at least 2 samples";
+        auto fail = [&](const char* msg) {
+            res.error = msg;
             res.ok = false;
             running = false;
             return false;
-        }
+        };
+        const int64_t next_t_us = db.timestamps_us[iter + 1];
+        const double tspan = static_cast<double>(next_t_us - cur_ego.timestamp_us) * 1e-6;
+        if (planned_traj.size() < 2) return fail("planned_traj must contain at least 2 samples");
         for (size_t k = 1; k < planned_traj.size(); ++k) {
             if (planned_traj[k].t_us <= planned_traj[k - 1].t_us) {
-                res.error = "planned_traj timestamps must be strictly increasing";
-                res.ok = false;
-                running = false;
-                return false;
+                return fail("planned_traj timestamps must be strictly increasing");
             }
         }
         if (cur_ego.timestamp_us < planned_traj.front().t_us ||
             cur_ego.timestamp_us > planned_traj.back().t_us) {
-            res.error = "current ego timestamp out of planned_traj bounds";
-            res.ok = false;
-            running = false;
-            return false;
+            return fail("current ego timestamp out of planned_traj bounds");
         }
         if (!(cp.lqr_dt > 0.0) || !std::isfinite(cp.lqr_dt) || cp.lqr_dt > 9e12 ||
             static_cast<int64_t>(cp.lqr_dt * 1e6) <= 0) {
-            res.error = "lqr_dt must be positive and finite";
-            res.ok = false;
-            running = false;
-            return false;
+            return fail("lqr_dt must be positive and finite");
         }
         if (!(tspan > 0.0) || !std::isfinite(tspan)) {
-            res.error = "simulation step tspan must be positive and finite";
-            res.ok = false;
-            running = false;
-            return false;
+            return fail("simulation step tspan must be positive and finite");
         }
 
         // Ego controller step (LQR + KinematicBicycle)

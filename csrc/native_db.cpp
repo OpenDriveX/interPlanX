@@ -119,6 +119,66 @@ struct Blob16KeyHash {
     }
 };
 
+inline DbEgoPose read_ego_pose_row(SqliteStmt& st, int col0, int64_t ts) {
+    DbEgoPose ep{};
+    ep.timestamp_us = ts;
+    ep.x = st.col_f64(col0);
+    ep.y = st.col_f64(col0 + 1);
+    ep.heading = quat_to_yaw(st.col_f64(col0 + 2), st.col_f64(col0 + 3), st.col_f64(col0 + 4), st.col_f64(col0 + 5));
+    ep.vx = st.col_f64(col0 + 6);
+    ep.vy = st.col_f64(col0 + 7);
+    ep.ax = st.col_f64(col0 + 8);
+    ep.ay = st.col_f64(col0 + 9);
+    return ep;
+}
+
+inline bool read_box_row(
+    SqliteStmt& st,
+    int64_t ts,
+    std::unordered_map<std::string, int32_t>& tid_map,
+    int32_t& next_tid,
+    bool non_veh_only,
+    DbTrackedObj& obj) {
+    const std::string cat = st.col_str(0);
+    const ObjType otype = category_to_obj_type(cat);
+    if (non_veh_only && otype == ObjType::VEHICLE) return false;
+    int nb0 = 0, nb1 = 0;
+    const uint8_t* b0 = st.col_blob(1, nb0);
+    const uint8_t* b1 = st.col_blob(2, nb1);
+    if (!b0 || !b1 || nb0 <= 0 || nb1 <= 0) return false;
+    obj = DbTrackedObj{};
+    obj.category_name = cat;
+    obj.type = otype;
+    obj.token_hex = bytes_to_hex(b0, nb0);
+    obj.track_token_hex = bytes_to_hex(b1, nb1);
+    auto [it_tid, inserted] = tid_map.emplace(obj.track_token_hex, next_tid);
+    if (inserted) ++next_tid;
+    obj.track_id = it_tid->second;
+    obj.timestamp_us = ts;
+    obj.x = st.col_f64(3);
+    obj.y = st.col_f64(4);
+    obj.yaw = st.col_f64(5);
+    obj.width = st.col_f64(6);
+    obj.length = st.col_f64(7);
+    obj.height = st.col_f64(8);
+    obj.vx = st.col_f64(9);
+    obj.vy = st.col_f64(10);
+    return true;
+}
+
+template <typename TlTargets, typename EmitFn>
+void scan_tl_rows(SqliteStmt& st_tl, const TlTargets& tl_targets, EmitFn&& emit_hit) {
+    while (st_tl.step_row()) {
+        int nb = 0;
+        const uint8_t* tb = st_tl.col_blob(0, nb);
+        if (!tb || nb <= 0) continue;
+        auto it = tl_targets.find(make_blob16_key(tb, nb));
+        if (it == tl_targets.end()) continue;
+        DbTrafficLight tl{st_tl.col_i64(1), parse_tl_status(st_tl.col_str(2))};
+        for (const auto& [ri, fidx] : it->second) emit_hit(ri, fidx, tl);
+    }
+}
+
 inline Blob16Key make_blob16_key(const uint8_t* p, int n) noexcept {
     Blob16Key k{};
     if (n <= 0) return k;
@@ -245,17 +305,7 @@ void load_db_group(
                     out.lidar_tokens.push_back(bytes_to_hex(tb, nb));
                     const int64_t ts = st_timeline.col_i64(1);
                     out.timestamps_us.push_back(ts);
-                    DbEgoPose ep{};
-                    ep.timestamp_us = ts;
-                    ep.x = st_timeline.col_f64(2);
-                    ep.y = st_timeline.col_f64(3);
-                    ep.heading = quat_to_yaw(
-                        st_timeline.col_f64(4), st_timeline.col_f64(5), st_timeline.col_f64(6), st_timeline.col_f64(7));
-                    ep.vx = st_timeline.col_f64(8);
-                    ep.vy = st_timeline.col_f64(9);
-                    ep.ax = st_timeline.col_f64(10);
-                    ep.ay = st_timeline.col_f64(11);
-                    out.expert_ego.push_back(ep);
+                    out.expert_ego.push_back(read_ego_pose_row(st_timeline, 2, ts));
                 }
             }
             ++row_i;
@@ -270,28 +320,10 @@ void load_db_group(
         int32_t next_tid = 1;
         std::unordered_map<std::string, int32_t> tid_map;
         while (st_boxes.step_row()) {
-            int nb0 = 0, nb1 = 0;
-            const uint8_t* b0 = st_boxes.col_blob(1, nb0);
-            const uint8_t* b1 = st_boxes.col_blob(2, nb1);
-            if (!b0 || !b1 || nb0 <= 0 || nb1 <= 0) continue;
             DbTrackedObj obj{};
-            obj.category_name = st_boxes.col_str(0);
-            obj.type = category_to_obj_type(obj.category_name);
-            obj.token_hex = bytes_to_hex(b0, nb0);
-            obj.track_token_hex = bytes_to_hex(b1, nb1);
-            auto [it_tid, inserted] = tid_map.emplace(obj.track_token_hex, next_tid);
-            if (inserted) ++next_tid;
-            obj.track_id = it_tid->second;
-            obj.timestamp_us = out.timestamps_us[0];
-            obj.x = st_boxes.col_f64(3);
-            obj.y = st_boxes.col_f64(4);
-            obj.yaw = st_boxes.col_f64(5);
-            obj.width = st_boxes.col_f64(6);
-            obj.length = st_boxes.col_f64(7);
-            obj.height = st_boxes.col_f64(8);
-            obj.vx = st_boxes.col_f64(9);
-            obj.vy = st_boxes.col_f64(10);
-            out.frame0_objects.push_back(std::move(obj));
+            if (read_box_row(st_boxes, out.timestamps_us[0], tid_map, next_tid, false, obj)) {
+                out.frame0_objects.push_back(std::move(obj));
+            }
         }
 
         // 4a. Optional per-frame non-vehicle open-loop DB objects for unmodified scenarios
@@ -306,31 +338,10 @@ void load_db_group(
                 conn.api.bind_blob(st_boxes.stmt, 1, ftok.data(), static_cast<int>(ftok.size()), nullptr);
                 auto& dst_ol = out.frame_open_loop_objects[fidx];
                 while (st_boxes.step_row()) {
-                    const std::string cat = st_boxes.col_str(0);
-                    const ObjType otype = category_to_obj_type(cat);
-                    if (otype == ObjType::VEHICLE) continue;
-                    int nb0 = 0, nb1 = 0;
-                    const uint8_t* b0 = st_boxes.col_blob(1, nb0);
-                    const uint8_t* b1 = st_boxes.col_blob(2, nb1);
-                    if (!b0 || !b1 || nb0 <= 0 || nb1 <= 0) continue;
                     DbTrackedObj obj{};
-                    obj.category_name = cat;
-                    obj.type = otype;
-                    obj.token_hex = bytes_to_hex(b0, nb0);
-                    obj.track_token_hex = bytes_to_hex(b1, nb1);
-                    auto [it_tid, inserted] = tid_map.emplace(obj.track_token_hex, next_tid);
-                    if (inserted) ++next_tid;
-                    obj.track_id = it_tid->second;
-                    obj.timestamp_us = out.timestamps_us[fidx];
-                    obj.x = st_boxes.col_f64(3);
-                    obj.y = st_boxes.col_f64(4);
-                    obj.yaw = st_boxes.col_f64(5);
-                    obj.width = st_boxes.col_f64(6);
-                    obj.length = st_boxes.col_f64(7);
-                    obj.height = st_boxes.col_f64(8);
-                    obj.vx = st_boxes.col_f64(9);
-                    obj.vy = st_boxes.col_f64(10);
-                    dst_ol.push_back(std::move(obj));
+                    if (read_box_row(st_boxes, out.timestamps_us[fidx], tid_map, next_tid, true, obj)) {
+                        dst_ol.push_back(std::move(obj));
+                    }
                 }
             }
         }
@@ -358,17 +369,7 @@ void load_db_group(
                 size_t si = 0;
                 while (st_past_ego.step_row() && si < sample_indices.size()) {
                     if (row_i == sample_indices[si]) {
-                        DbEgoPose ep{};
-                        ep.timestamp_us = st_past_ego.col_i64(0);
-                        ep.x = st_past_ego.col_f64(1);
-                        ep.y = st_past_ego.col_f64(2);
-                        ep.heading = quat_to_yaw(
-                            st_past_ego.col_f64(3), st_past_ego.col_f64(4), st_past_ego.col_f64(5), st_past_ego.col_f64(6));
-                        ep.vx = st_past_ego.col_f64(7);
-                        ep.vy = st_past_ego.col_f64(8);
-                        ep.ax = st_past_ego.col_f64(9);
-                        ep.ay = st_past_ego.col_f64(10);
-                        desc_poses.push_back(ep);
+                        desc_poses.push_back(read_ego_pose_row(st_past_ego, 1, st_past_ego.col_i64(0)));
                         ++si;
                     }
                     ++row_i;
@@ -394,19 +395,9 @@ void load_db_group(
         const int n_shards = (span > 40000 && max_shards > 1) ? std::min(4, max_shards) : 1;
         if (n_shards <= 1) {
             SqliteStmt st_tl(conn, "SELECT lidar_pc_token, lane_connector_id, status FROM traffic_light_status");
-            while (st_tl.step_row()) {
-                int nb = 0;
-                const uint8_t* tb = st_tl.col_blob(0, nb);
-                if (!tb || nb <= 0) continue;
-                auto it = tl_targets.find(make_blob16_key(tb, nb));
-                if (it == tl_targets.end()) continue;
-                DbTrafficLight tl{};
-                tl.lane_connector_fid = st_tl.col_i64(1);
-                tl.status = parse_tl_status(st_tl.col_str(2));
-                for (const auto& [ri, fidx] : it->second) {
-                    results[ri].traffic_lights[fidx].push_back(tl);
-                }
-            }
+            scan_tl_rows(st_tl, tl_targets, [&](size_t ri, size_t fidx, const DbTrafficLight& tl) {
+                results[ri].traffic_lights[fidx].push_back(tl);
+            });
         } else {
             struct TlHit {
                 size_t ri;
@@ -430,19 +421,9 @@ void load_db_group(
                     sconn.api.bind_int64(st_tl.stmt, 2, hi);
                     auto& out_hits = shard_hits[static_cast<size_t>(s)];
                     out_hits.reserve(2048);
-                    while (st_tl.step_row()) {
-                        int nb = 0;
-                        const uint8_t* tb = st_tl.col_blob(0, nb);
-                        if (!tb || nb <= 0) continue;
-                        auto it = tl_targets.find(make_blob16_key(tb, nb));
-                        if (it == tl_targets.end()) continue;
-                        DbTrafficLight tl{};
-                        tl.lane_connector_fid = st_tl.col_i64(1);
-                        tl.status = parse_tl_status(st_tl.col_str(2));
-                        for (const auto& [ri, fidx] : it->second) {
-                            out_hits.push_back({ri, fidx, tl});
-                        }
-                    }
+                    scan_tl_rows(st_tl, tl_targets, [&](size_t ri, size_t fidx, const DbTrafficLight& tl) {
+                        out_hits.push_back({ri, fidx, tl});
+                    });
                 });
             }
             for (auto& th : sths) th.join();

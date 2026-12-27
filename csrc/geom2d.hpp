@@ -105,28 +105,8 @@ struct OBB {
     AABB aabb{};
 
     static OBB make(double cx, double cy, double heading, double width, double length) noexcept {
-        OBB b;
-        b.cx = cx;
-        b.cy = cy;
+        OBB b = make_dir(cx, cy, std::cos(heading), std::sin(heading), width, length);
         b.heading = heading;
-        b.width = width;
-        b.length = length;
-        b.cos_h = std::cos(heading);
-        b.sin_h = std::sin(heading);
-        b.hl = 0.5 * length;
-        b.hw = 0.5 * width;
-        const double ux = b.cos_h * b.hl;
-        const double uy = b.sin_h * b.hl;
-        const double vx = -b.sin_h * b.hw;
-        const double vy = b.cos_h * b.hw;
-        // Exact nuPlan OrientedBox corner order: FL, RL, RR, FR
-        b.corners[0] = {cx + ux + vx, cy + uy + vy};  // FL
-        b.corners[1] = {cx - ux + vx, cy - uy + vy};  // RL
-        b.corners[2] = {cx - ux - vx, cy - uy - vy};  // RR
-        b.corners[3] = {cx + ux - vx, cy + uy - vy};  // FR
-        const double ex = std::abs(b.cos_h) * std::abs(b.hl) + std::abs(b.sin_h) * std::abs(b.hw);
-        const double ey = std::abs(b.sin_h) * std::abs(b.hl) + std::abs(b.cos_h) * std::abs(b.hw);
-        b.aabb = {cx - ex, cy - ey, cx + ex, cy + ey};
         return b;
     }
 
@@ -146,10 +126,11 @@ struct OBB {
         const double uy = b.sin_h * b.hl;
         const double vx = -b.sin_h * b.hw;
         const double vy = b.cos_h * b.hw;
-        b.corners[0] = {cx + ux + vx, cy + uy + vy};
-        b.corners[1] = {cx - ux + vx, cy - uy + vy};
-        b.corners[2] = {cx - ux - vx, cy - uy - vy};
-        b.corners[3] = {cx + ux - vx, cy + uy - vy};
+        // Exact nuPlan OrientedBox corner order: FL, RL, RR, FR
+        b.corners[0] = {cx + ux + vx, cy + uy + vy};  // FL
+        b.corners[1] = {cx - ux + vx, cy - uy + vy};  // RL
+        b.corners[2] = {cx - ux - vx, cy - uy - vy};  // RR
+        b.corners[3] = {cx + ux - vx, cy + uy - vy};  // FR
         const double ex = std::abs(b.cos_h) * std::abs(b.hl) + std::abs(b.sin_h) * std::abs(b.hw);
         const double ey = std::abs(b.sin_h) * std::abs(b.hl) + std::abs(b.cos_h) * std::abs(b.hw);
         b.aabb = {cx - ex, cy - ey, cx + ex, cy + ey};
@@ -342,76 +323,83 @@ struct Polygon2D {
         }
     }
 
-    static bool point_in_ring(const std::vector<Vec2>& ring, double px, double py) noexcept {
+    static inline bool edge_winding_step(
+        double xi, double yi, double xj, double yj, double px, double py, bool on_bdry_ret, bool& inside, bool& hit_bdry) noexcept {
+        const double minx = (xi < xj) ? xi : xj, maxx = (xi > xj) ? xi : xj;
+        const double miny = (yi < yj) ? yi : yj, maxy = (yi > yj) ? yi : yj;
+        if (px >= minx - 1e-11 && px <= maxx + 1e-11 && py >= miny - 1e-11 && py <= maxy + 1e-11) {
+            if (point_seg_dist_sq(px, py, xi, yi, xj, yj) <= 1e-24) {
+                hit_bdry = on_bdry_ret;
+                return true;
+            }
+        }
+        if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) inside = !inside;
+        return false;
+    }
+
+    template <bool OnBoundaryVal>
+    static bool point_in_ring_impl(const std::vector<Vec2>& ring, double px, double py) noexcept {
         const size_t n = ring.size();
         if (n < 3) return false;
-        bool inside = false;
+        bool inside = false, hit_bdry = false;
         for (size_t i = 0, j = n - 1; i < n; j = i++) {
-            const double xi = ring[i].x, yi = ring[i].y;
-            const double xj = ring[j].x, yj = ring[j].y;
-            // Fast AABB guard before expensive point_seg_dist_sq boundary check
-            const double minx = (xi < xj) ? xi : xj;
-            const double maxx = (xi > xj) ? xi : xj;
-            const double miny = (yi < yj) ? yi : yj;
-            const double maxy = (yi > yj) ? yi : yj;
-            if (px >= minx - 1e-11 && px <= maxx + 1e-11 && py >= miny - 1e-11 && py <= maxy + 1e-11) {
-                if (point_seg_dist_sq(px, py, xi, yi, xj, yj) <= 1e-24) return true;
+            if (edge_winding_step(ring[i].x, ring[i].y, ring[j].x, ring[j].y, px, py, OnBoundaryVal, inside, hit_bdry)) {
+                return hit_bdry;
             }
-            const bool intersect = ((yi > py) != (yj > py)) &&
-                                   (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
-            if (intersect) inside = !inside;
         }
         return inside;
+    }
+
+    static bool point_in_ring(const std::vector<Vec2>& ring, double px, double py) noexcept {
+        return point_in_ring_impl<true>(ring, px, py);
+    }
+
+    static bool point_strictly_in_ring(const std::vector<Vec2>& ring, double px, double py) noexcept {
+        return point_in_ring_impl<false>(ring, px, py);
     }
 
     bool point_in_exterior(double px, double py) const noexcept {
         if (ext_chunks.empty()) return point_in_ring(exterior, px, py);
         const size_t n = exterior.size();
-        bool inside = false;
+        bool inside = false, hit_bdry = false;
         for (const auto& ch : ext_chunks) {
-            const double x_scale = std::max(std::abs(ch.aabb.x0), std::abs(ch.aabb.x1));
-            const double y_scale = std::max(std::abs(ch.aabb.y0), std::abs(ch.aabb.y1));
-            const double x_tol = std::max(1e-11, 1e-11 * x_scale);
-            const double y_tol = std::max(1e-11, 1e-11 * y_scale);
+            const double x_tol = std::max(1e-11, 1e-11 * std::max(std::abs(ch.aabb.x0), std::abs(ch.aabb.x1)));
+            const double y_tol = std::max(1e-11, 1e-11 * std::max(std::abs(ch.aabb.y0), std::abs(ch.aabb.y1)));
             if (py < ch.aabb.y0 - y_tol || py > ch.aabb.y1 + y_tol || ch.aabb.x1 + x_tol < px) continue;
             for (uint32_t i = ch.b; i < ch.e; ++i) {
                 const uint32_t j = (i == 0) ? static_cast<uint32_t>(n - 1) : (i - 1);
-                const double xi = exterior[i].x, yi = exterior[i].y;
-                const double xj = exterior[j].x, yj = exterior[j].y;
-                const double minx = (xi < xj) ? xi : xj;
-                const double maxx = (xi > xj) ? xi : xj;
-                const double miny = (yi < yj) ? yi : yj;
-                const double maxy = (yi > yj) ? yi : yj;
-                if (px >= minx - 1e-11 && px <= maxx + 1e-11 && py >= miny - 1e-11 && py <= maxy + 1e-11) {
-                    if (point_seg_dist_sq(px, py, xi, yi, xj, yj) <= 1e-24) return true;
+                if (edge_winding_step(exterior[i].x, exterior[i].y, exterior[j].x, exterior[j].y, px, py, true, inside, hit_bdry)) {
+                    return hit_bdry;
                 }
-                const bool intersect = ((yi > py) != (yj > py)) &&
-                                       (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
-                if (intersect) inside = !inside;
             }
         }
         return inside;
     }
 
-    static bool point_strictly_in_ring(const std::vector<Vec2>& ring, double px, double py) noexcept {
-        const size_t n = ring.size();
-        if (n < 3) return false;
-        bool inside = false;
-        for (size_t i = 0, j = n - 1; i < n; j = i++) {
-            const double xi = ring[i].x, yi = ring[i].y;
-            const double xj = ring[j].x, yj = ring[j].y;
-            const double minx = (xi < xj) ? xi : xj;
-            const double maxx = (xi > xj) ? xi : xj;
-            const double miny = (yi < yj) ? yi : yj;
-            const double maxy = (yi > yj) ? yi : yj;
-            if (px >= minx - 1e-11 && px <= maxx + 1e-11 && py >= miny - 1e-11 && py <= maxy + 1e-11) {
-                if (point_seg_dist_sq(px, py, xi, yi, xj, yj) <= 1e-24) return false;
+    template <typename ChunkKeep, typename EdgeFn>
+    bool scan_edges_until(ChunkKeep&& chunk_keep, EdgeFn&& edge_fn) const noexcept {
+        const size_t en = exterior.size();
+        if (!ext_chunks.empty()) {
+            for (const auto& ch : ext_chunks) {
+                if (!chunk_keep(ch.aabb)) continue;
+                for (uint32_t i = ch.b; i < ch.e; ++i) {
+                    const uint32_t j = (i == 0) ? static_cast<uint32_t>(en - 1) : (i - 1);
+                    if (edge_fn(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y)) return true;
+                }
             }
-            const bool intersect = ((yi > py) != (yj > py)) &&
-                                   (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
-            if (intersect) inside = !inside;
+        } else {
+            for (size_t i = 0, j = en - 1; i < en; j = i++) {
+                if (edge_fn(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y)) return true;
+            }
         }
-        return inside;
+        for (const auto& h : holes) {
+            const size_t hn = h.size();
+            if (hn < 2) continue;
+            for (size_t i = 0, j = hn - 1; i < hn; j = i++) {
+                if (edge_fn(h[j].x, h[j].y, h[i].x, h[i].y)) return true;
+            }
+        }
+        return false;
     }
 
     bool contains(double px, double py) const noexcept {
@@ -428,31 +416,13 @@ struct Polygon2D {
     double distance_to_point_bounded(double px, double py, double best_sq) const noexcept {
         if (aabb.min_dist_sq(px, py) >= best_sq) return std::sqrt(best_sq);
         if (contains(px, py)) return 0.0;
-        if (!ext_chunks.empty()) {
-            const size_t n = exterior.size();
-            for (const auto& ch : ext_chunks) {
-                if (ch.aabb.min_dist_sq(px, py) >= best_sq) continue;
-                for (uint32_t i = ch.b; i < ch.e; ++i) {
-                    const uint32_t j = (i == 0) ? static_cast<uint32_t>(n - 1) : (i - 1);
-                    const double d2 = point_seg_dist_sq(px, py, exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y);
-                    if (d2 < best_sq) best_sq = d2;
-                }
-            }
-        } else {
-            const size_t n = exterior.size();
-            for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                const double d2 = point_seg_dist_sq(px, py, exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y);
+        scan_edges_until(
+            [&](const AABB& ca) noexcept { return ca.min_dist_sq(px, py) < best_sq; },
+            [&](double ax, double ay, double bx, double by) noexcept {
+                const double d2 = point_seg_dist_sq(px, py, ax, ay, bx, by);
                 if (d2 < best_sq) best_sq = d2;
-            }
-        }
-        for (const auto& h : holes) {
-            const size_t n = h.size();
-            if (n < 2) continue;
-            for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                const double d2 = point_seg_dist_sq(px, py, h[j].x, h[j].y, h[i].x, h[i].y);
-                if (d2 < best_sq) best_sq = d2;
-            }
-        }
+                return false;
+            });
         return std::sqrt(best_sq);
     }
 
@@ -464,67 +434,24 @@ struct Polygon2D {
         if (px + r < aabb.x0 || px - r > aabb.x1 || py + r < aabb.y0 || py - r > aabb.y1) return false;
         if (contains(px, py)) return true;
         const double r2 = r * r;
-        if (!ext_chunks.empty()) {
-            const size_t n = exterior.size();
-            for (const auto& ch : ext_chunks) {
-                if (ch.aabb.min_dist_sq(px, py) > r2) continue;
-                for (uint32_t i = ch.b; i < ch.e; ++i) {
-                    const uint32_t j = (i == 0) ? static_cast<uint32_t>(n - 1) : (i - 1);
-                    if (point_seg_dist_sq(px, py, exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y) <= r2) {
-                        return true;
-                    }
-                }
-            }
-        } else {
-            const size_t n = exterior.size();
-            for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                if (point_seg_dist_sq(px, py, exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y) <= r2) {
-                    return true;
-                }
-            }
-        }
-        for (const auto& h : holes) {
-            const size_t n = h.size();
-            if (n < 2) continue;
-            for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                if (point_seg_dist_sq(px, py, h[j].x, h[j].y, h[i].x, h[i].y) <= r2) return true;
-            }
-        }
-        return false;
+        return scan_edges_until(
+            [&](const AABB& ca) noexcept { return ca.min_dist_sq(px, py) <= r2; },
+            [&](double ax, double ay, double bx, double by) noexcept {
+                return point_seg_dist_sq(px, py, ax, ay, bx, by) <= r2;
+            });
     }
 
     bool wedge_intersects(const JoinWedge& w, double r) const noexcept {
         if (w.cx + r < aabb.x0 || w.cx - r > aabb.x1 || w.cy + r < aabb.y0 || w.cy - r > aabb.y1) return false;
         if (contains(w.cx, w.cy)) return true;
         const double r2 = r * r;
-        const size_t en = exterior.size();
-        auto check_seg = [&](double ax, double ay, double bx, double by) noexcept -> bool {
-            const Vec2 q = closest_point_on_seg(w.cx, w.cy, ax, ay, bx, by);
-            const double vx = q.x - w.cx;
-            const double vy = q.y - w.cy;
-            return (vx * vx + vy * vy <= r2) && wedge_contains_dir(w, vx, vy);
-        };
-        if (!ext_chunks.empty()) {
-            for (const auto& ch : ext_chunks) {
-                if (ch.aabb.min_dist_sq(w.cx, w.cy) > r2) continue;
-                for (uint32_t i = ch.b; i < ch.e; ++i) {
-                    const uint32_t j = (i == 0) ? static_cast<uint32_t>(en - 1) : (i - 1);
-                    if (check_seg(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y)) return true;
-                }
-            }
-        } else {
-            for (size_t i = 0, j = en - 1; i < en; j = i++) {
-                if (check_seg(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y)) return true;
-            }
-        }
-        for (const auto& h : holes) {
-            const size_t hn = h.size();
-            if (hn < 2) continue;
-            for (size_t i = 0, j = hn - 1; i < hn; j = i++) {
-                if (check_seg(h[j].x, h[j].y, h[i].x, h[i].y)) return true;
-            }
-        }
-        return false;
+        return scan_edges_until(
+            [&](const AABB& ca) noexcept { return ca.min_dist_sq(w.cx, w.cy) <= r2; },
+            [&](double ax, double ay, double bx, double by) noexcept {
+                const Vec2 q = closest_point_on_seg(w.cx, w.cy, ax, ay, bx, by);
+                const double vx = q.x - w.cx, vy = q.y - w.cy;
+                return (vx * vx + vy * vy <= r2) && wedge_contains_dir(w, vx, vy);
+            });
     }
 
     double wedge_distance_bounded(const JoinWedge& w, double r, double best_d) const noexcept {
@@ -532,39 +459,20 @@ struct Polygon2D {
         if (aabb.min_dist_sq(w.cx, w.cy) >= lim * lim) return best_d;
         if (contains(w.cx, w.cy)) return 0.0;
         double best = best_d;
-        const size_t en = exterior.size();
-        auto check_seg = [&](double ax, double ay, double bx, double by) noexcept {
-            const Vec2 q = closest_point_on_seg(w.cx, w.cy, ax, ay, bx, by);
-            const double vx = q.x - w.cx;
-            const double vy = q.y - w.cy;
-            if (!wedge_contains_dir(w, vx, vy)) return;
-            const double d = std::max(0.0, std::hypot(vx, vy) - r);
-            if (d < best) best = d;
-        };
-        if (!ext_chunks.empty()) {
-            for (const auto& ch : ext_chunks) {
+        scan_edges_until(
+            [&](const AABB& ca) noexcept {
                 const double cl = best + r;
-                if (ch.aabb.min_dist_sq(w.cx, w.cy) >= cl * cl) continue;
-                for (uint32_t i = ch.b; i < ch.e; ++i) {
-                    const uint32_t j = (i == 0) ? static_cast<uint32_t>(en - 1) : (i - 1);
-                    check_seg(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y);
-                    if (best == 0.0) return 0.0;
+                return ca.min_dist_sq(w.cx, w.cy) < cl * cl;
+            },
+            [&](double ax, double ay, double bx, double by) noexcept {
+                const Vec2 q = closest_point_on_seg(w.cx, w.cy, ax, ay, bx, by);
+                const double vx = q.x - w.cx, vy = q.y - w.cy;
+                if (wedge_contains_dir(w, vx, vy)) {
+                    const double d = std::max(0.0, std::hypot(vx, vy) - r);
+                    if (d < best) best = d;
                 }
-            }
-        } else {
-            for (size_t i = 0, j = en - 1; i < en; j = i++) {
-                check_seg(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y);
-                if (best == 0.0) return 0.0;
-            }
-        }
-        for (const auto& h : holes) {
-            const size_t hn = h.size();
-            if (hn < 2) continue;
-            for (size_t i = 0, j = hn - 1; i < hn; j = i++) {
-                check_seg(h[j].x, h[j].y, h[i].x, h[i].y);
-                if (best == 0.0) return 0.0;
-            }
-        }
+                return best == 0.0;
+            });
         return best;
     }
 
@@ -574,28 +482,11 @@ struct Polygon2D {
             if (contains(b.corners[i].x, b.corners[i].y)) return true;
         }
         if (!exterior.empty() && point_in_obb(b, exterior[0].x, exterior[0].y)) return true;
-        if (!ext_chunks.empty()) {
-            const size_t n = exterior.size();
-            for (const auto& ch : ext_chunks) {
-                if (!ch.aabb.overlaps(b.aabb)) continue;
-                for (uint32_t i = ch.b; i < ch.e; ++i) {
-                    const uint32_t j = (i == 0) ? static_cast<uint32_t>(n - 1) : (i - 1);
-                    if (seg_intersects_obb(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y, b)) return true;
-                }
-            }
-        } else {
-            const size_t n = exterior.size();
-            for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                if (seg_intersects_obb(exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y, b)) return true;
-            }
-        }
-        for (const auto& h : holes) {
-            const size_t hn = h.size();
-            for (size_t i = 0, j = hn - 1; i < hn; j = i++) {
-                if (seg_intersects_obb(h[j].x, h[j].y, h[i].x, h[i].y, b)) return true;
-            }
-        }
-        return false;
+        return scan_edges_until(
+            [&](const AABB& ca) noexcept { return ca.overlaps(b.aabb); },
+            [&](double ax, double ay, double bx, double by) noexcept {
+                return seg_intersects_obb(ax, ay, bx, by, b);
+            });
     }
 
     double distance_to_obb_bounded(const OBB& b, double best_sq) const noexcept {
@@ -604,28 +495,22 @@ struct Polygon2D {
         if (intersects_obb(b)) return 0.0;
         for (int i = 0; i < 4; ++i) {
             const double d = distance_to_point_bounded(b.corners[i].x, b.corners[i].y, best_sq);
-            const double d2 = d * d;
-            if (d2 < best_sq) best_sq = d2;
+            if (d * d < best_sq) best_sq = d * d;
         }
+        auto upd = [&](double vx, double vy) noexcept {
+            const double d2 = point_obb_dist_sq(b, vx, vy);
+            if (d2 < best_sq) best_sq = d2;
+        };
         if (!ext_chunks.empty()) {
             for (const auto& ch : ext_chunks) {
                 if (ch.aabb.min_dist_sq(b.aabb) >= best_sq) continue;
-                for (uint32_t i = ch.b; i < ch.e; ++i) {
-                    const double d2 = point_obb_dist_sq(b, exterior[i].x, exterior[i].y);
-                    if (d2 < best_sq) best_sq = d2;
-                }
+                for (uint32_t i = ch.b; i < ch.e; ++i) upd(exterior[i].x, exterior[i].y);
             }
         } else {
-            for (const auto& p : exterior) {
-                const double d2 = point_obb_dist_sq(b, p.x, p.y);
-                if (d2 < best_sq) best_sq = d2;
-            }
+            for (const auto& p : exterior) upd(p.x, p.y);
         }
         for (const auto& h : holes) {
-            for (const auto& p : h) {
-                const double d2 = point_obb_dist_sq(b, p.x, p.y);
-                if (d2 < best_sq) best_sq = d2;
-            }
+            for (const auto& p : h) upd(p.x, p.y);
         }
         return std::sqrt(best_sq);
     }
@@ -642,28 +527,99 @@ struct Polygon2D {
         for (const auto& p : pts) {
             if (contains(p.x, p.y)) return true;
         }
-        const size_t en = exterior.size();
-        for (size_t k = 0; k + 1 < pts.size(); ++k) {
-            for (size_t i = 0, j = en - 1; i < en; j = i++) {
-                if (seg_intersects_seg(pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y,
-                                       exterior[j].x, exterior[j].y, exterior[i].x, exterior[i].y)) {
-                    return true;
-                }
-            }
-            for (const auto& h : holes) {
-                const size_t hn = h.size();
-                if (hn < 2) continue;
-                for (size_t i = 0, j = hn - 1; i < hn; j = i++) {
-                    if (seg_intersects_seg(pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y,
-                                           h[j].x, h[j].y, h[i].x, h[i].y)) {
+        return scan_edges_until(
+            [&](const AABB& ca) noexcept { return ca.overlaps(pa); },
+            [&](double ax, double ay, double bx, double by) noexcept {
+                for (size_t k = 0; k + 1 < pts.size(); ++k) {
+                    if (seg_intersects_seg(pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y, ax, ay, bx, by)) {
                         return true;
                     }
                 }
-            }
-        }
-        return false;
+                return false;
+            });
     }
 };
+
+inline size_t interp_seg_idx(const std::vector<double>& prog, double s, double& t_out) noexcept {
+    const size_t n = prog.size();
+    auto it = std::upper_bound(prog.begin(), prog.end(), s);
+    size_t i = (it == prog.begin()) ? 0 : static_cast<size_t>((it - prog.begin()) - 1);
+    if (i + 1 >= n) i = n - 2;
+    const double seg = prog[i + 1] - prog[i];
+    t_out = (seg > 0.0) ? std::clamp((s - prog[i]) / seg, 0.0, 1.0) : 0.0;
+    return i;
+}
+
+template <typename ChunkVec>
+inline void build_polyline_chunks(const std::vector<Vec2>& pts, ChunkVec& chunks, uint32_t chunk_sz = 16) {
+    chunks.clear();
+    const size_t n = pts.size();
+    if (n <= 32) return;
+    const uint32_t nseg = static_cast<uint32_t>(n - 1);
+    chunks.reserve((nseg + chunk_sz - 1) / chunk_sz);
+    for (uint32_t b = 0; b < nseg; b += chunk_sz) {
+        const uint32_t e = std::min<uint32_t>(b + chunk_sz, nseg);
+        typename ChunkVec::value_type ch{b, e, AABB{}};
+        for (uint32_t i = b; i <= e; ++i) ch.aabb.expand(pts[i].x, pts[i].y);
+        chunks.push_back(ch);
+    }
+}
+
+template <typename ChunkVec>
+inline double project_polyline_pts(
+    const std::vector<Vec2>& pts, const std::vector<double>& prog, const ChunkVec& chunks,
+    double px, double py) noexcept {
+    const size_t n = pts.size();
+    if (n < 2) return prog.empty() ? 0.0 : prog[0];
+    double best_d2 = std::numeric_limits<double>::infinity();
+    double best_s = prog[0];
+    size_t best_seg = n;
+    auto scan_range = [&](size_t b, size_t e) noexcept {
+        for (size_t i = b; i < e; ++i) {
+            const double ax = pts[i].x, ay = pts[i].y;
+            const double dx = pts[i + 1].x - ax, dy = pts[i + 1].y - ay;
+            const double l2 = dx * dx + dy * dy;
+            double t = (l2 > 0.0) ? std::clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0, 1.0) : 0.0;
+            const double ex = px - (ax + t * dx), ey = py - (ay + t * dy);
+            const double d2 = ex * ex + ey * ey;
+            if (d2 < best_d2 || (d2 == best_d2 && i < best_seg)) {
+                best_d2 = d2;
+                best_s = prog[i] + t * (prog[i + 1] - prog[i]);
+                best_seg = i;
+            }
+        }
+    };
+    if (chunks.empty()) { scan_range(0, n - 1); return best_s; }
+    size_t seed_ci = 0;
+    double seed_d2 = chunks[0].aabb.min_dist_sq(px, py);
+    for (size_t ci = 1; ci < chunks.size(); ++ci) {
+        const double cd2 = chunks[ci].aabb.min_dist_sq(px, py);
+        if (cd2 < seed_d2) { seed_d2 = cd2; seed_ci = ci; }
+    }
+    scan_range(chunks[seed_ci].b, chunks[seed_ci].e);
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        if (ci != seed_ci && chunks[ci].aabb.min_dist_sq(px, py) <= best_d2) {
+            scan_range(chunks[ci].b, chunks[ci].e);
+        }
+    }
+    return best_s;
+}
+
+inline Pose2D interp_polyline_pose(
+    const std::vector<Vec2>& pts, const std::vector<double>& prog,
+    const std::vector<double>& unwrapped_h, double s) noexcept {
+    const size_t n = pts.size();
+    if (n == 0) return {0.0, 0.0, 0.0};
+    if (n == 1 || s <= prog.front()) return {pts[0].x, pts[0].y, principal_value(unwrapped_h[0])};
+    if (s >= prog.back()) return {pts.back().x, pts.back().y, principal_value(unwrapped_h.back())};
+    double t = 0.0;
+    const size_t i = interp_seg_idx(prog, s, t);
+    return {
+        pts[i].x + t * (pts[i + 1].x - pts[i].x),
+        pts[i].y + t * (pts[i + 1].y - pts[i].y),
+        principal_value(unwrapped_h[i] + t * (unwrapped_h[i + 1] - unwrapped_h[i])),
+    };
+}
 
 struct Polyline2D {
     static constexpr uint32_t kChunkSz = 16;
@@ -697,89 +653,29 @@ struct Polyline2D {
         aabb.expand(pts[0].x, pts[0].y);
         for (size_t i = 1; i < n; ++i) {
             aabb.expand(pts[i].x, pts[i].y);
-            const double dx = pts[i].x - pts[i - 1].x;
-            const double dy = pts[i].y - pts[i - 1].y;
-            cum_s[i] = cum_s[i - 1] + std::hypot(dx, dy);
+            cum_s[i] = cum_s[i - 1] + std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
         }
         total_length = cum_s.back();
-        if (n > 32) {
-            const uint32_t nseg = static_cast<uint32_t>(n - 1);
-            chunks.reserve((nseg + kChunkSz - 1) / kChunkSz);
-            for (uint32_t b = 0; b < nseg; b += kChunkSz) {
-                const uint32_t e = std::min<uint32_t>(b + kChunkSz, nseg);
-                Chunk ch{b, e, AABB{}};
-                for (uint32_t i = b; i <= e; ++i) ch.aabb.expand(pts[i].x, pts[i].y);
-                chunks.push_back(ch);
-            }
-        }
+        build_polyline_chunks(pts, chunks, kChunkSz);
         if (n == 1) {
             headings[0] = 0.0;
             unwrapped_h[0] = 0.0;
             curvature_at_0 = 0.0;
             return;
         }
-        // Match nuPlan extract_discrete_polyline heading convention:
-        // For i < n-1: atan2(pts[i+1].y - pts[i].y, pts[i+1].x - pts[i].x); for last: same as n-2.
         for (size_t i = 0; i + 1 < n; ++i) {
             headings[i] = std::atan2(pts[i + 1].y - pts[i].y, pts[i + 1].x - pts[i].x);
         }
         headings[n - 1] = headings[n - 2];
         unwrapped_h[0] = headings[0];
         for (size_t i = 1; i < n; ++i) {
-            double dh = headings[i] - headings[i - 1];
-            while (dh > kPi) dh -= kTwoPi;
-            while (dh < -kPi) dh += kTwoPi;
-            unwrapped_h[i] = unwrapped_h[i - 1] + dh;
+            unwrapped_h[i] = unwrapped_h[i - 1] + principal_value(headings[i] - headings[i - 1]);
         }
-        // Match nuPlan estimate_curvature_along_path at arc_length=0 (distance_for_curvature_estimation = 2.0m)
         curvature_at_0 = compute_curvature_at(0.0, 2.0);
     }
 
     double project(double px, double py) const noexcept {
-        const size_t n = pts.size();
-        if (n < 2) return 0.0;
-        double best_d2 = std::numeric_limits<double>::infinity();
-        double best_s = 0.0;
-        size_t best_seg = n;
-        auto scan_range = [&](size_t b, size_t e) noexcept {
-            for (size_t i = b; i < e; ++i) {
-                const double ax = pts[i].x, ay = pts[i].y;
-                const double dx = pts[i + 1].x - ax;
-                const double dy = pts[i + 1].y - ay;
-                const double l2 = dx * dx + dy * dy;
-                double t = 0.0;
-                if (l2 > 0.0) {
-                    t = ((px - ax) * dx + (py - ay) * dy) / l2;
-                    if (t < 0.0) t = 0.0;
-                    else if (t > 1.0) t = 1.0;
-                }
-                const double ex = px - (ax + t * dx);
-                const double ey = py - (ay + t * dy);
-                const double d2 = ex * ex + ey * ey;
-                if (d2 < best_d2 || (d2 == best_d2 && i < best_seg)) {
-                    best_d2 = d2;
-                    best_s = cum_s[i] + t * (cum_s[i + 1] - cum_s[i]);
-                    best_seg = i;
-                }
-            }
-        };
-        if (chunks.empty()) {
-            scan_range(0, n - 1);
-            return best_s;
-        }
-        size_t seed_ci = 0;
-        double seed_d2 = chunks[0].aabb.min_dist_sq(px, py);
-        for (size_t ci = 1; ci < chunks.size(); ++ci) {
-            const double cd2 = chunks[ci].aabb.min_dist_sq(px, py);
-            if (cd2 < seed_d2) { seed_d2 = cd2; seed_ci = ci; }
-        }
-        scan_range(chunks[seed_ci].b, chunks[seed_ci].e);
-        for (size_t ci = 0; ci < chunks.size(); ++ci) {
-            if (ci == seed_ci) continue;
-            if (chunks[ci].aabb.min_dist_sq(px, py) > best_d2) continue;
-            scan_range(chunks[ci].b, chunks[ci].e);
-        }
-        return best_s;
+        return project_polyline_pts(pts, cum_s, chunks, px, py);
     }
 
     Vec2 interpolate_xy(double s) const noexcept {
@@ -787,11 +683,8 @@ struct Polyline2D {
         if (n == 0) return {0.0, 0.0};
         if (n == 1 || s <= 0.0) return pts[0];
         if (s >= total_length) return pts.back();
-        auto it = std::upper_bound(cum_s.begin(), cum_s.end(), s);
-        size_t i = (it == cum_s.begin()) ? 0 : static_cast<size_t>((it - cum_s.begin()) - 1);
-        if (i + 1 >= n) i = n - 2;
-        const double seg = cum_s[i + 1] - cum_s[i];
-        const double t = (seg > 0.0) ? std::clamp((s - cum_s[i]) / seg, 0.0, 1.0) : 0.0;
+        double t = 0.0;
+        const size_t i = interp_seg_idx(cum_s, s, t);
         return {pts[i].x + t * (pts[i + 1].x - pts[i].x), pts[i].y + t * (pts[i + 1].y - pts[i].y)};
     }
 
@@ -810,19 +703,7 @@ struct Polyline2D {
 
     // Exact InterpolatedPath.get_state_at_progress (linear interp on x, y, unwrapped heading -> principal_value)
     Pose2D interp_pose(double s) const noexcept {
-        const size_t n = pts.size();
-        if (n == 0) return {0.0, 0.0, 0.0};
-        if (n == 1 || s <= cum_s[0]) return {pts[0].x, pts[0].y, principal_value(unwrapped_h[0])};
-        if (s >= cum_s.back()) return {pts.back().x, pts.back().y, principal_value(unwrapped_h.back())};
-        auto it = std::upper_bound(cum_s.begin(), cum_s.end(), s);
-        size_t i = (it == cum_s.begin()) ? 0 : static_cast<size_t>((it - cum_s.begin()) - 1);
-        if (i + 1 >= n) i = n - 2;
-        const double seg = cum_s[i + 1] - cum_s[i];
-        const double t = (seg > 0.0) ? std::clamp((s - cum_s[i]) / seg, 0.0, 1.0) : 0.0;
-        const double x = pts[i].x + t * (pts[i + 1].x - pts[i].x);
-        const double y = pts[i].y + t * (pts[i + 1].y - pts[i].y);
-        const double h = unwrapped_h[i] + t * (unwrapped_h[i + 1] - unwrapped_h[i]);
-        return {x, y, principal_value(h)};
+        return interp_polyline_pose(pts, cum_s, unwrapped_h, s);
     }
 
     // Exact NuPlanPolylineMapObject.get_curvature_at_arc_length (3-point Menger curvature, d = 2.0m)
@@ -923,8 +804,19 @@ inline bool disk_intersects_poly(double cx, double cy, double r, const Polygon2D
     return p.disk_intersects(cx, cy, r);
 }
 
-inline bool corridor_pts_intersects_obb(
-    const std::vector<Vec2>& pts, double half_w, bool square_caps, const OBB& target) noexcept {
+inline bool should_emit_join(double ux0, double uy0, double ux1, double uy1) noexcept {
+    return std::abs(ux0 * uy1 - uy0 * ux1) > 1e-6 || (ux0 * ux1 + uy0 * uy1) < 0.0;
+}
+
+inline void expand_wedge_aabb(AABB& box, double x, double y, double hw) noexcept {
+    box.expand(x - hw, y - hw);
+    box.expand(x + hw, y + hw);
+}
+
+template <typename ObbHit, typename WedgeHit>
+inline bool corridor_pts_intersects_impl(
+    const std::vector<Vec2>& pts, double half_w, bool cap_s, bool cap_e, const AABB& target_aabb,
+    ObbHit&& obb_hit, WedgeHit&& wedge_hit) noexcept {
     const size_t n = pts.size();
     if (n < 2) return false;
     size_t last_valid_i = n;
@@ -934,109 +826,91 @@ inline bool corridor_pts_intersects_obb(
             break;
         }
     }
-    const double pad = square_caps ? (half_w * 1.4142135623730951 + 1e-9) : (half_w + 1e-9);
-    const double tx0 = target.aabb.x0 - pad;
-    const double tx1 = target.aabb.x1 + pad;
-    const double ty0 = target.aabb.y0 - pad;
-    const double ty1 = target.aabb.y1 + pad;
+    const double pad = (cap_s || cap_e) ? (half_w * 1.4142135623730951 + 1e-9) : (half_w + 1e-9);
+    const double tx0 = target_aabb.x0 - pad, tx1 = target_aabb.x1 + pad;
+    const double ty0 = target_aabb.y0 - pad, ty1 = target_aabb.y1 + pad;
     bool has_prev = false;
     double prev_ux = 0.0, prev_uy = 0.0;
     for (size_t i = 0; i + 1 < n; ++i) {
-        const double x0 = pts[i].x, y0 = pts[i].y;
-        const double x1 = pts[i + 1].x, y1 = pts[i + 1].y;
-        const double dx = x1 - x0;
-        const double dy = y1 - y0;
-        const double seg_len = std::hypot(dx, dy);
+        const double x0 = pts[i].x, y0 = pts[i].y, x1 = pts[i + 1].x, y1 = pts[i + 1].y;
+        const double dx = x1 - x0, dy = y1 - y0, seg_len = std::hypot(dx, dy);
         if (seg_len <= 1e-12) continue;
-        const double inv_l = 1.0 / seg_len;
-        const double ux = dx * inv_l;
-        const double uy = dy * inv_l;
+        const double ux = dx / seg_len, uy = dy / seg_len;
         if (!((x0 < tx0 && x1 < tx0) || (x0 > tx1 && x1 > tx1) ||
               (y0 < ty0 && y1 < ty0) || (y0 > ty1 && y1 > ty1))) {
-            const double ext_start = (square_caps && !has_prev) ? half_w : 0.0;
-            const double ext_end = (square_caps && i == last_valid_i) ? half_w : 0.0;
-            const double full_len = seg_len + ext_start + ext_end;
-            const double shift = 0.5 * (ext_end - ext_start);
-            const double mcx = 0.5 * (x0 + x1) + shift * ux;
-            const double mcy = 0.5 * (y0 + y1) + shift * uy;
-            const OBB seg_obb = OBB::make_dir(mcx, mcy, ux, uy, 2.0 * half_w, full_len);
-            if (obb_intersects(seg_obb, target)) return true;
-            if (has_prev) {
-                const double cr = prev_ux * uy - prev_uy * ux;
-                const double dp = prev_ux * ux + prev_uy * uy;
-                if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                    const JoinWedge w{x0, y0, prev_ux, prev_uy, ux, uy};
-                    if (wedge_intersects_obb(w, half_w, target)) return true;
-                }
+            const double es = (cap_s && !has_prev) ? half_w : 0.0;
+            const double ee = (cap_e && i == last_valid_i) ? half_w : 0.0;
+            const double sh = 0.5 * (ee - es);
+            if (obb_hit(OBB::make_dir(0.5 * (x0 + x1) + sh * ux, 0.5 * (y0 + y1) + sh * uy,
+                                      ux, uy, 2.0 * half_w, seg_len + es + ee))) {
+                return true;
+            }
+            if (has_prev && should_emit_join(prev_ux, prev_uy, ux, uy) &&
+                wedge_hit(JoinWedge{x0, y0, prev_ux, prev_uy, ux, uy})) {
+                return true;
             }
         }
-        prev_ux = ux;
-        prev_uy = uy;
-        has_prev = true;
+        prev_ux = ux; prev_uy = uy; has_prev = true;
     }
-    if (!has_prev && square_caps) {
-        const OBB sq = OBB::make_dir(pts[0].x, pts[0].y, 1.0, 0.0, 2.0 * half_w, 2.0 * half_w);
-        return obb_intersects(sq, target);
+    if (!has_prev && cap_s && cap_e) {
+        return obb_hit(OBB::make_dir(pts[0].x, pts[0].y, 1.0, 0.0, 2.0 * half_w, 2.0 * half_w));
     }
     return false;
 }
 
+inline bool corridor_pts_intersects_obb(
+    const std::vector<Vec2>& pts, double half_w, bool square_caps, const OBB& target) noexcept {
+    return corridor_pts_intersects_impl(
+        pts, half_w, square_caps, square_caps, target.aabb,
+        [&](const OBB& s) noexcept { return obb_intersects(s, target); },
+        [&](const JoinWedge& w) noexcept { return wedge_intersects_obb(w, half_w, target); });
+}
+
+inline bool corridor_pts_intersects_poly(
+    const std::vector<Vec2>& pts, double half_w, bool cap_s, bool cap_e, const Polygon2D& target) noexcept {
+    return corridor_pts_intersects_impl(
+        pts, half_w, cap_s, cap_e, target.aabb,
+        [&](const OBB& s) noexcept { return target.intersects_obb(s); },
+        [&](const JoinWedge& w) noexcept { return target.wedge_intersects(w, half_w); });
+}
+
 inline bool corridor_pts_intersects_poly(
     const std::vector<Vec2>& pts, double half_w, bool square_caps, const Polygon2D& target) noexcept {
+    return corridor_pts_intersects_poly(pts, half_w, square_caps, square_caps, target);
+}
+
+template <typename EmitFn>
+inline void merge_corridor_chords(const std::vector<Vec2>& pts, EmitFn&& emit) {
     const size_t n = pts.size();
-    if (n < 2) return false;
-    size_t last_valid_i = n;
-    for (size_t k = n - 1; k-- > 0;) {
-        if (std::hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y) > 1e-12) {
-            last_valid_i = k;
-            break;
-        }
-    }
-    const double pad = square_caps ? (half_w * 1.4142135623730951 + 1e-9) : (half_w + 1e-9);
-    const double tx0 = target.aabb.x0 - pad;
-    const double tx1 = target.aabb.x1 + pad;
-    const double ty0 = target.aabb.y0 - pad;
-    const double ty1 = target.aabb.y1 + pad;
-    bool has_prev = false;
-    double prev_ux = 0.0, prev_uy = 0.0;
-    for (size_t i = 0; i + 1 < n; ++i) {
-        const double x0 = pts[i].x, y0 = pts[i].y;
-        const double x1 = pts[i + 1].x, y1 = pts[i + 1].y;
-        const double dx = x1 - x0;
-        const double dy = y1 - y0;
-        const double seg_len = std::hypot(dx, dy);
-        if (seg_len <= 1e-12) continue;
-        const double inv_l = 1.0 / seg_len;
-        const double ux = dx * inv_l;
-        const double uy = dy * inv_l;
-        if (!((x0 < tx0 && x1 < tx0) || (x0 > tx1 && x1 > tx1) ||
-              (y0 < ty0 && y1 < ty0) || (y0 > ty1 && y1 > ty1))) {
-            const double ext_start = (square_caps && !has_prev) ? half_w : 0.0;
-            const double ext_end = (square_caps && i == last_valid_i) ? half_w : 0.0;
-            const double full_len = seg_len + ext_start + ext_end;
-            const double shift = 0.5 * (ext_end - ext_start);
-            const double mcx = 0.5 * (x0 + x1) + shift * ux;
-            const double mcy = 0.5 * (y0 + y1) + shift * uy;
-            const OBB seg_obb = OBB::make_dir(mcx, mcy, ux, uy, 2.0 * half_w, full_len);
-            if (target.intersects_obb(seg_obb)) return true;
-            if (has_prev) {
-                const double cr = prev_ux * uy - prev_uy * ux;
-                const double dp = prev_ux * ux + prev_uy * uy;
-                if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                    const JoinWedge w{x0, y0, prev_ux, prev_uy, ux, uy};
-                    if (target.wedge_intersects(w, half_w)) return true;
+    constexpr double kChordTol = 1e-5;
+    size_t i = 0;
+    while (i + 1 < n) {
+        const Vec2 p0 = pts[i];
+        size_t j = i + 1;
+        double dx = pts[j].x - p0.x, dy = pts[j].y - p0.y;
+        double seg_len = std::hypot(dx, dy);
+        if (seg_len <= 1e-12) { ++i; continue; }
+        double ux = dx / seg_len, uy = dy / seg_len;
+        while (j + 1 < n) {
+            const double step_x = pts[j + 1].x - pts[j].x, step_y = pts[j + 1].y - pts[j].y;
+            if (step_x * ux + step_y * uy <= 0.0) break;
+            const double nx = pts[j + 1].x - p0.x, ny = pts[j + 1].y - p0.y;
+            if (std::abs(nx * uy - ny * ux) > kChordTol) break;
+            const double nlen = std::hypot(nx, ny);
+            if (nlen <= 1e-12) break;
+            const double nux = nx / nlen, nuy = ny / nlen;
+            bool all_ok = true;
+            for (size_t m = i + 1; m <= j; ++m) {
+                if (std::abs((pts[m].x - p0.x) * nuy - (pts[m].y - p0.y) * nux) > kChordTol) {
+                    all_ok = false; break;
                 }
             }
+            if (!all_ok) break;
+            ++j; dx = nx; dy = ny; seg_len = nlen; ux = nux; uy = nuy;
         }
-        prev_ux = ux;
-        prev_uy = uy;
-        has_prev = true;
+        emit(i, j, ux, uy, seg_len);
+        i = j;
     }
-    if (!has_prev && square_caps) {
-        const OBB sq = OBB::make_dir(pts[0].x, pts[0].y, 1.0, 0.0, 2.0 * half_w, 2.0 * half_w);
-        return target.intersects_obb(sq);
-    }
-    return false;
 }
 
 // Analytical EgoExpanded constant-velocity geometry (seconds = 3.0, square cap + round join at P1).
@@ -1186,79 +1060,27 @@ struct FlatCorridor {
             }
             seg_obbs.reserve(n - 1);
             Chunk cur{};
-            cur.sb = 0; cur.jb = 0;
             uint32_t in_chunk = 0;
             bool has_prev = false;
             double prev_ux = 0.0, prev_uy = 0.0;
-            constexpr double kChordTol = 1e-5;  // 0.01 mm exact collinear/near-straight compression
-            size_t i = 0;
-            while (i + 1 < n) {
+            merge_corridor_chords(pts, [&](size_t i, size_t j, double ux, double uy, double seg_len) {
                 const Vec2 p0 = pts[i];
-                size_t j = i + 1;
-                double dx = pts[j].x - p0.x;
-                double dy = pts[j].y - p0.y;
-                double seg_len = std::hypot(dx, dy);
-                if (seg_len <= 1e-12) {
-                    ++i;
-                    continue;
-                }
-                double inv_l = 1.0 / seg_len;
-                double ux = dx * inv_l;
-                double uy = dy * inv_l;
-                // Greedily merge consecutive vertices only while ALL intermediates stay <= kChordTol of new chord
-                while (j + 1 < n) {
-                    const double step_x = pts[j + 1].x - pts[j].x;
-                    const double step_y = pts[j + 1].y - pts[j].y;
-                    if (step_x * ux + step_y * uy <= 0.0) break;  // reversal or zero step
-                    const double nx = pts[j + 1].x - p0.x;
-                    const double ny = pts[j + 1].y - p0.y;
-                    const double perp = std::abs(nx * uy - ny * ux);
-                    if (perp > kChordTol) break;
-                    const double nlen = std::hypot(nx, ny);
-                    if (nlen <= 1e-12) break;
-                    const double nux = nx / nlen;
-                    const double nuy = ny / nlen;
-                    bool all_ok = true;
-                    for (size_t m = i + 1; m <= j; ++m) {
-                        if (std::abs((pts[m].x - p0.x) * nuy - (pts[m].y - p0.y) * nux) > kChordTol) {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    if (!all_ok) break;
-                    ++j;
-                    dx = nx;
-                    dy = ny;
-                    seg_len = nlen;
-                    ux = nux;
-                    uy = nuy;
-                }
                 const double ext_start = (square_caps && !has_prev) ? hw : 0.0;
                 const double ext_end = (square_caps && j >= last_valid_end) ? hw : 0.0;
-                const double full_len = seg_len + ext_start + ext_end;
                 const double shift = 0.5 * (ext_end - ext_start);
-                const double mcx = 0.5 * (p0.x + pts[j].x) + shift * ux;
-                const double mcy = 0.5 * (p0.y + pts[j].y) + shift * uy;
-                OBB sobb = OBB::make_dir(mcx, mcy, ux, uy, 2.0 * hw, full_len);
+                OBB sobb = OBB::make_dir(
+                    0.5 * (p0.x + pts[j].x) + shift * ux, 0.5 * (p0.y + pts[j].y) + shift * uy,
+                    ux, uy, 2.0 * hw, seg_len + ext_start + ext_end);
                 cur.aabb.expand(sobb.aabb);
                 aabb.expand(sobb.aabb);
                 seg_obbs.push_back(sobb);
-                if (has_prev) {
-                    const double cr = prev_ux * uy - prev_uy * ux;
-                    const double dp = prev_ux * ux + prev_uy * uy;
-                    if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                        join_wedges.push_back({p0.x, p0.y, prev_ux, prev_uy, ux, uy});
-                        cur.aabb.expand(p0.x - hw, p0.y - hw);
-                        cur.aabb.expand(p0.x + hw, p0.y + hw);
-                        aabb.expand(p0.x - hw, p0.y - hw);
-                        aabb.expand(p0.x + hw, p0.y + hw);
-                    }
+                if (has_prev && should_emit_join(prev_ux, prev_uy, ux, uy)) {
+                    join_wedges.push_back({p0.x, p0.y, prev_ux, prev_uy, ux, uy});
+                    expand_wedge_aabb(cur.aabb, p0.x, p0.y, hw);
+                    expand_wedge_aabb(aabb, p0.x, p0.y, hw);
                 }
-                prev_ux = ux;
-                prev_uy = uy;
-                has_prev = true;
-                ++in_chunk;
-                if (in_chunk == kChunkSz) {
+                prev_ux = ux; prev_uy = uy; has_prev = true;
+                if (++in_chunk == kChunkSz) {
                     cur.se = static_cast<uint32_t>(seg_obbs.size());
                     cur.je = static_cast<uint32_t>(join_wedges.size());
                     chunks.push_back(cur);
@@ -1267,8 +1089,7 @@ struct FlatCorridor {
                     cur.jb = static_cast<uint32_t>(join_wedges.size());
                     in_chunk = 0;
                 }
-                i = j;
-            }
+            });
             if (!has_prev && square_caps) {
                 OBB sq = OBB::make_dir(pts[0].x, pts[0].y, 1.0, 0.0, 2.0 * hw, 2.0 * hw);
                 cur.aabb.expand(sq.aabb);
@@ -1572,58 +1393,15 @@ struct IndexedPathCorridor {
 
         const size_t n = pts.size();
         if (n < 2 || prog.size() != n) return;
-        constexpr double kChordTol = 1e-5;
         bool has_prev = false;
         double prev_ux = 0.0, prev_uy = 0.0;
-        size_t i = 0;
-        while (i + 1 < n) {
+        merge_corridor_chords(pts, [&](size_t i, size_t j, double ux, double uy, double seg_len) {
             const Vec2 p0 = pts[i];
-            size_t j = i + 1;
-            double dx = pts[j].x - p0.x;
-            double dy = pts[j].y - p0.y;
-            double seg_len = std::hypot(dx, dy);
-            if (seg_len <= 1e-12) {
-                ++i;
-                continue;
-            }
-            double inv_l = 1.0 / seg_len;
-            double ux = dx * inv_l;
-            double uy = dy * inv_l;
-            while (j + 1 < n) {
-                const double step_x = pts[j + 1].x - pts[j].x;
-                const double step_y = pts[j + 1].y - pts[j].y;
-                if (step_x * ux + step_y * uy <= 0.0) break;
-                const double nx = pts[j + 1].x - p0.x;
-                const double ny = pts[j + 1].y - p0.y;
-                if (std::abs(nx * uy - ny * ux) > kChordTol) break;
-                const double nlen = std::hypot(nx, ny);
-                if (nlen <= 1e-12) break;
-                const double nux = nx / nlen;
-                const double nuy = ny / nlen;
-                bool all_ok = true;
-                for (size_t m = i + 1; m <= j; ++m) {
-                    if (std::abs((pts[m].x - p0.x) * nuy - (pts[m].y - p0.y) * nux) > kChordTol) {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if (!all_ok) break;
-                ++j;
-                dx = nx;
-                dy = ny;
-                seg_len = nlen;
-                ux = nux;
-                uy = nuy;
-            }
             OBB sobb = OBB::make_dir(0.5 * (p0.x + pts[j].x), 0.5 * (p0.y + pts[j].y), ux, uy, 2.0 * hw, seg_len);
             int32_t widx = -1;
-            if (has_prev) {
-                const double cr = prev_ux * uy - prev_uy * ux;
-                const double dp = prev_ux * ux + prev_uy * uy;
-                if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                    widx = static_cast<int32_t>(join_wedges.size());
-                    join_wedges.push_back({p0.x, p0.y, prev_ux, prev_uy, ux, uy});
-                }
+            if (has_prev && should_emit_join(prev_ux, prev_uy, ux, uy)) {
+                widx = static_cast<int32_t>(join_wedges.size());
+                join_wedges.push_back({p0.x, p0.y, prev_ux, prev_uy, ux, uy});
             }
             seg_obbs.push_back(sobb);
             seg_p0.push_back(prog[i]);
@@ -1631,11 +1409,8 @@ struct IndexedPathCorridor {
             seg_pt0.push_back(p0);
             seg_pt1.push_back(pts[j]);
             seg_wedge.push_back(widx);
-            prev_ux = ux;
-            prev_uy = uy;
-            has_prev = true;
-            i = j;
-        }
+            prev_ux = ux; prev_uy = uy; has_prev = true;
+        });
 
         const size_t M = seg_obbs.size();
         if (M == 0) return;
@@ -1649,8 +1424,7 @@ struct IndexedPathCorridor {
                 ch.aabb.expand(seg_obbs[k].aabb);
                 if (seg_wedge[k] >= 0) {
                     const auto& w = join_wedges[static_cast<size_t>(seg_wedge[k])];
-                    ch.aabb.expand(w.cx - hw, w.cy - hw);
-                    ch.aabb.expand(w.cx + hw, w.cy + hw);
+                    expand_wedge_aabb(ch.aabb, w.cx, w.cy, hw);
                 }
             }
             chunks.push_back(ch);
@@ -1663,11 +1437,28 @@ struct IndexedPathCorridor {
             acc.expand(seg_obbs[k].aabb);
             if (k + 1 < M && seg_wedge[k + 1] >= 0) {
                 const auto& w = join_wedges[static_cast<size_t>(seg_wedge[k + 1])];
-                acc.expand(w.cx - hw, w.cy - hw);
-                acc.expand(w.cx + hw, w.cy + hw);
+                expand_wedge_aabb(acc, w.cx, w.cy, hw);
             }
             suffix_aabb[k] = acc;
         }
+    }
+
+    template <typename ObbHit, typename WedgeHit>
+    bool range_overlaps(uint32_t r_b, uint32_t r_e, const AABB& target_aabb, ObbHit&& obb_hit, WedgeHit&& wedge_hit) const noexcept {
+        if (r_b >= r_e || r_b >= seg_obbs.size()) return false;
+        const uint32_t c0 = r_b / kChunkSz;
+        const uint32_t c1 = (std::min<uint32_t>(r_e, static_cast<uint32_t>(seg_obbs.size())) - 1) / kChunkSz;
+        for (uint32_t ci = c0; ci <= c1; ++ci) {
+            const auto& ch = chunks[ci];
+            if (!ch.aabb.overlaps(target_aabb)) continue;
+            const uint32_t lo = std::max(ch.sb, r_b);
+            const uint32_t hi = std::min(ch.se, r_e);
+            for (uint32_t i = lo; i < hi; ++i) {
+                if (obb_hit(seg_obbs[i])) return true;
+                if (i > r_b && seg_wedge[i] >= 0 && wedge_hit(join_wedges[static_cast<size_t>(seg_wedge[i])])) return true;
+            }
+        }
+        return false;
     }
 
     // Zero-allocation flat-capped suffix view over [bp, end_p] for IDM agents.
@@ -1685,44 +1476,20 @@ struct IndexedPathCorridor {
             if (!aabb.overlaps(b.aabb)) return false;
             if (has_prefix && obb_intersects(prefix_obb, b)) return true;
             if (has_first_wedge && wedge_intersects_obb(first_wedge, half_w, b)) return true;
-            if (!base || suf_seg >= base->seg_obbs.size()) return false;
-            const uint32_t c0 = suf_seg / kChunkSz;
-            for (uint32_t ci = c0; ci < static_cast<uint32_t>(base->chunks.size()); ++ci) {
-                const auto& ch = base->chunks[ci];
-                if (!ch.aabb.overlaps(b.aabb)) continue;
-                const uint32_t lo = std::max(ch.sb, suf_seg);
-                for (uint32_t i = lo; i < ch.se; ++i) {
-                    if (obb_intersects(base->seg_obbs[i], b)) return true;
-                    if (i > suf_seg && base->seg_wedge[i] >= 0) {
-                        if (wedge_intersects_obb(base->join_wedges[static_cast<size_t>(base->seg_wedge[i])], half_w, b)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
+            return base && base->range_overlaps(
+                suf_seg, static_cast<uint32_t>(base->seg_obbs.size()), b.aabb,
+                [&](const OBB& s) noexcept { return obb_intersects(s, b); },
+                [&](const JoinWedge& w) noexcept { return wedge_intersects_obb(w, half_w, b); });
         }
 
         bool intersects_poly(const Polygon2D& p) const noexcept {
             if (!aabb.overlaps(p.aabb)) return false;
             if (has_prefix && p.intersects_obb(prefix_obb)) return true;
             if (has_first_wedge && p.wedge_intersects(first_wedge, half_w)) return true;
-            if (!base || suf_seg >= base->seg_obbs.size()) return false;
-            const uint32_t c0 = suf_seg / kChunkSz;
-            for (uint32_t ci = c0; ci < static_cast<uint32_t>(base->chunks.size()); ++ci) {
-                const auto& ch = base->chunks[ci];
-                if (!ch.aabb.overlaps(p.aabb)) continue;
-                const uint32_t lo = std::max(ch.sb, suf_seg);
-                for (uint32_t i = lo; i < ch.se; ++i) {
-                    if (p.intersects_obb(base->seg_obbs[i])) return true;
-                    if (i > suf_seg && base->seg_wedge[i] >= 0) {
-                        if (p.wedge_intersects(base->join_wedges[static_cast<size_t>(base->seg_wedge[i])], half_w)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
+            return base && base->range_overlaps(
+                suf_seg, static_cast<uint32_t>(base->seg_obbs.size()), p.aabb,
+                [&](const OBB& s) noexcept { return p.intersects_obb(s); },
+                [&](const JoinWedge& w) noexcept { return p.wedge_intersects(w, half_w); });
         }
 
         bool intersects_corridor(const FlatCorridor& o) const noexcept {
@@ -1799,32 +1566,18 @@ struct IndexedPathCorridor {
             if (!aabb.overlaps(e.aabb)) return false;
             if (e.single_obb) return intersects_obb(e.obb0);
             if (intersects_obb(e.obb0) || intersects_obb(e.obb1) || intersects_obb(e.ego_box)) return true;
-            const double rsum = half_w + e.join_r;
-            const double rsum2 = rsum * rsum;
+            const double rsum2 = (half_w + e.join_r) * (half_w + e.join_r);
             if (has_prefix && disk_intersects_obb(e.join_pt.x, e.join_pt.y, e.join_r, prefix_obb)) return true;
-            if (has_first_wedge) {
-                const double dx = e.join_pt.x - first_wedge.cx;
-                const double dy = e.join_pt.y - first_wedge.cy;
-                if (dx * dx + dy * dy <= rsum2 && wedge_contains_dir(first_wedge, dx, dy)) return true;
-            }
-            if (!base || suf_seg >= base->seg_obbs.size()) return false;
-            const uint32_t c0 = suf_seg / kChunkSz;
-            for (uint32_t ci = c0; ci < static_cast<uint32_t>(base->chunks.size()); ++ci) {
-                const auto& ch = base->chunks[ci];
-                if (e.join_pt.x + e.join_r < ch.aabb.x0 || e.join_pt.x - e.join_r > ch.aabb.x1 ||
-                    e.join_pt.y + e.join_r < ch.aabb.y0 || e.join_pt.y - e.join_r > ch.aabb.y1) continue;
-                const uint32_t lo = std::max(ch.sb, suf_seg);
-                for (uint32_t i = lo; i < ch.se; ++i) {
-                    if (disk_intersects_obb(e.join_pt.x, e.join_pt.y, e.join_r, base->seg_obbs[i])) return true;
-                    if (i > suf_seg && base->seg_wedge[i] >= 0) {
-                        const auto& w = base->join_wedges[static_cast<size_t>(base->seg_wedge[i])];
-                        const double dx = e.join_pt.x - w.cx;
-                        const double dy = e.join_pt.y - w.cy;
-                        if (dx * dx + dy * dy <= rsum2 && wedge_contains_dir(w, dx, dy)) return true;
-                    }
-                }
-            }
-            return false;
+            auto hit_w = [&](const JoinWedge& w) noexcept {
+                const double dx = e.join_pt.x - w.cx, dy = e.join_pt.y - w.cy;
+                return dx * dx + dy * dy <= rsum2 && wedge_contains_dir(w, dx, dy);
+            };
+            if (has_first_wedge && hit_w(first_wedge)) return true;
+            const AABB dj{e.join_pt.x - e.join_r, e.join_pt.y - e.join_r, e.join_pt.x + e.join_r, e.join_pt.y + e.join_r};
+            return base && base->range_overlaps(
+                suf_seg, static_cast<uint32_t>(base->seg_obbs.size()), dj,
+                [&](const OBB& s) noexcept { return disk_intersects_obb(e.join_pt.x, e.join_pt.y, e.join_r, s); },
+                hit_w);
         }
     };
 
@@ -1876,13 +1629,10 @@ struct IndexedPathCorridor {
             v.aabb = v.prefix_obb.aabb;
             if (v.suf_seg < M) {
                 const auto& next_s = seg_obbs[v.suf_seg];
-                const double cr = ux * next_s.sin_h - uy * next_s.cos_h;
-                const double dp = ux * next_s.cos_h + uy * next_s.sin_h;
-                if (std::abs(cr) > 1e-6 || dp < 0.0) {
+                if (should_emit_join(ux, uy, next_s.cos_h, next_s.sin_h)) {
                     v.has_first_wedge = true;
                     v.first_wedge = {pe.x, pe.y, ux, uy, next_s.cos_h, next_s.sin_h};
-                    v.aabb.expand(pe.x - half_w, pe.y - half_w);
-                    v.aabb.expand(pe.x + half_w, pe.y + half_w);
+                    expand_wedge_aabb(v.aabb, pe.x, pe.y, half_w);
                 }
             }
         }
@@ -1919,16 +1669,10 @@ struct IndexedPathCorridor {
             out.seg_obbs.push_back(sobb);
             cur.aabb.expand(sobb.aabb);
             out.aabb.expand(sobb.aabb);
-            if (has_prev) {
-                const double cr = pux * sobb.sin_h - puy * sobb.cos_h;
-                const double dp = pux * sobb.cos_h + puy * sobb.sin_h;
-                if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                    out.join_wedges.push_back({p0.x, p0.y, pux, puy, sobb.cos_h, sobb.sin_h});
-                    cur.aabb.expand(p0.x - half_w, p0.y - half_w);
-                    cur.aabb.expand(p0.x + half_w, p0.y + half_w);
-                    out.aabb.expand(p0.x - half_w, p0.y - half_w);
-                    out.aabb.expand(p0.x + half_w, p0.y + half_w);
-                }
+            if (has_prev && should_emit_join(pux, puy, sobb.cos_h, sobb.sin_h)) {
+                out.join_wedges.push_back({p0.x, p0.y, pux, puy, sobb.cos_h, sobb.sin_h});
+                expand_wedge_aabb(cur.aabb, p0.x, p0.y, half_w);
+                expand_wedge_aabb(out.aabb, p0.x, p0.y, half_w);
             }
             pux = sobb.cos_h;
             puy = sobb.sin_h;
@@ -2011,24 +1755,10 @@ struct IndexedPathCorridor {
             if (has_start_w && wedge_intersects_obb(start_w, half_w, target)) return true;
             if (has_end && obb_intersects(end_obb, target)) return true;
             if (has_end_w && wedge_intersects_obb(end_w, half_w, target)) return true;
-            if (!base || mid_b >= mid_e) return false;
-            const uint32_t c0 = mid_b / kChunkSz;
-            const uint32_t c1 = (mid_e - 1) / kChunkSz;
-            for (uint32_t ci = c0; ci <= c1; ++ci) {
-                const auto& ch = base->chunks[ci];
-                if (!ch.aabb.overlaps(target.aabb)) continue;
-                const uint32_t lo = std::max(ch.sb, mid_b);
-                const uint32_t hi = std::min(ch.se, mid_e);
-                for (uint32_t i = lo; i < hi; ++i) {
-                    if (obb_intersects(base->seg_obbs[i], target)) return true;
-                    if (i > mid_b && base->seg_wedge[i] >= 0) {
-                        if (wedge_intersects_obb(base->join_wedges[static_cast<size_t>(base->seg_wedge[i])], half_w, target)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
+            return base && base->range_overlaps(
+                mid_b, mid_e, target.aabb,
+                [&](const OBB& s) noexcept { return obb_intersects(s, target); },
+                [&](const JoinWedge& w) noexcept { return wedge_intersects_obb(w, half_w, target); });
         }
     };
 
@@ -2128,33 +1858,22 @@ struct IndexedPathCorridor {
         if (sv.has_end) sv.aabb.expand(sv.end_obb.aabb);
 
         // Join wedges connecting start_obb -> mid (or end_obb) and mid -> end_obb
-        if (sv.has_start) {
+        auto try_join = [&](Vec2 jp, double ux0, double uy0, double ux1, double uy1, bool& flag, JoinWedge& w) noexcept {
+            if (!should_emit_join(ux0, uy0, ux1, uy1)) return;
+            flag = true;
+            w = {jp.x, jp.y, ux0, uy0, ux1, uy1};
+            expand_wedge_aabb(sv.aabb, jp.x, jp.y, half_w);
+        };
+        if (sv.has_start && (sv.mid_b < sv.mid_e || sv.has_end)) {
             const Vec2 jp = (sv.mid_b < sv.mid_e) ? seg_pt0[sv.mid_b] : ea;
-            const double nx = (sv.mid_b < sv.mid_e) ? seg_obbs[sv.mid_b].cos_h : (sv.has_end ? sv.end_obb.cos_h : sv.start_obb.cos_h);
-            const double ny = (sv.mid_b < sv.mid_e) ? seg_obbs[sv.mid_b].sin_h : (sv.has_end ? sv.end_obb.sin_h : sv.start_obb.sin_h);
-            if (sv.mid_b < sv.mid_e || sv.has_end) {
-                const double cr = sv.start_obb.cos_h * ny - sv.start_obb.sin_h * nx;
-                const double dp = sv.start_obb.cos_h * nx + sv.start_obb.sin_h * ny;
-                if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                    sv.has_start_w = true;
-                    sv.start_w = {jp.x, jp.y, sv.start_obb.cos_h, sv.start_obb.sin_h, nx, ny};
-                    sv.aabb.expand(jp.x - half_w, jp.y - half_w);
-                    sv.aabb.expand(jp.x + half_w, jp.y + half_w);
-                }
-            }
+            const double nx = (sv.mid_b < sv.mid_e) ? seg_obbs[sv.mid_b].cos_h : sv.end_obb.cos_h;
+            const double ny = (sv.mid_b < sv.mid_e) ? seg_obbs[sv.mid_b].sin_h : sv.end_obb.sin_h;
+            try_join(jp, sv.start_obb.cos_h, sv.start_obb.sin_h, nx, ny, sv.has_start_w, sv.start_w);
         }
         if (sv.has_end && sv.mid_b < sv.mid_e) {
             const uint32_t last_mid = sv.mid_e - 1;
-            const Vec2 jp = seg_pt1[last_mid];
-            const double px = seg_obbs[last_mid].cos_h, py = seg_obbs[last_mid].sin_h;
-            const double cr = px * sv.end_obb.sin_h - py * sv.end_obb.cos_h;
-            const double dp = px * sv.end_obb.cos_h + py * sv.end_obb.sin_h;
-            if (std::abs(cr) > 1e-6 || dp < 0.0) {
-                sv.has_end_w = true;
-                sv.end_w = {jp.x, jp.y, px, py, sv.end_obb.cos_h, sv.end_obb.sin_h};
-                sv.aabb.expand(jp.x - half_w, jp.y - half_w);
-                sv.aabb.expand(jp.x + half_w, jp.y + half_w);
-            }
+            try_join(seg_pt1[last_mid], seg_obbs[last_mid].cos_h, seg_obbs[last_mid].sin_h,
+                     sv.end_obb.cos_h, sv.end_obb.sin_h, sv.has_end_w, sv.end_w);
         }
         if (sv.mid_b < sv.mid_e) {
             const uint32_t c0 = sv.mid_b / kChunkSz;

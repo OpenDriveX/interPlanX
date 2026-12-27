@@ -175,27 +175,18 @@ def os_thread_count() -> int:
     return threading.active_count()
 
 
-def _fork_supported() -> bool:
+def _mp_method_supported(method: str) -> bool:
     if sys.platform != "linux":
         return False
     try:
-        return "fork" in multiprocessing.get_all_start_methods()
+        return method in multiprocessing.get_all_start_methods()
     except Exception:
         return False
 
 
 def is_fork_safe() -> bool:
     """Return True ONLY when POSIX fork() is 100% deadlock-free (single OS thread, no CUDA)."""
-    return _fork_supported() and os_thread_count() <= 1 and not is_torch_cuda_initialized()
-
-
-def _forkserver_supported() -> bool:
-    if sys.platform != "linux":
-        return False
-    try:
-        return "forkserver" in multiprocessing.get_all_start_methods()
-    except Exception:
-        return False
+    return _mp_method_supported("fork") and os_thread_count() <= 1 and not is_torch_cuda_initialized()
 
 
 def _is_main_module_forkserver_safe() -> bool:
@@ -212,10 +203,9 @@ def _is_main_module_forkserver_safe() -> bool:
     if not p.is_file():
         return False
     try:
-        text = p.read_text(encoding="utf-8", errors="ignore")
+        return "__main__" in p.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
-    return "__main__" in text
 
 
 def _planners_picklable_for_forkserver(runners: Any) -> bool:
@@ -225,10 +215,9 @@ def _planners_picklable_for_forkserver(runners: Any) -> bool:
     seen_ids = set()
     for r in runners:
         p = r.planner
-        pid = id(p)
-        if pid in seen_ids:
+        if id(p) in seen_ids:
             continue
-        seen_ids.add(pid)
+        seen_ids.add(id(p))
         try:
             pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:
@@ -239,7 +228,7 @@ def _planners_picklable_for_forkserver(runners: Any) -> bool:
 def is_forkserver_safe(runners: Any) -> bool:
     """Return True if deadlock-free forkserver workers can execute these runners cleanly."""
     return (
-        _forkserver_supported()
+        _mp_method_supported("forkserver")
         and _is_main_module_forkserver_safe()
         and _planners_picklable_for_forkserver(runners)
     )
@@ -247,11 +236,9 @@ def is_forkserver_safe(runners: Any) -> bool:
 
 def is_cow_zygote_safe(runners: Any) -> bool:
     """Return True if the strictly single-threaded C++20 CoW zygote can execute these runners."""
-    if sys.platform != "linux" or not runners or not _fork_supported():
+    if sys.platform != "linux" or not runners or not _mp_method_supported("fork"):
         return False
-    # If any planner class is defined in __main__, ensure __main__ is a guarded script file
-    uses_main_cls = any(type(r.planner).__module__ == "__main__" for r in runners)
-    if uses_main_cls and not _is_main_module_forkserver_safe():
+    if any(type(r.planner).__module__ == "__main__" for r in runners) and not _is_main_module_forkserver_safe():
         return False
     return _planners_picklable_for_forkserver(runners)
 
@@ -262,30 +249,29 @@ def _device_val_uses_cuda(val: Any) -> bool:
     s = str(val).strip().lower()
     if s.startswith("cuda"):
         return True
-    if s == "auto" and not _visible_cuda_env_empty():
-        if probe_gpu_snapshot(allow_import_torch=False).available:
-            return True
-        if os.path.exists("/dev/nvidia0") or os.path.exists("/dev/nvidiactl"):
-            return True
-    return False
+    return (
+        s == "auto"
+        and not _visible_cuda_env_empty()
+        and (
+            probe_gpu_snapshot(allow_import_torch=False).available
+            or os.path.exists("/dev/nvidia0")
+            or os.path.exists("/dev/nvidiactl")
+        )
+    )
 
 
 def _planner_uses_cuda(planner: Any) -> bool:
     """Best-effort check whether a custom planner targets CUDA without triggering CUDA init."""
-    for attr in ("_device", "device"):
-        if _device_val_uses_cuda(getattr(planner, attr, None)):
-            return True
-    core = getattr(planner, "_core", None)
-    if core is not None:
-        for attr in ("device", "_device"):
-            if _device_val_uses_cuda(getattr(core, attr, None)):
-                return True
-    ml = getattr(planner, "_model_loader", None)
-    if ml is not None:
-        for attr in ("_device_spec", "device", "_device"):
-            if _device_val_uses_cuda(getattr(ml, attr, None)):
-                return True
-    return False
+    checks = (
+        (planner, ("_device", "device")),
+        (getattr(planner, "_core", None), ("device", "_device")),
+        (getattr(planner, "_model_loader", None), ("_device_spec", "device", "_device")),
+    )
+    return any(
+        obj is not None and _device_val_uses_cuda(getattr(obj, attr, None))
+        for obj, attrs in checks
+        for attr in attrs
+    )
 
 
 def _has_external_shm_gpu_server() -> bool:

@@ -579,19 +579,18 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     const double max_iy = static_cast<double>(ny - 1);
     const size_t ncells = static_cast<size_t>(nx) * static_cast<size_t>(ny);
     std::vector<uint32_t> counts(ncells, 0);
-    for (const auto& b : boxes) {
-        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) continue;
+    auto visit_box_cells = [&](const AABB& b, auto&& fn) {
+        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) return;
         const int ix0 = static_cast<int>(std::clamp(std::floor((b.x0 - min_x) * inv_cell), 0.0, max_ix));
         const int iy0 = static_cast<int>(std::clamp(std::floor((b.y0 - min_y) * inv_cell), 0.0, max_iy));
         const int ix1 = static_cast<int>(std::clamp(std::floor((b.x1 - min_x) * inv_cell), 0.0, max_ix));
         const int iy1 = static_cast<int>(std::clamp(std::floor((b.y1 - min_y) * inv_cell), 0.0, max_iy));
         for (int iy = iy0; iy <= iy1; ++iy) {
             const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(nx);
-            for (int ix = ix0; ix <= ix1; ++ix) {
-                counts[row + static_cast<size_t>(ix)]++;
-            }
+            for (int ix = ix0; ix <= ix1; ++ix) fn(row + static_cast<size_t>(ix));
         }
-    }
+    };
+    for (const auto& b : boxes) visit_box_cells(b, [&](size_t c) { counts[c]++; });
     cell_offsets.resize(ncells + 1);
     uint32_t acc = 0;
     for (size_t c = 0; c < ncells; ++c) {
@@ -602,18 +601,7 @@ void SpatialGrid::build(const std::vector<AABB>& boxes, double cell_sz) {
     cell_offsets[ncells] = acc;
     cell_items.resize(acc);
     for (int32_t idx = 0; idx < static_cast<int32_t>(boxes.size()); ++idx) {
-        const auto& b = boxes[static_cast<size_t>(idx)];
-        if (!std::isfinite(b.x0) || !std::isfinite(b.y0) || !std::isfinite(b.x1) || !std::isfinite(b.y1)) continue;
-        const int ix0 = static_cast<int>(std::clamp(std::floor((b.x0 - min_x) * inv_cell), 0.0, max_ix));
-        const int iy0 = static_cast<int>(std::clamp(std::floor((b.y0 - min_y) * inv_cell), 0.0, max_iy));
-        const int ix1 = static_cast<int>(std::clamp(std::floor((b.x1 - min_x) * inv_cell), 0.0, max_ix));
-        const int iy1 = static_cast<int>(std::clamp(std::floor((b.y1 - min_y) * inv_cell), 0.0, max_iy));
-        for (int iy = iy0; iy <= iy1; ++iy) {
-            const size_t row = static_cast<size_t>(iy) * static_cast<size_t>(nx);
-            for (int ix = ix0; ix <= ix1; ++ix) {
-                cell_items[counts[row + static_cast<size_t>(ix)]++] = idx;
-            }
-        }
+        visit_box_cells(boxes[static_cast<size_t>(idx)], [&](size_t c) { cell_items[counts[c]++] = idx; });
     }
 }
 
@@ -773,21 +761,18 @@ void NativeMap::get_proximal_roadblocks(double x, double y, double radius, std::
     const double r2 = radius * radius;
     std::vector<int32_t> cand;
     std::vector<uint32_t> stamp(static_cast<size_t>(std::max(num_roadblocks, num_roadblock_connectors)), 0);
-    rb_grid.query_aabb(q, cand, stamp, 1);
-    for (int32_t idx : cand) {
-        const auto& rb = roadblocks[static_cast<size_t>(idx)];
-        if (rb.polygon.aabb.min_dist_sq(x, y) <= r2 && rb.polygon.distance_to_point(x, y) <= radius) {
-            out.push_back(idx);
+    auto collect_rbs = [&](const SpatialGrid& grid, int32_t base_off, uint32_t st_val) {
+        grid.query_aabb(q, cand, stamp, st_val);
+        for (int32_t idx : cand) {
+            const int32_t rb_idx = base_off + idx;
+            const auto& rb = roadblocks[static_cast<size_t>(rb_idx)];
+            if (rb.polygon.aabb.min_dist_sq(x, y) <= r2 && rb.polygon.distance_to_point(x, y) <= radius) {
+                out.push_back(rb_idx);
+            }
         }
-    }
-    rbc_grid.query_aabb(q, cand, stamp, 2);
-    for (int32_t idx : cand) {
-        const int32_t rb_idx = num_roadblocks + idx;
-        const auto& rb = roadblocks[static_cast<size_t>(rb_idx)];
-        if (rb.polygon.aabb.min_dist_sq(x, y) <= r2 && rb.polygon.distance_to_point(x, y) <= radius) {
-            out.push_back(rb_idx);
-        }
-    }
+    };
+    collect_rbs(rb_grid, 0, 1);
+    collect_rbs(rbc_grid, num_roadblocks, 2);
 }
 
 std::pair<int32_t, double> NativeMap::get_starting_segment(double x, double y, double heading) const noexcept {
@@ -806,92 +791,67 @@ std::pair<int32_t, double> NativeMap::get_starting_segment(double x, double y, d
         ++n_cands;
     };
     const int32_t *b = nullptr, *e = nullptr;
-    lane_grid.query_point(x, y, b, e);
-    for (const int32_t* p = b; p != e; ++p) {
-        if (edges[static_cast<size_t>(*p)].polygon.contains(x, y)) {
-            push_cand(*p);
-        }
-    }
-    if (n_cands == 0 && is_in_intersection(x, y)) {
-        lc_grid.query_point(x, y, b, e);
-        for (const int32_t* p = b; p != e; ++p) {
-            const int32_t edge_idx = num_lanes + *p;
-            if (edges[static_cast<size_t>(edge_idx)].polygon.contains(x, y)) {
-                push_cand(edge_idx);
+    auto collect_cands = [&](double qx, double qy, bool query_lc) {
+        if (!query_lc) {
+            lane_grid.query_point(qx, qy, b, e);
+            for (const int32_t* p = b; p != e; ++p) {
+                if (edges[static_cast<size_t>(*p)].polygon.contains(qx, qy)) push_cand(*p);
+            }
+        } else {
+            lc_grid.query_point(qx, qy, b, e);
+            for (const int32_t* p = b; p != e; ++p) {
+                const int32_t eidx = num_lanes + *p;
+                if (edges[static_cast<size_t>(eidx)].polygon.contains(qx, qy)) push_cand(eidx);
             }
         }
-    }
-    if (n_cands == 0) return {-1, 0.0};
-    const int32_t* cands = heap_cands.empty() ? stack_cands : heap_cands.data();
-    if (n_cands == 1) {
-        return {cands[0], edges[static_cast<size_t>(cands[0])].baseline.project(x, y)};
-    }
-    int32_t best = cands[0];
-    double best_diff = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < n_cands; ++i) {
-        const Pose2D np = edges[static_cast<size_t>(cands[i])].baseline.nearest_pose(x, y);
-        const double d = std::abs(np.heading - heading);
-        if (d < best_diff) {
-            best_diff = d;
-            best = cands[i];
+    };
+    auto pick_best = [&](double px, double py) -> std::pair<int32_t, double> {
+        const int32_t* cands = heap_cands.empty() ? stack_cands : heap_cands.data();
+        if (n_cands == 1) return {cands[0], edges[static_cast<size_t>(cands[0])].baseline.project(px, py)};
+        int32_t best = cands[0];
+        double best_diff = std::numeric_limits<double>::infinity();
+        for (int i = 0; i < n_cands; ++i) {
+            const Pose2D np = edges[static_cast<size_t>(cands[i])].baseline.nearest_pose(px, py);
+            const double d = std::abs(np.heading - heading);
+            if (d < best_diff) { best_diff = d; best = cands[i]; }
         }
-    }
-    return {best, edges[static_cast<size_t>(best)].baseline.project(x, y)};
+        return {best, edges[static_cast<size_t>(best)].baseline.project(px, py)};
+    };
+    collect_cands(x, y, false);
+    if (n_cands == 0 && is_in_intersection(x, y)) collect_cands(x, y, true);
+    if (n_cands == 0) return {-1, 0.0};
+    return pick_best(x, y);
 }
 
 std::pair<int32_t, double> NativeMap::get_starting_segment_with_corners(const OBB& box) const noexcept {
     auto res = get_starting_segment(box.cx, box.cy, box.heading);
     if (res.first >= 0) return res;
-    bool use_lc = false;
     const int32_t *b = nullptr, *e = nullptr;
     lane_grid.query_point(box.cx, box.cy, b, e);
     bool in_lane = false;
     for (const int32_t* p = b; p != e; ++p) {
         if (edges[static_cast<size_t>(*p)].polygon.contains(box.cx, box.cy)) { in_lane = true; break; }
     }
-    if (!in_lane) {
-        if (!is_in_intersection(box.cx, box.cy)) return {-1, 0.0};
-        use_lc = true;
-    }
+    if (!in_lane && !is_in_intersection(box.cx, box.cy)) return {-1, 0.0};
+    const bool use_lc = !in_lane;
     for (int ci = 0; ci < 4; ++ci) {
         const double x = box.corners[ci].x, y = box.corners[ci].y;
-        int32_t stack_cands[64];
-        std::vector<int32_t> heap_cands;
-        int n_cands = 0;
-        auto push_cand = [&](int32_t eid) {
-            if (heap_cands.empty()) {
-                if (n_cands < 64) {
-                    stack_cands[n_cands++] = eid;
-                    return;
-                }
-                heap_cands.assign(stack_cands, stack_cands + n_cands);
-            }
-            heap_cands.push_back(eid);
-            ++n_cands;
+        int32_t best = -1;
+        double best_diff = std::numeric_limits<double>::infinity();
+        auto check_edge = [&](int32_t eid) {
+            if (!edges[static_cast<size_t>(eid)].polygon.contains(x, y)) return;
+            const Pose2D np = edges[static_cast<size_t>(eid)].baseline.nearest_pose(box.cx, box.cy);
+            const double d = std::abs(np.heading - box.heading);
+            if (d < best_diff) { best_diff = d; best = eid; }
         };
         if (!use_lc) {
             lane_grid.query_point(x, y, b, e);
-            for (const int32_t* p = b; p != e; ++p) {
-                if (edges[static_cast<size_t>(*p)].polygon.contains(x, y)) push_cand(*p);
-            }
+            for (const int32_t* p = b; p != e; ++p) check_edge(*p);
         } else {
             lc_grid.query_point(x, y, b, e);
-            for (const int32_t* p = b; p != e; ++p) {
-                const int32_t eidx = num_lanes + *p;
-                if (edges[static_cast<size_t>(eidx)].polygon.contains(x, y)) push_cand(eidx);
-            }
+            for (const int32_t* p = b; p != e; ++p) check_edge(num_lanes + *p);
         }
-        if (n_cands > 0) {
-            const int32_t* cands = heap_cands.empty() ? stack_cands : heap_cands.data();
-            int32_t best = cands[0];
-            double best_diff = std::numeric_limits<double>::infinity();
-            for (int i = 0; i < n_cands; ++i) {
-                const Pose2D np = edges[static_cast<size_t>(cands[i])].baseline.nearest_pose(box.cx, box.cy);
-                const double d = std::abs(np.heading - box.heading);
-                if (d < best_diff) { best_diff = d; best = cands[i]; }
-            }
-            return {best, edges[static_cast<size_t>(best)].baseline.project(box.cx, box.cy)};
-        }
+        if (best >= 0) return {best, edges[static_cast<size_t>(best)].baseline.project(box.cx, box.cy)};
     }
     return {-1, 0.0};
 }
@@ -1304,6 +1264,19 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
     m->edges.resize(static_cast<size_t>(m->num_lanes + m->num_lane_connectors));
     m->lane_fid_to_idx.reserve(lane_rows.size() * 2);
     m->lc_fid_to_idx.reserve(lc_rows.size() * 2);
+    auto attach_bnds = [&](MapEdge& e, int64_t left_bnd, int64_t right_bnd) {
+        if (auto it = bnd_map.find(left_bnd); it != bnd_map.end()) {
+            e.left_bnd_start = bnd_rows[it->second].p0;
+            e.left_bnd_end = bnd_rows[it->second].p1;
+            e.has_left_bnd = true;
+        }
+        if (auto it = bnd_map.find(right_bnd); it != bnd_map.end()) {
+            e.right_bnd_start = bnd_rows[it->second].p0;
+            e.right_bnd_end = bnd_rows[it->second].p1;
+            e.has_right_bnd = true;
+        }
+    };
+
     for (int32_t i = 0; i < m->num_lanes; ++i) {
         const auto& lr = lane_rows[static_cast<size_t>(i)];
         auto& e = m->edges[static_cast<size_t>(i)];
@@ -1319,16 +1292,7 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
             e.parent_rb = it_rb->second;
             m->roadblocks[static_cast<size_t>(it_rb->second)].interior_edges.push_back(i);
         }
-        if (auto it = bnd_map.find(lr.left_bnd); it != bnd_map.end()) {
-            e.left_bnd_start = bnd_rows[it->second].p0;
-            e.left_bnd_end = bnd_rows[it->second].p1;
-            e.has_left_bnd = true;
-        }
-        if (auto it = bnd_map.find(lr.right_bnd); it != bnd_map.end()) {
-            e.right_bnd_start = bnd_rows[it->second].p0;
-            e.right_bnd_end = bnd_rows[it->second].p1;
-            e.has_right_bnd = true;
-        }
+        attach_bnds(e, lr.left_bnd, lr.right_bnd);
         m->lane_fid_to_idx[e.fid] = i;
     }
 
@@ -1383,16 +1347,7 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
             lc_poly_rank[static_cast<size_t>(i)] = it->second;
             auto& lpr = lc_poly_rows[it->second];
             e.polygon = std::move(lpr.poly);
-            if (auto ib = bnd_map.find(lpr.left_bnd); ib != bnd_map.end()) {
-                e.left_bnd_start = bnd_rows[ib->second].p0;
-                e.left_bnd_end = bnd_rows[ib->second].p1;
-                e.has_left_bnd = true;
-            }
-            if (auto ib = bnd_map.find(lpr.right_bnd); ib != bnd_map.end()) {
-                e.right_bnd_start = bnd_rows[ib->second].p0;
-                e.right_bnd_end = bnd_rows[ib->second].p1;
-                e.has_right_bnd = true;
-            }
+            attach_bnds(e, lpr.left_bnd, lpr.right_bnd);
         }
         m->lc_fid_to_idx[e.fid] = eidx;
     }
@@ -1450,17 +1405,18 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
             }
         }
     };
+    auto fill_grid = [](SpatialGrid& grid, size_t cnt, double cell_sz, auto&& get_aabb) {
+        std::vector<AABB> boxes(cnt);
+        for (size_t i = 0; i < cnt; ++i) boxes[i] = get_aabb(i);
+        grid.build(boxes, cell_sz);
+    };
     auto build_lane_grid = [&]() {
-        std::vector<AABB> boxes(static_cast<size_t>(m->num_lanes));
-        for (int32_t i = 0; i < m->num_lanes; ++i) boxes[static_cast<size_t>(i)] = m->edges[static_cast<size_t>(i)].polygon.aabb;
-        m->lane_grid.build(boxes, 20.0);
+        fill_grid(m->lane_grid, static_cast<size_t>(m->num_lanes), 20.0,
+                  [&](size_t i) { return m->edges[i].polygon.aabb; });
     };
     auto build_lc_grid = [&]() {
-        std::vector<AABB> boxes(static_cast<size_t>(m->num_lane_connectors));
-        for (int32_t i = 0; i < m->num_lane_connectors; ++i) {
-            boxes[static_cast<size_t>(i)] = m->edges[static_cast<size_t>(m->num_lanes + i)].polygon.aabb;
-        }
-        m->lc_grid.build(boxes, 20.0);
+        fill_grid(m->lc_grid, static_cast<size_t>(m->num_lane_connectors), 20.0,
+                  [&](size_t i) { return m->edges[static_cast<size_t>(m->num_lanes) + i].polygon.aabb; });
         // Match exact NuPlanMap LANE_CONNECTOR GeoDataFrame row order (gen_lane_connectors_scaled_width_polygons)!
         for (size_t c = 0; c + 1 < m->lc_grid.cell_offsets.size(); ++c) {
             const uint32_t b = m->lc_grid.cell_offsets[c];
@@ -1474,24 +1430,16 @@ std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, i
         }
     };
     auto build_rb_grids = [&]() {
-        std::vector<AABB> boxes(static_cast<size_t>(m->num_roadblocks));
-        for (int32_t i = 0; i < m->num_roadblocks; ++i) boxes[static_cast<size_t>(i)] = m->roadblocks[static_cast<size_t>(i)].polygon.aabb;
-        m->rb_grid.build(boxes, 25.0);
-
-        boxes.resize(static_cast<size_t>(m->num_roadblock_connectors));
-        for (int32_t i = 0; i < m->num_roadblock_connectors; ++i) {
-            boxes[static_cast<size_t>(i)] = m->roadblocks[static_cast<size_t>(m->num_roadblocks + i)].polygon.aabb;
-        }
-        m->rbc_grid.build(boxes, 25.0);
+        fill_grid(m->rb_grid, static_cast<size_t>(m->num_roadblocks), 25.0,
+                  [&](size_t i) { return m->roadblocks[i].polygon.aabb; });
+        fill_grid(m->rbc_grid, static_cast<size_t>(m->num_roadblock_connectors), 25.0,
+                  [&](size_t i) { return m->roadblocks[static_cast<size_t>(m->num_roadblocks) + i].polygon.aabb; });
     };
     auto build_driv_grids = [&]() {
-        std::vector<AABB> boxes(m->intersections.size());
-        for (size_t i = 0; i < m->intersections.size(); ++i) boxes[i] = m->intersections[i].aabb;
-        m->intersection_grid.build(boxes, 25.0);
-
-        boxes.resize(m->drivable_areas.size());
-        for (size_t i = 0; i < m->drivable_areas.size(); ++i) boxes[i] = m->drivable_areas[i].aabb;
-        m->drivable_grid.build(boxes, 25.0);
+        fill_grid(m->intersection_grid, m->intersections.size(), 25.0,
+                  [&](size_t i) { return m->intersections[i].aabb; });
+        fill_grid(m->drivable_grid, m->drivable_areas.size(), 25.0,
+                  [&](size_t i) { return m->drivable_areas[i].aabb; });
     };
 
     if (num_threads >= 4) {

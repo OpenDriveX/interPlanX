@@ -517,57 +517,32 @@ class AgentsModifier:
                 if polyline is not None:
                     assert poly_subcache is not None
                     poly_subcache.move_to_end(poly_key)
-                else:
-                    list_of_lanes = self.extend_current_lane(
-                        lane
-                    )  # List of succesive lanes with current lane in center
-                    merged_ls = line_merge(
-                        MultiLineString(
-                            [l_seg.baseline_path._polyline for l_seg in list_of_lanes]
-                        )
-                    )
-                    polyline = NuPlanPolylineMapObject(_PolylineSeriesShim(merged_ls, "7202"))
-                    if poly_subcache is not None:
-                        poly_subcache[poly_key] = polyline
-                        if len(poly_subcache) > _AM_LANE_POLY_CACHE_MAX:
-                            poly_subcache.popitem(last=False)
-                if exact_mode:
-                    if hasattr(polyline, "_ensure_exact_cpp_cap"):
-                        cpp_p, cap_p = polyline._ensure_exact_cpp_cap()
-                        if cpp_p is not None and cap_p is not None:
-                            poly_proj_fn = getattr(cpp_p, "exact_polyline_index_project_c", None)
-                            poly_interp_fn = getattr(cpp_p, "exact_polyline_index_interpolate_xy_c", None)
-                            poly_near_fn = getattr(cpp_p, "exact_polyline_index_nearest_pose_c", None)
-                            if poly_proj_fn is not None and poly_interp_fn is not None and poly_near_fn is not None:
-                                poly_cap = cap_p
-                                poly_dist_hdg = float(polyline._distance_for_heading_estimation)
-                else:
-                    if hasattr(polyline, "_ensure_algo_cpp_cap"):
-                        cpp_p, cap_p = polyline._ensure_algo_cpp_cap()
-                        if cpp_p is not None and cap_p is not None:
-                            poly_proj_fn = getattr(cpp_p, "algo_polyline_index_project_c", None)
-                            poly_interp_fn = getattr(cpp_p, "algo_polyline_index_interpolate_xy_c", None)
-                            poly_near_fn = getattr(cpp_p, "algo_polyline_index_nearest_pose_c", None)
-                            if poly_proj_fn is not None and poly_interp_fn is not None and poly_near_fn is not None:
-                                poly_cap = cap_p
-                                poly_dist_hdg = float(polyline._distance_for_heading_estimation)
             else:
-                list_of_lanes = self.extend_current_lane(
-                    lane
-                )  # List of succesive lanes with current lane in center
+                poly_key = None
+                polyline = None
+            if polyline is None:
+                list_of_lanes = self.extend_current_lane(lane)
                 merged_ls = line_merge(
-                    MultiLineString(
-                        [l_seg.baseline_path._polyline for l_seg in list_of_lanes]
-                    )
+                    MultiLineString([l_seg.baseline_path._polyline for l_seg in list_of_lanes])
                 )
-                polyline = NuPlanPolylineMapObject(
-                    Series(
-                        {
-                            "geometry": merged_ls,
-                            "fid": "7202",  # A number that is required for the init but it doesn't do anything
-                        }
-                    )
-                )
+                row_data = _PolylineSeriesShim(merged_ls, "7202") if fast_mode else Series({"geometry": merged_ls, "fid": "7202"})
+                polyline = NuPlanPolylineMapObject(row_data)
+                if fast_mode and poly_subcache is not None:
+                    poly_subcache[poly_key] = polyline
+                    if len(poly_subcache) > _AM_LANE_POLY_CACHE_MAX:
+                        poly_subcache.popitem(last=False)
+            if fast_mode:
+                prefix = "exact" if exact_mode else "algo"
+                ensure_fn = getattr(polyline, f"_ensure_{prefix}_cpp_cap", None)
+                if ensure_fn is not None:
+                    cpp_p, cap_p = ensure_fn()
+                    if cpp_p is not None and cap_p is not None:
+                        poly_proj_fn = getattr(cpp_p, f"{prefix}_polyline_index_project_c", None)
+                        poly_interp_fn = getattr(cpp_p, f"{prefix}_polyline_index_interpolate_xy_c", None)
+                        poly_near_fn = getattr(cpp_p, f"{prefix}_polyline_index_nearest_pose_c", None)
+                        if poly_proj_fn is not None and poly_interp_fn is not None and poly_near_fn is not None:
+                            poly_cap = cap_p
+                            poly_dist_hdg = float(polyline._distance_for_heading_estimation)
             if poly_cap is not None:
                 ego_progress = float(poly_proj_fn(poly_cap, ego_cx, ego_cy))
             else:
@@ -752,6 +727,20 @@ class AgentsModifier:
 
         return extended_lanes
 
+    def _drop_overlapping_non_stopped(self, intersecting_ids: Set[str]) -> List[str]:
+        removed_tokens: List[str] = []
+        kept_objs = []
+        for tracked_obj in self.tracked_objects.tracked_objects:
+            if tracked_obj.track_token in intersecting_ids and not (
+                isinstance(tracked_obj, ModifiedAgent)
+                and tracked_obj.behavior == AgentBehavior.STOPPED
+            ):
+                removed_tokens.append(tracked_obj.track_token)
+            else:
+                kept_objs.append(tracked_obj)
+        self.tracked_objects = TrackedObjects(kept_objs)
+        return removed_tokens
+
     def add_agent_in_location(
         self,
         location: StateSE2,
@@ -773,40 +762,24 @@ class AgentsModifier:
                 if (speed is None or speed)
                 else StateVector2D(speed, 0)
             )
-        # Prefer to spawn agents who where previously deleted
+
+        recycled = bool(self.deleted_agents)
+        src = self.deleted_agents.pop(0) if recycled else self.example_agent
+        if type == type.BUS:
+            obox = OrientedBox(location, 7.455735206604004, 2.0785977840423584, 1.951879620552063)
+        elif fast_mode:
+            sb = src._box
+            obox = OrientedBox(location, sb._length, sb._width, sb._height)
+        else:
+            obox = None
+
         if fast_mode:
-            if self.deleted_agents:
-                src = self.deleted_agents.pop(0)
-                if type == type.BUS:
-                    obox = OrientedBox(
-                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
-                    )
-                else:
-                    sb = src._box
-                    obox = OrientedBox(location, sb._length, sb._width, sb._height)
+            if recycled:
                 sm = src._metadata
                 md = ModifiedSceneObjectMetadata(
                     sm.timestamp_us, sm.token, sm.track_id, sm.track_token, sm.category_name, behavior
                 )
-                agent = ModifiedAgent(
-                    src._tracked_object_type,
-                    obox,
-                    vel,
-                    md,
-                    src._angular_velocity,
-                    None,
-                    None,
-                    behavior=behavior,
-                )
             else:
-                src = self.example_agent
-                if type == type.BUS:
-                    obox = OrientedBox(
-                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
-                    )
-                else:
-                    sb = src._box
-                    obox = OrientedBox(location, sb._length, sb._width, sb._height)
                 self.max_track_id += 1
                 md = ModifiedSceneObjectMetadata(
                     timestamp_us=self.ego_state.scene_object_metadata.timestamp_us,
@@ -816,53 +789,29 @@ class AgentsModifier:
                     category_name="vehicle",
                     behavior=behavior,
                 )
-                agent = ModifiedAgent(
-                    src._tracked_object_type,
-                    obox,
-                    vel,
-                    md,
-                    src._angular_velocity,
-                    None,
-                    None,
-                    behavior=behavior,
-                )
+            agent = ModifiedAgent(
+                src._tracked_object_type, obox, vel, md, src._angular_velocity, None, None, behavior=behavior
+            )
         else:
-            if self.deleted_agents:
-                if type == type.BUS:
-                    oriented_box = OrientedBox(
-                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
-                    )
-                    agent = ModifiedAgent.from_new_oriented_box(
-                        self.deleted_agents[0], oriented_box
-                    )
-                else:
-                    agent = ModifiedAgent.from_new_pose(self.deleted_agents[0], location)
-                self.deleted_agents.pop(0)
-            else:
-                if type == type.BUS:
-                    oriented_box = OrientedBox(
-                        location, 7.455735206604004, 2.0785977840423584, 1.951879620552063
-                    )
-                    agent = ModifiedAgent.from_new_oriented_box(
-                        self.example_agent, oriented_box
-                    )
-                else:
-                    agent = ModifiedAgent.from_new_pose(self.example_agent, location)
-                # It's almost improbable that random returns a token which an agent already has
+            agent = (
+                ModifiedAgent.from_new_oriented_box(src, obox)
+                if obox is not None
+                else ModifiedAgent.from_new_pose(src, location)
+            )
+            if not recycled:
+                self.max_track_id += 1
                 agent._metadata = SceneObjectMetadata(
                     timestamp_us=self.ego_state.scene_object_metadata.timestamp_us,
                     token=f"{random.randrange(16**16):=16x}",
-                    track_id=self.max_track_id + 1,
+                    track_id=self.max_track_id,
                     track_token=f"{random.randrange(16**16):=16x}",
                     category_name="vehicle",
                 )
-                self.max_track_id += 1
-
             agent._velocity = vel
             agent.behavior = behavior
         agent: ModifiedAgent
 
-        # Check for agents that intersects THIS agent's path
+        # Check for agents that intersect THIS agent's path
         if fast_mode:
             entries = self._get_or_build_ext_occ_entries()
             obb_info = self._agent_flat_buffer_obb_and_aabb(agent)
@@ -875,10 +824,7 @@ class AgentsModifier:
                 agent_corridor = get_agent_constant_velocity_flat_buffer(agent, 2.0)
                 cb = agent_corridor.bounds
                 has_bounds = len(cb) == 4
-                if has_bounds:
-                    cx0, cy0, cx1, cy1 = cb
-                else:
-                    cx0 = cy0 = cx1 = cy1 = 0.0
+                cx0, cy0, cx1, cy1 = cb if has_bounds else (0.0, 0.0, 0.0, 0.0)
             cpp_mod = get_fast_sim_cpp() if c_obb is not None else None
             obb_hit_c = getattr(cpp_mod, "obb_exact_intersects_c", None) if cpp_mod is not None else None
             intersecting_ids: Set[str] = set()
@@ -905,25 +851,15 @@ class AgentsModifier:
             if intersecting_ids:
                 roadblock = self.map_api.get_one_map_object(location.point, SemanticMapLayer.ROADBLOCK) or \
                     self.map_api.get_all_map_objects(location.point, SemanticMapLayer.ROADBLOCK_CONNECTOR)[0]
-                roadblock_id = roadblock.id
-                if behavior != AgentBehavior.STOPPED and roadblock_id != self.ego_lane.get_roadblock_id():
+                if behavior != AgentBehavior.STOPPED and roadblock.id != self.ego_lane.get_roadblock_id():
                     return
-                elif behavior == AgentBehavior.STOPPED:
-                    removed_tokens: Set[str] = set()
-                    kept_objs = []
-                    for tracked_obj in self.tracked_objects.tracked_objects:
-                        if tracked_obj.track_token in intersecting_ids and not (
-                            isinstance(tracked_obj, ModifiedAgent)
-                            and tracked_obj.behavior == AgentBehavior.STOPPED
-                        ):
-                            removed_tokens.add(tracked_obj.track_token)
-                        else:
-                            kept_objs.append(tracked_obj)
-                    self.tracked_objects = TrackedObjects(kept_objs)
-                    if removed_tokens:
-                        entries[:] = [e for e in entries if e[0] not in removed_tokens]
+                if behavior == AgentBehavior.STOPPED:
+                    removed = self._drop_overlapping_non_stopped(intersecting_ids)
+                    if removed:
+                        rem_set = set(removed)
+                        entries[:] = [e for e in entries if e[0] not in rem_set]
                         if self._ext_occ_map is not None:
-                            self._ext_occ_map.remove(list(removed_tokens))
+                            self._ext_occ_map.remove(removed)
             self.tracked_objects.tracked_objects.append(agent)
             if has_bounds:
                 entries.append([agent._metadata.track_token, cx0, cy0, cx1, cy1, c_obb, agent_corridor, agent])
@@ -940,26 +876,12 @@ class AgentsModifier:
         if intersecting_agents.size > 0:
             roadblock = self.map_api.get_one_map_object(location.point, SemanticMapLayer.ROADBLOCK) or \
                 self.map_api.get_all_map_objects(location.point, SemanticMapLayer.ROADBLOCK_CONNECTOR)[0]
-            roadblock_id = roadblock.id
-            if behavior != AgentBehavior.STOPPED and roadblock_id != self.ego_lane.get_roadblock_id():
+            if behavior != AgentBehavior.STOPPED and roadblock.id != self.ego_lane.get_roadblock_id():
                 return
-            elif behavior == AgentBehavior.STOPPED:
-                # If we are spawning a stopped vehicle over a already (not stopped) spawned vehicle,
-                # the other vehicle gets deleted
-                intersecting_ids = set(intersecting_agents.get_all_ids())
-                removed_tokens_list: List[str] = []
-                kept_objs = []
-                for tracked_obj in self.tracked_objects.tracked_objects:
-                    if tracked_obj.track_token in intersecting_ids and not (
-                        isinstance(tracked_obj, ModifiedAgent)
-                        and tracked_obj.behavior == AgentBehavior.STOPPED
-                    ):
-                        removed_tokens_list.append(tracked_obj.track_token)
-                    else:
-                        kept_objs.append(tracked_obj)
-                self.tracked_objects = TrackedObjects(kept_objs)
-                if removed_tokens_list:
-                    ext_occ.remove(removed_tokens_list)
+            if behavior == AgentBehavior.STOPPED:
+                removed = self._drop_overlapping_non_stopped(set(intersecting_agents.get_all_ids()))
+                if removed:
+                    ext_occ.remove(removed)
 
         self.tracked_objects.tracked_objects.append(agent)
         ext_occ.set(agent.track_token, agent_corridor)

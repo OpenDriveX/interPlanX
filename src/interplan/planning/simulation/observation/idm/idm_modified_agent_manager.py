@@ -47,6 +47,22 @@ _CONTAINS_XY = getattr(_shapely_lib, "contains_xy_scalar", None)
 UniqueIDMAgents = Dict[str, IDMAgent]
 
 
+def _dd_dist_gt(ax: float, ay: float, ex: float, ey: float, r_f: float) -> bool:
+    m = max(abs(ax), abs(ay), abs(ex), abs(ey), r_f)
+    exp = math.frexp(m)[1] if math.isfinite(m) and (m > 1e140 or 0.0 < m < 1e-140) else 0
+    scale = math.ldexp
+    ax_s = scale(ax, -exp) if exp else ax
+    ay_s = scale(ay, -exp) if exp else ay
+    ex_s = scale(ex, -exp) if exp else ex
+    ey_s = scale(ey, -exp) if exp else ey
+    r_s = scale(r_f, -exp) if exp else r_f
+    ddx = _dd_two_sum(ax_s, -ex_s)
+    ddy = _dd_two_sum(ay_s, -ey_s)
+    dx2 = _dd_mul(ddx[0], ddx[1], ddx[0], ddx[1])
+    dy2 = _dd_mul(ddy[0], ddy[1], ddy[0], ddy[1])
+    return _dd_gt(_dd_add(dx2[0], dx2[1], dy2[0], dy2[1]), _dd_two_prod(r_s, r_s))
+
+
 class IDMAgentsBehavior(Enum):
     # Class to define behavior of the agents in the whole simulation
     DEFAULT = 1
@@ -153,37 +169,36 @@ class IDMAgentManager:
         self._last_ego_lane = ego_lane
         return self._get_lane_poly_and_rb(ego_lane)[1]
 
-    def _can_skip_ego_expanded_early(
-        self,
-        agent: IDMAgent,
-        ego_state: EgoState,
-        ego_roadblock_id: Optional[str],
-        exact_mode: bool,
-        ecx: float,
-        ecy: float,
-    ) -> Tuple[bool, Optional[Tuple[Any, str, float, float, float]]]:
-        """Pure-geometry early skip check (zero RNG side effects, zero ego_exp_geom alloc).
-
-        Returns ``(skip, precomputed_agent_info)`` where ``skip=True`` proves
-        ``_should_remove_ego_expanded`` would unconditionally return ``True`` for this agent
-        regardless of whether its corridor intersects ``ego_expanded``.
-        """
+    @staticmethod
+    def _resolve_agent_pose(
+        agent: IDMAgent, exact_mode: bool, *, need_heading: bool = True
+    ) -> Tuple[float, float, float]:
         if not agent._requires_state_update and agent._fast_state_exact == exact_mode:
-            ax = agent._fast_pose_x
-            ay = agent._fast_pose_y
-            ah = agent._fast_pose_h
-        elif not agent._is_stopped and agent._path is not None and getattr(agent._path, "_fast_enabled", False):
+            return agent._fast_pose_x, agent._fast_pose_y, (agent._fast_pose_h if need_heading else 0.0)
+        if agent._is_stopped:
+            return agent._fast_pose_x, agent._fast_pose_y, (agent._fast_pose_h if need_heading else 0.0)
+        if agent._path is not None and getattr(agent._path, "_fast_enabled", False):
             p = agent._state.progress
             lo = agent._fast_path_start
             hi = agent._fast_path_end
             bp = lo if not (p > lo) else (hi if p > hi else p)
-            ax, ay, ah = agent._path._fast_interp_pose(bp)
-        else:
-            agent_se2 = agent.to_se2()
-            ax = float(agent_se2.x)
-            ay = float(agent_se2.y)
-            ah = float(agent_se2.heading)
+            return agent._path._fast_interp_pose(bp)
+        agent_se2 = agent.to_se2()
+        return float(agent_se2.x), float(agent_se2.y), float(agent_se2.heading)
 
+    def _resolve_ego_expanded_relation(
+        self,
+        agent: IDMAgent,
+        ego_state: EgoState,
+        ego_roadblock_id: Optional[str],
+        ex: float,
+        ey: float,
+        exact_mode: bool,
+        *,
+        raise_on_missing: bool,
+    ) -> Tuple[str, Optional[Tuple[Any, str, float, float, float]]]:
+        """Classify pure-geometry relation of agent vs ego corridor without RNG side effects."""
+        ax, ay, ah = self._resolve_agent_pose(agent, exact_mode)
         if _CONTAINS_XY is not None:
             agent_lane = None
             last = agent._fast_last_lane
@@ -201,28 +216,45 @@ class IDMAgentManager:
                         agent_lane_poly, agent_lane_rb = l_poly, l_rb
                         break
                 if agent_lane is None:
-                    return False, None
-            if _CONTAINS_XY(agent_lane_poly, ecx, ecy):
-                return True, None
+                    if raise_on_missing:
+                        raise StopIteration
+                    return "missing", None
+            if _CONTAINS_XY(agent_lane_poly, ex, ey):
+                return "true", None
         else:
             try:
                 agent_lane = agent._fast_get_current_lane(agent.to_se2().point)
             except StopIteration:
-                return False, None
+                if raise_on_missing:
+                    raise
+                return "missing", None
             if agent_lane.contains_point(ego_state.center.point):
-                return True, None
+                return "true", None
             agent_lane_poly, agent_lane_rb = self._get_lane_poly_and_rb(agent_lane)
 
         if ego_roadblock_id == agent_lane_rb:
-            rel_x = (ecx - ax) * math.cos(ah) + (ecy - ay) * math.sin(ah)
-            if rel_x < 0.0:
-                return True, None
-            if self.IDM_agents_behavior == IDMAgentsBehavior.ASSERTIVE:
-                return True, None
-            return False, (agent_lane_poly, agent_lane_rb, ax, ay, ah)
+            rel_x = (ex - ax) * math.cos(ah) + (ey - ay) * math.sin(ah)
+            if rel_x < 0.0 or self.IDM_agents_behavior == IDMAgentsBehavior.ASSERTIVE:
+                return "true", None
+            return "same_rb", (agent_lane_poly, agent_lane_rb, ax, ay, ah)
         if self.IDM_agents_behavior == IDMAgentsBehavior.DEFAULT:
-            return True, None
-        return False, (agent_lane_poly, agent_lane_rb, ax, ay, ah)
+            return "true", None
+        return "other", (agent_lane_poly, agent_lane_rb, ax, ay, ah)
+
+    def _can_skip_ego_expanded_early(
+        self,
+        agent: IDMAgent,
+        ego_state: EgoState,
+        ego_roadblock_id: Optional[str],
+        exact_mode: bool,
+        ecx: float,
+        ecy: float,
+    ) -> Tuple[bool, Optional[Tuple[Any, str, float, float, float]]]:
+        """Pure-geometry early skip check (zero RNG side effects, zero ego_exp_geom alloc)."""
+        kind, info = self._resolve_ego_expanded_relation(
+            agent, ego_state, ego_roadblock_id, ecx, ecy, exact_mode, raise_on_missing=False
+        )
+        return kind == "true", info
 
     def _should_remove_ego_expanded(
         self,
@@ -236,67 +268,20 @@ class IDMAgentManager:
         obb_hit_c: Any = None,
     ) -> bool:
         """Evaluate interPlan's exact ego_expanded interaction rule for a single intersecting agent."""
-        if not agent._requires_state_update and agent._fast_state_exact == exact_mode:
-            ax = agent._fast_pose_x
-            ay = agent._fast_pose_y
-            ah = agent._fast_pose_h
-        elif not agent._is_stopped and agent._path is not None and getattr(agent._path, "_fast_enabled", False):
-            p = agent._state.progress
-            lo = agent._fast_path_start
-            hi = agent._fast_path_end
-            bp = lo if not (p > lo) else (hi if p > hi else p)
-            ax, ay, ah = agent._path._fast_interp_pose(bp)
-        else:
-            agent_se2 = agent.to_se2()
-            ax = float(agent_se2.x)
-            ay = float(agent_se2.y)
-            ah = float(agent_se2.heading)
-
         if ego_xy is not None:
             ex, ey = ego_xy
         else:
             ec = ego_state._car_footprint._center
-            ex = float(ec.x)
-            ey = float(ec.y)
-        if _CONTAINS_XY is not None:
-            agent_lane = None
-            last = agent._fast_last_lane
-            if not exact_mode and last is not None and last in agent._route:
-                l_poly, l_rb = self._get_lane_poly_and_rb(last)
-                if _CONTAINS_XY(l_poly, ax, ay):
-                    agent_lane = last
-                    agent_lane_poly, agent_lane_rb = l_poly, l_rb
-            if agent_lane is None:
-                for lane in agent._route:
-                    l_poly, l_rb = self._get_lane_poly_and_rb(lane)
-                    if _CONTAINS_XY(l_poly, ax, ay):
-                        agent._fast_last_lane = lane
-                        agent_lane = lane
-                        agent_lane_poly, agent_lane_rb = l_poly, l_rb
-                        break
-                if agent_lane is None:
-                    raise StopIteration
-            if _CONTAINS_XY(agent_lane_poly, ex, ey):
-                return True
-        else:
-            agent_se2 = agent.to_se2()
-            agent_lane = agent._fast_get_current_lane(agent_se2.point)
-            if agent_lane.contains_point(ego_state.center.point):
-                return True
-            _, agent_lane_rb = self._get_lane_poly_and_rb(agent_lane)
-
-        if ego_roadblock_id == agent_lane_rb:
-            # SE2 relative x of ego in agent frame: (ex - ax)*cos(ah) + (ey - ay)*sin(ah)
-            rel_x = (ex - ax) * math.cos(ah) + (ey - ay) * math.sin(ah)
-            if rel_x < 0.0:
-                return True
-            if self.IDM_agents_behavior == IDMAgentsBehavior.ASSERTIVE:
-                return True
-            if self.IDM_agents_behavior == IDMAgentsBehavior.MIXED and random.randint(0, 1):
-                return True
-            return False
-        if self.IDM_agents_behavior == IDMAgentsBehavior.DEFAULT:
+            ex, ey = float(ec.x), float(ec.y)
+        kind, info = self._resolve_ego_expanded_relation(
+            agent, ego_state, ego_roadblock_id, ex, ey, exact_mode, raise_on_missing=True
+        )
+        if kind == "true":
             return True
+        if kind == "same_rb":
+            return bool(self.IDM_agents_behavior == IDMAgentsBehavior.MIXED and random.randint(0, 1))
+        assert info is not None
+        _, _, ax, ay, ah = info
         if ego_exp_obb is not None and obb_hit_c is not None:
             return bool(
                 obb_hit_c(
@@ -312,9 +297,7 @@ class IDMAgentManager:
                     agent._fast_length,
                 )
             )
-        if ego_exp_geom.intersects(agent.polygon):
-            return True
-        return False
+        return bool(ego_exp_geom.intersects(agent.polygon))
 
     @staticmethod
     def _ensure_fast_path(agent: IDMAgent) -> Any:
@@ -412,6 +395,28 @@ class IDMAgentManager:
         nearest_geom = strtree.geometries.take(nearest_idx)
         p1, p2 = nearest_points(query_self, nearest_geom)
         return index_by_id[id(nearest_geom)], nearest_geom, float(p1.distance(p2))
+
+    def _resolve_lead_kinematics(
+        self,
+        nearest_id: str,
+        agent_heading: float,
+        agent_behavior: AgentBehavior,
+        ego_spd: float,
+        ego_ra_h: float,
+        exact_mode: bool,
+    ) -> float:
+        """Resolve projected longitudinal velocity of nearest lead object along agent_heading."""
+        if "ego" in nearest_id and agent_behavior != AgentBehavior.CAUTIOUS:
+            long_v = ego_spd
+            rel_h = _angle_diff_exact(ego_ra_h, float(agent_heading)) if exact_mode else principal_value(ego_ra_h - agent_heading)
+        elif "stop_line" not in nearest_id and nearest_id in self.agents:
+            nearest_agent = self.agents[nearest_id]
+            long_v = nearest_agent.velocity
+            nh = float(nearest_agent._fast_get_heading())
+            rel_h = _angle_diff_exact(nh, float(agent_heading)) if exact_mode else principal_value(nh - agent_heading)
+        else:
+            return 0.0
+        return float(long_v * math.cos(rel_h) + 0.0)
 
     def _propagate_single_corridor(
         self,
@@ -546,30 +551,9 @@ class IDMAgentManager:
 
         if nearest_res is not None:
             nearest_id, _nearest_poly, relative_distance = nearest_res
-            agent_heading = agent._fast_get_heading()
-            if "ego" in nearest_id and agent_behavior != AgentBehavior.CAUTIOUS:
-                longitudinal_velocity = ego_spd
-                relative_heading = (
-                    _angle_diff_exact(ego_ra_h, float(agent_heading))
-                    if exact_mode
-                    else principal_value(ego_ra_h - agent_heading)
-                )
-            elif "stop_line" in nearest_id:
-                longitudinal_velocity = 0.0
-                relative_heading = 0.0
-            elif nearest_id in self.agents:
-                nearest_agent = self.agents[nearest_id]
-                longitudinal_velocity = nearest_agent.velocity
-                relative_heading = (
-                    _angle_diff_exact(float(nearest_agent._fast_get_heading()), float(agent_heading))
-                    if exact_mode
-                    else principal_value(nearest_agent._fast_get_heading() - agent_heading)
-                )
-            else:
-                longitudinal_velocity = 0.0
-                relative_heading = 0.0
-
-            projected_velocity = float(longitudinal_velocity * math.cos(relative_heading) + 0.0)
+            projected_velocity = self._resolve_lead_kinematics(
+                nearest_id, agent._fast_get_heading(), agent_behavior, ego_spd, ego_ra_h, exact_mode
+            )
             length_rear = 0.0
         else:
             projected_velocity = 0.0
@@ -658,22 +642,10 @@ class IDMAgentManager:
             efx1 = efx0 + 3.0 * (ecos * cvx - esin * cvy)
             efy1 = efy0 + 3.0 * (esin * cvx + ecos * cvy)
             epad = ego_hw * 1.4142135623730951 + 1e-9
-            exp_x0 = (ebx if ebx < efx0 else efx0)
-            if efx1 < exp_x0:
-                exp_x0 = efx1
-            exp_x1 = (ebx if ebx > efx0 else efx0)
-            if efx1 > exp_x1:
-                exp_x1 = efx1
-            exp_y0 = (eby if eby < efy0 else efy0)
-            if efy1 < exp_y0:
-                exp_y0 = efy1
-            exp_y1 = (eby if eby > efy0 else efy0)
-            if efy1 > exp_y1:
-                exp_y1 = efy1
-            exp_x0 -= epad
-            exp_y0 -= epad
-            exp_x1 += epad
-            exp_y1 += epad
+            exp_x0 = min(ebx, efx0, efx1) - epad
+            exp_x1 = max(ebx, efx0, efx1) + epad
+            exp_y0 = min(eby, efy0, efy1) - epad
+            exp_y1 = max(eby, efy0, efy1) + epad
             ego_xy_tup: Optional[Tuple[float, float]] = (ecx, ecy)
         else:
             ego_exp_geom = get_agent_constant_velocity_geometry(ego_state.agent)
@@ -1066,24 +1038,18 @@ class IDMAgentManager:
                     agent_token
                 )
                 agent_heading = agent.to_se2().heading
-
-                if "ego" in nearest_id and not agent_behavior == AgentBehavior.CAUTIOUS:
+                if "ego" in nearest_id and agent_behavior != AgentBehavior.CAUTIOUS:
                     ego_velocity = ego_state.dynamic_car_state.rear_axle_velocity_2d
-                    longitudinal_velocity = np.hypot(ego_velocity.x, ego_velocity.y)
-                    relative_heading = ego_state.rear_axle.heading - agent_heading
-                elif "stop_line" in nearest_id:
-                    longitudinal_velocity = 0.0
-                    relative_heading = 0.0
-                elif nearest_id in self.agents:
+                    long_v = np.hypot(ego_velocity.x, ego_velocity.y)
+                    rel_h = principal_value(ego_state.rear_axle.heading - agent_heading)
+                elif "stop_line" not in nearest_id and nearest_id in self.agents:
                     nearest_agent = self.agents[nearest_id]
-                    longitudinal_velocity = nearest_agent.velocity
-                    relative_heading = nearest_agent.to_se2().heading - agent_heading
+                    long_v = nearest_agent.velocity
+                    rel_h = principal_value(nearest_agent.to_se2().heading - agent_heading)
                 else:
-                    longitudinal_velocity = 0.0
-                    relative_heading = 0.0
-
-                relative_heading = principal_value(relative_heading)
-                projected_velocity = rotate_angle(StateSE2(longitudinal_velocity, 0, 0), relative_heading).x
+                    long_v = 0.0
+                    rel_h = 0.0
+                projected_velocity = rotate_angle(StateSE2(long_v, 0, 0), rel_h).x
                 length_rear = 0
             else:
                 projected_velocity = 0.0
@@ -1175,36 +1141,17 @@ class IDMAgentManager:
             )
             finite_pos_r = r_f > 0.0 and math.isfinite(r_f)
             hypot = math.hypot
+            r_lo = max(0.0, r_f - r_tol)
+            r_hi = r_f + r_tol
+            r_lo_sq = r_lo * r_lo
+            r_hi_sq = r_hi * r_hi
             remove_tokens: List[str] = []
-            if finite_pos_r:
-                r_lo = max(0.0, r_f - r_tol)
-                r_hi = r_f + r_tol
-                r_lo_sq = r_lo * r_lo
-                r_hi_sq = r_hi * r_hi
-                neg_r = -r_f
-                for tok, agent in self.agents.items():
-                    if not agent._requires_state_update and agent._fast_state_exact == exact_mode:
-                        ax = agent._fast_pose_x
-                        ay = agent._fast_pose_y
-                    elif agent._is_stopped:
-                        ax = agent._fast_pose_x
-                        ay = agent._fast_pose_y
-                    elif agent._path is not None and getattr(agent._path, "_fast_enabled", False):
-                        p = agent._state.progress
-                        lo = agent._fast_path_start
-                        hi = agent._fast_path_end
-                        bp = lo if not (p > lo) else (hi if p > hi else p)
-                        ax, ay, _ah = agent._path._fast_interp_pose(bp)
-                    else:
-                        ac = agent.to_se2()
-                        ax = float(ac.x)
-                        ay = float(ac.y)
-                    dx = ax - ex
-                    if dx > r_f or dx < neg_r:
-                        remove_tokens.append(tok)
-                        continue
-                    dy = ay - ey
-                    if dy > r_f or dy < neg_r:
+            for tok, agent in self.agents.items():
+                ax, ay, _ah = self._resolve_agent_pose(agent, exact_mode, need_heading=False)
+                dx = ax - ex
+                dy = ay - ey
+                if finite_pos_r:
+                    if dx > r_f or dx < -r_f or dy > r_f or dy < -r_f:
                         remove_tokens.append(tok)
                         continue
                     d2 = dx * dx + dy * dy
@@ -1214,58 +1161,12 @@ class IDMAgentManager:
                         remove_tokens.append(tok)
                         continue
                     d = hypot(dx, dy)
-                    if exact_mode and abs(d - r_f) <= r_tol:
-                        m = max(abs(ax), abs(ay), abs(ex), abs(ey), r_f)
-                        exp = 0
-                        if math.isfinite(m) and (m > 1e140 or (0.0 < m < 1e-140)):
-                            _, exp = math.frexp(m)
-                        ax_s = math.ldexp(ax, -exp) if exp else ax
-                        ay_s = math.ldexp(ay, -exp) if exp else ay
-                        ex_s = math.ldexp(ex, -exp) if exp else ex
-                        ey_s = math.ldexp(ey, -exp) if exp else ey
-                        r_s = math.ldexp(r_f, -exp) if exp else r_f
-                        ddx = _dd_two_sum(ax_s, -ex_s)
-                        ddy = _dd_two_sum(ay_s, -ey_s)
-                        dx2 = _dd_mul(ddx[0], ddx[1], ddx[0], ddx[1])
-                        dy2 = _dd_mul(ddy[0], ddy[1], ddy[0], ddy[1])
-                        d2_dd = _dd_add(dx2[0], dx2[1], dy2[0], dy2[1])
-                        r2_dd = _dd_two_prod(r_s, r_s)
-                        if _dd_gt(d2_dd, r2_dd):
-                            remove_tokens.append(tok)
-                    elif d > r_f:
-                        remove_tokens.append(tok)
-            else:
-                for tok, agent in self.agents.items():
-                    if not agent._requires_state_update and agent._fast_state_exact == exact_mode:
-                        ax = agent._fast_pose_x
-                        ay = agent._fast_pose_y
-                    elif agent._is_stopped:
-                        ax = agent._fast_pose_x
-                        ay = agent._fast_pose_y
-                    elif agent._path is not None and getattr(agent._path, "_fast_enabled", False):
-                        p = agent._state.progress
-                        lo = agent._fast_path_start
-                        hi = agent._fast_path_end
-                        bp = lo if not (p > lo) else (hi if p > hi else p)
-                        ax, ay, _ah = agent._path._fast_interp_pose(bp)
-                    else:
-                        ac = agent.to_se2()
-                        ax = float(ac.x)
-                        ay = float(ac.y)
-                    dx = ax - ex
-                    dy = ay - ey
+                    is_out = _dd_dist_gt(ax, ay, ex, ey, r_f) if (exact_mode and abs(d - r_f) <= r_tol) else (d > r_f)
+                else:
                     d = hypot(dx, dy)
-                    if exact_mode and abs(d - r_f) <= r_tol:
-                        if r_f < 0.0:
-                            is_out = True
-                        elif math.isinf(r_f):
-                            is_out = False
-                        else:
-                            is_out = d > r_f
-                    else:
-                        is_out = d > r_f
-                    if is_out:
-                        remove_tokens.append(tok)
+                    is_out = True if (exact_mode and abs(d - r_f) <= r_tol and r_f < 0.0) else (False if (exact_mode and abs(d - r_f) <= r_tol and math.isinf(r_f)) else (d > r_f))
+                if is_out:
+                    remove_tokens.append(tok)
             if remove_tokens:
                 self.agent_occupancy.remove(remove_tokens)
                 pop_agent = self.agents.pop

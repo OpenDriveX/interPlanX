@@ -81,6 +81,30 @@ _PY_EGO_TYPES_FAST: Tuple[Any, ...] = (
 _WORKER_IMPORTS: Optional[Dict[str, Any]] = None
 _WORKER_MAP_CACHE: Dict[Tuple[str, str, str, Optional[str], bool], Any] = {}
 
+_MAP_PROXY_METHODS = (
+    "get_available_map_objects",
+    "get_available_raster_layers",
+    "get_raster_map_layer",
+    "get_raster_map",
+    "is_in_layer",
+    "get_all_map_objects",
+    "get_one_map_object",
+    "get_proximal_map_objects",
+    "get_map_object",
+    "get_distance_to_nearest_map_object",
+    "get_distance_to_nearest_raster_layer",
+    "get_distances_matrix_to_nearest_map_object",
+    "initialize_all_layers",
+)
+
+
+def is_native_map_enabled() -> bool:
+    """Return True when C++20 NativeCityMap backing is enabled across env flags."""
+    return all(
+        os.environ.get(k, "1") != "0"
+        for k in ("NUPLAN_FAST", "NUPLAN_FAST_CPP", "NUPLAN_FAST_NATIVE_MAP", "INTERPLAN_CPP")
+    )
+
 
 def _get_worker_imports() -> Dict[str, Any]:
     """Lazily import nuPlan map/simulation types inside the child worker after fork()."""
@@ -114,8 +138,8 @@ def _get_worker_imports() -> Dict[str, Any]:
             TrafficLightStatusType.UNKNOWN,
         )
 
-        class _WorkerLazyMapProxy(NuPlanMap):
-            """Zero-cost NuPlanMap/AbstractMap proxy exposing .map_name and lazily loading C++20 NativeCityMap/NuPlanMap."""
+        class LazyNativeMapProxy(NuPlanMap):
+            """Zero-cost NuPlanMap proxy exposing .map_name and lazily loading NativeCityMap/NuPlanMap."""
 
             def __init__(
                 self,
@@ -123,23 +147,41 @@ def _get_worker_imports() -> Dict[str, Any]:
                 map_version: str,
                 map_name: str,
                 gpkg_path: Optional[str] = None,
+                scenario: Any = None,
             ) -> None:
                 self._map_root = map_root
                 self._map_version = map_version
-                self._map_name = map_name
+                self._map_name = str(map_name)
                 self._native_gpkg_path = gpkg_path
+                self._scenario = scenario
                 self._real_map: Any = None
 
             def _ensure_real(self) -> Any:
                 rm = self._real_map
-                if rm is None:
-                    use_native = (
-                        bool(self._native_gpkg_path)
-                        and os.environ.get("NUPLAN_FAST", "1") != "0"
-                        and os.environ.get("NUPLAN_FAST_CPP", "1") != "0"
-                        and os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") != "0"
-                        and os.environ.get("INTERPLAN_CPP", "1") != "0"
-                    )
+                if rm is not None:
+                    return rm
+                sc = self._scenario
+                use_native = (
+                    bool(self._native_gpkg_path)
+                    and is_native_map_enabled()
+                    and (sc is None or getattr(sc, "_map_api", None) is None)
+                )
+                if sc is not None:
+                    if use_native and self._native_gpkg_path:
+                        try:
+                            from nuplan._fast.native_map_api import get_native_backed_map_api
+
+                            rm = get_native_backed_map_api(
+                                self._native_gpkg_path,
+                                str(getattr(sc, "_map_root", "") or self._map_root or ""),
+                                str(getattr(sc, "_map_version", "") or self._map_version or ""),
+                                self._map_name,
+                            )
+                        except Exception:
+                            rm = None
+                    if rm is None:
+                        rm = sc.map_api
+                else:
                     key = (
                         self._map_root,
                         self._map_version,
@@ -151,9 +193,7 @@ def _get_worker_imports() -> Dict[str, Any]:
                     if rm is None:
                         if use_native and self._native_gpkg_path:
                             try:
-                                from nuplan._fast.native_map_api import (
-                                    get_native_backed_map_api,
-                                )
+                                from nuplan._fast.native_map_api import get_native_backed_map_api
 
                                 rm = get_native_backed_map_api(
                                     self._native_gpkg_path,
@@ -164,62 +204,28 @@ def _get_worker_imports() -> Dict[str, Any]:
                             except Exception:
                                 rm = None
                         if rm is None:
-                            from nuplan.common.maps.nuplan_map.map_factory import (
-                                get_maps_api,
-                            )
+                            from nuplan.common.maps.nuplan_map.map_factory import get_maps_api
 
                             rm = get_maps_api(self._map_root, self._map_version, self._map_name)
                         _WORKER_MAP_CACHE[key] = rm
-                    self._real_map = rm
+                self._real_map = rm
                 return rm
 
             @property
             def map_name(self) -> str:
                 return self._map_name
 
-            def get_available_map_objects(self) -> Any:
-                return self._ensure_real().get_available_map_objects()
-
-            def get_available_raster_layers(self) -> Any:
-                return self._ensure_real().get_available_raster_layers()
-
-            def get_raster_map_layer(self, layer: Any) -> Any:
-                return self._ensure_real().get_raster_map_layer(layer)
-
-            def get_raster_map(self, layers: Any) -> Any:
-                return self._ensure_real().get_raster_map(layers)
-
-            def is_in_layer(self, point: Any, layer: Any) -> bool:
-                return self._ensure_real().is_in_layer(point, layer)
-
-            def get_all_map_objects(self, point: Any, layer: Any) -> Any:
-                return self._ensure_real().get_all_map_objects(point, layer)
-
-            def get_one_map_object(self, point: Any, layer: Any) -> Any:
-                return self._ensure_real().get_one_map_object(point, layer)
-
-            def get_proximal_map_objects(self, point: Any, radius: float, layers: Any) -> Any:
-                return self._ensure_real().get_proximal_map_objects(point, radius, layers)
-
-            def get_map_object(self, object_id: str, layer: Any) -> Any:
-                return self._ensure_real().get_map_object(object_id, layer)
-
-            def get_distance_to_nearest_map_object(self, point: Any, layer: Any) -> Any:
-                return self._ensure_real().get_distance_to_nearest_map_object(point, layer)
-
-            def get_distance_to_nearest_raster_layer(self, point: Any, layer: Any) -> Any:
-                return self._ensure_real().get_distance_to_nearest_raster_layer(point, layer)
-
-            def get_distances_matrix_to_nearest_map_object(self, points: Any, layer: Any) -> Any:
-                return self._ensure_real().get_distances_matrix_to_nearest_map_object(points, layer)
-
-            def initialize_all_layers(self) -> None:
-                self._ensure_real().initialize_all_layers()
-
             def __getattr__(self, name: str) -> Any:
                 return getattr(self._ensure_real(), name)
 
-        class _WorkerLazyDetectionsTracks(DetectionsTracks):
+        for _m_name in _MAP_PROXY_METHODS:
+            setattr(
+                LazyNativeMapProxy,
+                _m_name,
+                (lambda _n: lambda self, *a, **kw: getattr(self._ensure_real(), _n)(*a, **kw))(_m_name),
+            )
+
+        class LazyDetectionsTracks(DetectionsTracks):
             """Authentic DetectionsTracks lazily materializing C++20 frame objects on first read."""
 
             __slots__ = ("_cpp", "_cap", "_frame_kind", "_frame_idx", "_cached_to")
@@ -256,10 +262,31 @@ def _get_worker_imports() -> Dict[str, Any]:
             "PlannerInitialization": PlannerInitialization,
             "PlannerInput": PlannerInput,
             "SimulationIteration": SimulationIteration,
-            "LazyMapProxy": _WorkerLazyMapProxy,
-            "LazyDetectionsTracks": _WorkerLazyDetectionsTracks,
+            "LazyMapProxy": LazyNativeMapProxy,
+            "LazyDetectionsTracks": LazyDetectionsTracks,
         }
     return _WORKER_IMPORTS
+
+
+def _pack_planner_report_data(p_rep: Any) -> Any:
+    """Serialize PlannerReport or MLPlannerReport runtimes losslessly for IPC/return tuples."""
+    if p_rep is None:
+        return []
+    comp = list(getattr(p_rep, "compute_trajectory_runtimes", ()))
+    if hasattr(p_rep, "feature_building_runtimes") and hasattr(p_rep, "inference_runtimes"):
+        return {
+            "compute": comp,
+            "feature_building": list(p_rep.feature_building_runtimes),
+            "inference": list(p_rep.inference_runtimes),
+        }
+    return comp
+
+
+def _reset_planner_runtime_buffers(planner: Any) -> None:
+    """Clear accumulated planner runtime lists on failure so shared instances never leak dirty state."""
+    for attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
+        if hasattr(planner, attr):
+            setattr(planner, attr, [])
 
 
 def _extract_traj_step_args(
@@ -346,14 +373,20 @@ def _build_worker_history_buffer(
     cap: Any,
     info: Dict[str, Any],
     vp: VehicleParameters,
-    r2c: float,
-    v_len: float,
-    v_wid: float,
-    v_hgt: float,
-    LazyObs: Any,
-    SimHistBuf: Any,
+    *tail: Any,
 ) -> Tuple[Any, EgoState]:
     """Build exact SimulationHistoryBuffer keeping ego/obs aligned and respecting buf_size >= 1."""
+    if len(tail) == 2:
+        LazyObs, SimHistBuf = tail
+        r2c = float(vp.rear_axle_to_center)
+        v_len = float(vp.length)
+        v_wid = float(vp.width)
+        v_hgt = float(vp.height)
+    elif len(tail) == 6:
+        r2c, v_len, v_wid, v_hgt, LazyObs, SimHistBuf = tail
+    else:
+        raise TypeError(f"_build_worker_history_buffer() expected 6 or 10 arguments, got {4 + len(tail)}")
+
     buf_size = max(1, int(info["history_buffer_size"]))
     db_interval = float(info["database_interval"])
     n_pe = len(info["past_ego"])
@@ -378,6 +411,75 @@ def _build_worker_history_buffer(
     return SimHistBuf(ego_dq, obs_dq, sample_interval=db_interval), ego0
 
 
+def run_session_loop(
+    cpp: Any,
+    cap: Any,
+    info: Dict[str, Any],
+    planner: Any,
+    vp: VehicleParameters,
+    lqr_dt: float,
+    track_h: int,
+    map_proxy: Any,
+    metrics_dict: Dict[str, Any],
+    *,
+    wi: Optional[Dict[str, Any]] = None,
+    compute_metrics: bool = True,
+) -> Tuple[Any, Optional[bytes]]:
+    """Run one custom-planner simulation loop on an initialized C++20 NativeSimSession."""
+    imports = wi if wi is not None else _get_worker_imports()
+    cls_tl = imports["TrafficLightStatusData"]
+    tl_enums = imports["tl_enums"]
+    SimHistBuf = imports["SimulationHistoryBuffer"]
+    PlannerInit = imports["PlannerInitialization"]
+    PlannerIn = imports["PlannerInput"]
+    SimIter = imports["SimulationIteration"]
+    LazyObs = imports["LazyDetectionsTracks"]
+
+    r2c = float(vp.rear_axle_to_center)
+    v_len = float(vp.length)
+    v_wid = float(vp.width)
+    v_hgt = float(vp.height)
+    step_build = cpp.session_step_build_fast
+
+    history_buf, ego0 = _build_worker_history_buffer(cpp, cap, info, vp, LazyObs, SimHistBuf)
+    mg = info["mission_goal"]
+    mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
+    planner.initialize(
+        PlannerInit(
+            route_roadblock_ids=info["route_roadblock_ids"],
+            mission_goal=mission_goal,
+            map_api=map_proxy,
+        )
+    )
+
+    iter_idx = 0
+    cur_ts_us = int(ego0._time_point.time_us)
+    tl_data = cpp.session_get_traffic_lights_py(cap, 0, cur_ts_us, cls_tl, tl_enums)
+    while True:
+        p_input = PlannerIn(
+            iteration=SimIter(TimePoint(cur_ts_us), iter_idx),
+            history=history_buf,
+            traffic_light_data=tl_data,
+        )
+        trajectory = planner.compute_trajectory(p_input)
+        step_args = _extract_traj_step_args(trajectory, cur_ts_us, lqr_dt, track_h)
+        still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_build(
+            cap, step_args, vp, r2c, v_len, v_wid, v_hgt, _PY_EGO_TYPES_FAST, cls_tl, tl_enums
+        )
+        if not still_running:
+            break
+        history_buf.append(next_ego_py, LazyObs(cpp, cap, 1, next_iter))
+        iter_idx = next_iter
+        cur_ts_us = int(next_ts_us)
+        tl_data = next_tl
+
+    metric_blob: Optional[bytes] = None
+    if compute_metrics and metrics_dict.get("enabled", False):
+        metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
+
+    return _pack_planner_report_data(planner.generate_planner_report()), metric_blob
+
+
 def run_forkserver_city_chunk(
     payload: Tuple[Any, ...],
 ) -> List[Tuple[int, bool, Optional[str], float, List[float], Optional[bytes]]]:
@@ -391,90 +493,33 @@ def run_forkserver_city_chunk(
     wi = _get_worker_imports()
     cpp = _CPP
 
-    cls_tl = wi["TrafficLightStatusData"]
-    tl_enums = wi["tl_enums"]
-    SimHistBuf = wi["SimulationHistoryBuffer"]
-    PlannerInit = wi["PlannerInitialization"]
-    PlannerIn = wi["PlannerInput"]
-    SimIter = wi["SimulationIteration"]
-    LazyMap = wi["LazyMapProxy"]
-    LazyObs = wi["LazyDetectionsTracks"]
-
-    r2c = float(vp.rear_axle_to_center)
-    v_len = float(vp.length)
-    v_wid = float(vp.width)
-    v_hgt = float(vp.height)
-    get_tl_py = cpp.session_get_traffic_lights_py
-    step_build = cpp.session_step_build_fast
-
-    # Preload this worker's single city NativeMap & unique base DBs once with bounded threads!
     uniq_reqs = list(dict.fromkeys(it[2] for it in items))
     cpp.preload_native_resources([gpkg_path], uniq_reqs, map_load_threads)
 
-    map_proxy = LazyMap(map_root, map_version, map_name, gpkg_path=gpkg_path)
+    map_proxy = wi["LazyMapProxy"](map_root, map_version, map_name, gpkg_path=gpkg_path)
     out: List[Tuple[int, bool, Optional[str], float, List[float], Optional[bytes]]] = []
 
     for orig_idx, item_planner, base_db_req, spec in items:
         t_start = time.perf_counter()
         planner = shared_planner if shared_planner is not None else item_planner
-        metrics_dict = spec["metrics"]
         ctrl_cfg = spec["controller"]
-        lqr_dt = float(ctrl_cfg["lqr_dt"])
-        track_h = int(ctrl_cfg["tracking_horizon"])
         try:
             cap, info = cpp.create_sim_session(gpkg_path, base_db_req, spec, True, map_load_threads)
-            history_buf, ego0 = _build_worker_history_buffer(
-                cpp, cap, info, vp, r2c, v_len, v_wid, v_hgt, LazyObs, SimHistBuf
+            runtimes, metric_blob = run_session_loop(
+                cpp,
+                cap,
+                info,
+                planner,
+                vp,
+                float(ctrl_cfg["lqr_dt"]),
+                int(ctrl_cfg["tracking_horizon"]),
+                map_proxy,
+                spec["metrics"],
+                wi=wi,
             )
-            mg = info["mission_goal"]
-            mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-            planner.initialize(
-                PlannerInit(
-                    route_roadblock_ids=info["route_roadblock_ids"],
-                    mission_goal=mission_goal,
-                    map_api=map_proxy,
-                )
-            )
-
-            iter_idx = 0
-            cur_ts_us = int(ego0._time_point.time_us)
-            tl_data = get_tl_py(cap, 0, cur_ts_us, cls_tl, tl_enums)
-            while True:
-                p_input = PlannerIn(
-                    iteration=SimIter(TimePoint(cur_ts_us), iter_idx),
-                    history=history_buf,
-                    traffic_light_data=tl_data,
-                )
-                trajectory = planner.compute_trajectory(p_input)
-                step_args = _extract_traj_step_args(trajectory, cur_ts_us, lqr_dt, track_h)
-                still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_build(
-                    cap, step_args, vp, r2c, v_len, v_wid, v_hgt, _PY_EGO_TYPES_FAST, cls_tl, tl_enums
-                )
-                if not still_running:
-                    break
-                history_buf.append(next_ego_py, LazyObs(cpp, cap, 1, next_iter))
-                iter_idx = next_iter
-                cur_ts_us = int(next_ts_us)
-                tl_data = next_tl
-
-            metric_blob: Optional[bytes] = None
-            if metrics_dict.get("enabled", False):
-                metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
-
-            p_rep = planner.generate_planner_report()
-            if p_rep is not None and hasattr(p_rep, "feature_building_runtimes") and hasattr(p_rep, "inference_runtimes"):
-                runtimes: Any = {
-                    "compute": list(p_rep.compute_trajectory_runtimes),
-                    "feature_building": list(p_rep.feature_building_runtimes),
-                    "inference": list(p_rep.inference_runtimes),
-                }
-            else:
-                runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
             out.append((orig_idx, True, None, time.perf_counter() - t_start, runtimes, metric_blob))
         except Exception:
-            for _attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
-                if hasattr(planner, _attr):
-                    setattr(planner, _attr, [])
+            _reset_planner_runtime_buffers(planner)
             if exit_on_failure:
                 raise
             out.append((orig_idx, False, traceback.format_exc(), time.perf_counter() - t_start, [], None))

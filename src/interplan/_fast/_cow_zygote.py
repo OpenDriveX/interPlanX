@@ -40,26 +40,19 @@ _TASK_I32 = struct.Struct("<i")
 _SYNCED_ENV_PREFIXES = ("PASFLOW_", "NUPLAN_", "INTERPLAN_", "SIM_")
 
 
-def _write_exact_fd(fd: int, data: bytes) -> None:
+def _write_exact(write_fn: Any, data: bytes) -> None:
     view = memoryview(data)
     while view:
-        n = os.write(fd, view)
-        view = view[n:]
+        view = view[write_fn(view) :]
 
 
-def _write_frame_fd(fd: int, payload: bytes) -> None:
-    _write_exact_fd(fd, _HDR.pack(len(payload)))
-    if payload:
-        _write_exact_fd(fd, payload)
-
-
-def _read_exact_fd(fd: int, size: int) -> Optional[bytes]:
+def _read_exact(read_fn: Any, size: int) -> Optional[bytes]:
     if size == 0:
         return b""
     chunks: List[bytes] = []
     rem = size
     while rem > 0:
-        b = os.read(fd, rem)
+        b = read_fn(rem)
         if not b:
             return None
         chunks.append(b)
@@ -67,19 +60,22 @@ def _read_exact_fd(fd: int, size: int) -> Optional[bytes]:
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
+def _write_frame_fd(fd: int, payload: bytes) -> None:
+    _write_exact(lambda mv: os.write(fd, mv), _HDR.pack(len(payload)))
+    if payload:
+        _write_exact(lambda mv: os.write(fd, mv), payload)
+
+
 def _read_frame_fd(fd: int) -> Optional[bytes]:
-    hdr = _read_exact_fd(fd, _HDR.size)
+    hdr = _read_exact(lambda n: os.read(fd, n), _HDR.size)
     if hdr is None:
         return None
     (size,) = _HDR.unpack(hdr)
-    return _read_exact_fd(fd, size)
+    return _read_exact(lambda n: os.read(fd, n), size)
 
 
 def _send_all_sock(sock: socket.socket, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        n = sock.send(view)
-        view = view[n:]
+    _write_exact(sock.send, data)
 
 
 def _send_frame_sock(sock: socket.socket, payload: bytes) -> None:
@@ -89,17 +85,7 @@ def _send_frame_sock(sock: socket.socket, payload: bytes) -> None:
 
 
 def _recv_exact_sock(sock: socket.socket, size: int) -> Optional[bytes]:
-    if size == 0:
-        return b""
-    chunks: List[bytes] = []
-    rem = size
-    while rem > 0:
-        b = sock.recv(rem)
-        if not b:
-            return None
-        chunks.append(b)
-        rem -= len(b)
-    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    return _read_exact(sock.recv, size)
 
 
 def _os_thread_count() -> int:
@@ -136,10 +122,9 @@ def _run_child_worker(
     """Execute dynamically dispatched scenarios inside a forked worker sharing CoW resources."""
     from interplan._fast._forkserver_worker import (
         _CPP,
-        _PY_EGO_TYPES_FAST,
-        _build_worker_history_buffer,
-        _extract_traj_step_args,
         _get_worker_imports,
+        _reset_planner_runtime_buffers,
+        run_session_loop,
     )
 
     try:
@@ -161,20 +146,7 @@ def _run_child_worker(
 
         wi = _get_worker_imports()
         cpp = _CPP
-
-        cls_tl = wi["TrafficLightStatusData"]
-        tl_enums = wi["tl_enums"]
-        SimHistBuf = wi["SimulationHistoryBuffer"]
-        PlannerInit = wi["PlannerInitialization"]
-        PlannerIn = wi["PlannerInput"]
-        SimIter = wi["SimulationIteration"]
         LazyMap = wi["LazyMapProxy"]
-        LazyObs = wi["LazyDetectionsTracks"]
-
-        from nuplan.common.actor_state.state_representation import StateSE2, TimePoint
-
-        get_tl_py = cpp.session_get_traffic_lights_py
-        step_build = cpp.session_step_build_fast
 
         shared_planner = (
             preloaded_shared_planner
@@ -185,7 +157,7 @@ def _run_child_worker(
                 else None
             )
         )
-        map_proxies: Dict[Tuple[str, str, str], Any] = {}
+        map_proxies: Dict[Tuple[str, str, str, str], Any] = {}
 
         while True:
             raw_pos = _recv_exact_sock(sock, _TASK_I32.size)
@@ -198,11 +170,8 @@ def _run_child_worker(
             orig_idx, p_idx, vp_idx, map_idx, db_idx, map_root, map_version, map_name, spec = (
                 task_meta[task_pos]
             )
-            vp, r2c, v_len, v_wid, v_hgt = vp_table[vp_idx]
+            vp = vp_table[vp_idx][0]
             ctrl_cfg = spec["controller"]
-            lqr_dt = float(ctrl_cfg["lqr_dt"])
-            track_h = int(ctrl_cfg["tracking_horizon"])
-            metrics_dict = spec["metrics"]
             t_start = time.perf_counter()
             planner: Any = None
             try:
@@ -215,79 +184,28 @@ def _run_child_worker(
                 base_db_req = base_db_reqs[db_idx]
 
                 cap, info = cpp.create_sim_session(gpkg_path, base_db_req, spec, True, 1)
-                history_buf, ego0 = _build_worker_history_buffer(
-                    cpp, cap, info, vp, r2c, v_len, v_wid, v_hgt, LazyObs, SimHistBuf
-                )
-                mg = info["mission_goal"]
-                mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-
                 mkey = (map_root, map_version, map_name, gpkg_path)
                 mproxy = map_proxies.get(mkey)
                 if mproxy is None:
                     mproxy = LazyMap(map_root, map_version, map_name, gpkg_path=gpkg_path)
                     map_proxies[mkey] = mproxy
 
-                planner.initialize(
-                    PlannerInit(
-                        route_roadblock_ids=info["route_roadblock_ids"],
-                        mission_goal=mission_goal,
-                        map_api=mproxy,
-                    )
+                runtimes, metric_blob = run_session_loop(
+                    cpp,
+                    cap,
+                    info,
+                    planner,
+                    vp,
+                    float(ctrl_cfg["lqr_dt"]),
+                    int(ctrl_cfg["tracking_horizon"]),
+                    mproxy,
+                    spec["metrics"],
+                    wi=wi,
                 )
-
-                iter_idx = 0
-                cur_ts_us = int(ego0._time_point.time_us)
-                tl_data = get_tl_py(cap, 0, cur_ts_us, cls_tl, tl_enums)
-                while True:
-                    p_input = PlannerIn(
-                        iteration=SimIter(TimePoint(cur_ts_us), iter_idx),
-                        history=history_buf,
-                        traffic_light_data=tl_data,
-                    )
-                    trajectory = planner.compute_trajectory(p_input)
-                    step_args = _extract_traj_step_args(trajectory, cur_ts_us, lqr_dt, track_h)
-                    still_running, next_iter, next_ts_us, next_ego_py, next_tl = step_build(
-                        cap,
-                        step_args,
-                        vp,
-                        r2c,
-                        v_len,
-                        v_wid,
-                        v_hgt,
-                        _PY_EGO_TYPES_FAST,
-                        cls_tl,
-                        tl_enums,
-                    )
-                    if not still_running:
-                        break
-                    history_buf.append(next_ego_py, LazyObs(cpp, cap, 1, next_iter))
-                    iter_idx = next_iter
-                    cur_ts_us = int(next_ts_us)
-                    tl_data = next_tl
-
-                metric_blob: Optional[bytes] = None
-                if metrics_dict.get("enabled", False):
-                    metric_blob = cpp.session_compute_metrics_blob(cap, metrics_dict)
-
-                p_rep = planner.generate_planner_report()
-                if (
-                    p_rep is not None
-                    and hasattr(p_rep, "feature_building_runtimes")
-                    and hasattr(p_rep, "inference_runtimes")
-                ):
-                    runtimes: Any = {
-                        "compute": list(p_rep.compute_trajectory_runtimes),
-                        "feature_building": list(p_rep.feature_building_runtimes),
-                        "inference": list(p_rep.inference_runtimes),
-                    }
-                else:
-                    runtimes = list(p_rep.compute_trajectory_runtimes) if p_rep is not None else []
                 row = (orig_idx, True, None, time.perf_counter() - t_start, runtimes, metric_blob)
             except Exception:
                 if planner is not None:
-                    for _attr in ("_compute_trajectory_runtimes", "_feature_building_runtimes", "_inference_runtimes"):
-                        if hasattr(planner, _attr):
-                            setattr(planner, _attr, [])
+                    _reset_planner_runtime_buffers(planner)
                 row = (orig_idx, False, traceback.format_exc(), time.perf_counter() - t_start, [], None)
 
             _send_frame_sock(sock, pickle.dumps(("row", row), protocol=pickle.HIGHEST_PROTOCOL))
@@ -366,7 +284,7 @@ def _wait_single_thread(timeout_s: float = 0.15) -> int:
 
 def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
     """Main loop of the strictly single-threaded C++20 CoW zygote process."""
-    from interplan._fast._forkserver_worker import _CPP, _get_worker_imports
+    from interplan._fast._forkserver_worker import _CPP, _get_worker_imports, is_native_map_enabled
 
     loaded_main_files: Dict[str, Tuple[int, int]] = {}
     injected_main_keys: set[str] = set()
@@ -382,22 +300,10 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             return None
 
     def _filter_unloaded(paths: Sequence[str], cache: Dict[str, Tuple[int, int, int]]) -> List[str]:
-        todo: List[str] = []
-        for g in paths:
-            sig = _gpkg_sig(g)
-            if sig is None or cache.get(g) != sig:
-                todo.append(g)
-        return todo
+        return [g for g in paths if (sig := _gpkg_sig(g)) is None or cache.get(g) != sig]
 
     def _get_np_cpp_if_enabled(want: bool, gpkgs: Sequence[str]) -> Any:
-        if (
-            not want
-            or not gpkgs
-            or os.environ.get("NUPLAN_FAST", "1") == "0"
-            or os.environ.get("NUPLAN_FAST_CPP", "1") == "0"
-            or os.environ.get("NUPLAN_FAST_NATIVE_MAP", "1") == "0"
-            or os.environ.get("INTERPLAN_CPP", "1") == "0"
-        ):
+        if not want or not gpkgs or not is_native_map_enabled():
             return None
         try:
             from nuplan._fast import _fast_sim_cpp as _np_cpp  # type: ignore[attr-defined]
@@ -426,12 +332,10 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             def _load_ip() -> None:
                 try:
                     load_ms_box[0] = float(_CPP.preload_native_resources(ip_gpkgs, db_reqs, t_each))
-                    # Only record files that actually exist; reset tracking if exceeding C++ 8-entry LRU cache.
                     if len(preloaded_ip_gpkgs) + len(ip_gpkgs) > 8:
                         preloaded_ip_gpkgs.clear()
                     for g in ip_gpkgs:
-                        sig = _gpkg_sig(g)
-                        if sig is not None:
+                        if (sig := _gpkg_sig(g)) is not None:
                             preloaded_ip_gpkgs[g] = sig
                 except BaseException as exc:
                     load_exc.append(exc)
@@ -445,8 +349,7 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                 try:
                     if np_cpp_mod.preload_native_city_maps_c(np_gpkgs, t_each, True):
                         for g in np_gpkgs:
-                            sig = _gpkg_sig(g)
-                            if sig is not None:
+                            if (sig := _gpkg_sig(g)) is not None:
                                 preloaded_np_gpkgs[g] = sig
                 except Exception:
                     pass
@@ -457,6 +360,58 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
 
         return threads, load_ms_box, load_exc
 
+    def _prepare_zygote_step(
+        params: Dict[str, Any],
+        raw_gpkgs: Sequence[str],
+        db_reqs: Any,
+        cpp_threads: int,
+    ) -> Tuple[List[threading.Thread], List[float], List[BaseException]]:
+        aff: Optional[List[int]] = params.get("affinity")
+        if aff and hasattr(os, "sched_setaffinity"):
+            try:
+                os.sched_setaffinity(0, aff)
+            except OSError:
+                pass
+        _sync_child_env(params.get("env_updates", {}))
+        existing_sp = set(sys.path)
+        for p in params.get("sys_path", ()):
+            if p not in existing_sp:
+                sys.path.append(p)
+                existing_sp.add(p)
+
+        ip_todo = _filter_unloaded(raw_gpkgs, preloaded_ip_gpkgs)
+        want_np = bool(params.get("preload_nuplan_map", False))
+        np_todo = _filter_unloaded(raw_gpkgs, preloaded_np_gpkgs) if want_np else []
+        loaders, ms_box, exc_list = _start_parallel_native_preloads(
+            ip_todo,
+            db_reqs,
+            np_todo,
+            _get_np_cpp_if_enabled(want_np, np_todo),
+            cpp_threads,
+        )
+
+        _get_worker_imports()
+        if bool(params.get("preload_torch", False)) and "torch" not in sys.modules:
+            try:
+                import torch as _torch
+
+                if hasattr(_torch, "set_num_threads"):
+                    _torch.set_num_threads(1)
+                if hasattr(_torch, "set_num_interop_threads"):
+                    try:
+                        _torch.set_num_interop_threads(1)
+                    except RuntimeError:
+                        pass
+            except Exception:
+                pass
+        for mname in params.get("preload_modules", ()):
+            if mname and mname != "__main__" and mname not in sys.modules:
+                try:
+                    importlib.import_module(mname)
+                except Exception:
+                    pass
+        return loaders, ms_box, exc_list
+
     while True:
         raw_req = _read_frame_fd(req_fd)
         if raw_req is None:
@@ -465,56 +420,10 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             msg = pickle.loads(raw_req)
             if isinstance(msg, tuple) and len(msg) == 2 and msg[0] == "prewarm":
                 pw = msg[1]
-                pw_aff: Optional[List[int]] = pw.get("affinity")
-                if pw_aff and hasattr(os, "sched_setaffinity"):
-                    try:
-                        os.sched_setaffinity(0, pw_aff)
-                    except OSError:
-                        pass
-                _sync_child_env(pw.get("env_updates", {}))
-                existing_sp = set(sys.path)
-                for p in pw.get("sys_path", ()):
-                    if p not in existing_sp:
-                        sys.path.append(p)
-                        existing_sp.add(p)
-
                 pw_gpkgs = [g for g in pw.get("gpkg_paths", ()) if g]
-                pw_ip_gpkgs = _filter_unloaded(pw_gpkgs, preloaded_ip_gpkgs)
-                pw_want_np = bool(pw.get("preload_nuplan_map", False))
-                pw_np_gpkgs = _filter_unloaded(pw_gpkgs, preloaded_np_gpkgs) if pw_want_np else []
-                pw_np_cpp = _get_np_cpp_if_enabled(pw_want_np, pw_np_gpkgs)
-                pw_threads = max(1, int(pw.get("cpp_threads", 8)))
-
-                # Overlap BOTH interPlan C++ map preload AND nuPlan C++ map+feature preload
-                # concurrently with Python/PyTorch/user-module imports!
-                pw_loaders, _, _ = _start_parallel_native_preloads(
-                    pw_ip_gpkgs,
-                    [],
-                    pw_np_gpkgs,
-                    pw_np_cpp,
-                    pw_threads,
+                pw_loaders, _, _ = _prepare_zygote_step(
+                    pw, pw_gpkgs, [], max(1, int(pw.get("cpp_threads", 8)))
                 )
-
-                _get_worker_imports()
-                if bool(pw.get("preload_torch", False)) and "torch" not in sys.modules:
-                    try:
-                        import torch as _torch
-
-                        if hasattr(_torch, "set_num_threads"):
-                            _torch.set_num_threads(1)
-                        if hasattr(_torch, "set_num_interop_threads"):
-                            try:
-                                _torch.set_num_interop_threads(1)
-                            except RuntimeError:
-                                pass
-                    except Exception:
-                        pass
-                for mname in pw.get("preload_modules", ()):
-                    if mname and mname != "__main__" and mname not in sys.modules:
-                        try:
-                            importlib.import_module(mname)
-                        except Exception:
-                            pass
                 for th in pw_loaders:
                     th.join()
                 try:
@@ -523,7 +432,6 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                         pickle.dumps(("prewarm_ok", _os_thread_count()), protocol=pickle.HIGHEST_PROTOCOL),
                     )
                 except OSError:
-                    # Parent closed pipe during shutdown while prewarm was in flight -> exit cleanly.
                     break
                 continue
 
@@ -541,60 +449,10 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             exit_on_failure: bool = bool(req.get("exit_on_failure", False))
             worker_sys_path: List[str] = req["sys_path"]
             worker_env_updates: Dict[str, str] = req["env_updates"]
-            preload_torch: bool = bool(req.get("preload_torch", False))
-            preload_nuplan_map: bool = bool(req.get("preload_nuplan_map", False))
-            preload_modules: List[str] = list(req.get("preload_modules", ()))
-            affinity: Optional[List[int]] = req.get("affinity")
 
-            if affinity and hasattr(os, "sched_setaffinity"):
-                try:
-                    os.sched_setaffinity(0, affinity)
-                except OSError:
-                    pass
-
-            _sync_child_env(worker_env_updates)
-
-            existing_sp = set(sys.path)
-            for p in worker_sys_path:
-                if p not in existing_sp:
-                    sys.path.append(p)
-                    existing_sp.add(p)
-
-            ip_gpkgs_todo = _filter_unloaded(gpkg_paths, preloaded_ip_gpkgs)
-            np_gpkgs_todo = _filter_unloaded(gpkg_paths, preloaded_np_gpkgs) if preload_nuplan_map else []
-            np_cpp_mod = _get_np_cpp_if_enabled(preload_nuplan_map, np_gpkgs_todo)
-
-            # Launch BOTH interPlan C++ map/DB preload AND nuPlan C++ map+feature preload in parallel
-            # alongside any remaining Python/PyTorch/user-module imports!
-            batch_loaders, load_ms_box, load_exc = _start_parallel_native_preloads(
-                ip_gpkgs_todo,
-                base_db_reqs,
-                np_gpkgs_todo,
-                np_cpp_mod,
-                cpp_threads,
+            batch_loaders, load_ms_box, load_exc = _prepare_zygote_step(
+                req, gpkg_paths, base_db_reqs, cpp_threads
             )
-
-            # 1. Preload thread-free Python & user planner modules ONCE before fork() (CoW shared!).
-            _get_worker_imports()
-            if preload_torch and "torch" not in sys.modules:
-                try:
-                    import torch as _torch
-
-                    if hasattr(_torch, "set_num_threads"):
-                        _torch.set_num_threads(1)
-                    if hasattr(_torch, "set_num_interop_threads"):
-                        try:
-                            _torch.set_num_interop_threads(1)
-                        except RuntimeError:
-                            pass
-                except Exception:
-                    pass
-            for mname in preload_modules:
-                if mname and mname != "__main__" and mname not in sys.modules:
-                    try:
-                        importlib.import_module(mname)
-                    except Exception:
-                        pass
 
             # Execute __main__ script ONCE before fork() (CoW-shared, avoids N-way re-imports & BrokenPipe!).
             child_main_file: Optional[str] = None

@@ -974,6 +974,7 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                                 progress = 0.0
                     # Get pose from progress
                     bl = lane.baseline_path
+                    pose = None
                     if fast_mode and not exact_mode:
                         bl_id = id(bl)
                         cap_info = algo_cap_cache.get(bl_id)
@@ -990,27 +991,20 @@ class ModifiedNuPlanScenario(NuPlanScenario):
                             px, py = interp_fn(cap, float(progress))
                             gx, gy, hdg = nearest_fn(cap, px, py, dist_hdg)
                             pose = _StateSE2(gx, gy, hdg)
-                        else:
-                            position = bl.linestring.interpolate(progress)
-                            pose = bl.get_nearest_pose_from_position(position)
-                    else:
-                        position = bl.linestring.interpolate(progress)
-                        pose = bl.get_nearest_pose_from_position(position)
+                    if pose is None:
+                        pose = bl.get_nearest_pose_from_position(bl.linestring.interpolate(progress))
                 else:
                     pose = agent.center
                 # Create new agent from pose and add to list
-                if fast_mode:
-                    md_copy = _fast_clone_metadata(agent.metadata)
-                    if md_copy is not None:
-                        new_agent = AgentState(
-                            tracked_object_type=agent.tracked_object_type,
-                            oriented_box=OrientedBox.from_new_pose(agent.box, pose),
-                            velocity=agent.velocity,
-                            angular_velocity=agent.angular_velocity,
-                            metadata=md_copy,
-                        )
-                    else:
-                        new_agent = Agent.from_new_pose(agent, pose)
+                md_copy = _fast_clone_metadata(agent.metadata) if fast_mode else None
+                if md_copy is not None:
+                    new_agent = AgentState(
+                        tracked_object_type=agent.tracked_object_type,
+                        oriented_box=OrientedBox.from_new_pose(agent.box, pose),
+                        velocity=agent.velocity,
+                        angular_velocity=agent.angular_velocity,
+                        metadata=md_copy,
+                    )
                 else:
                     new_agent = Agent.from_new_pose(agent, pose)
                 tracked_objects_list.append(new_agent)
