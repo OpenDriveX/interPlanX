@@ -21,7 +21,7 @@ try:
     )
 
     HAS_NUPLAN_METRIC_HANDOFF = True
-except ImportError:  # nuplan-devkitX <= 0.2.1 compatibility (e.g. PaSFlow/.venv)
+except ImportError:  # nuplan-devkitX <= 0.2.1 compatibility
     HAS_NUPLAN_METRIC_HANDOFF = False
 
     def is_metric_file_handoff_active(_metric_dir: Path) -> bool:  # type: ignore[misc]
@@ -1011,8 +1011,8 @@ def execute_native_interplan_batch(
     """Run an eligible batch of interPlanX simulations + metrics on the C++20 native engine.
 
     - Built-in ``IDMMobilPlanner`` batches (CPU) run 100% inside C++20 threads.
-    - Arbitrary external custom ``AbstractPlanner`` batches (CPU, GPU PyTorch models,
-      PaSFlow / SHM GPU server, batched or unbatched) run on the exact same C++20
+    - Arbitrary external custom ``AbstractPlanner`` batches (CPU, GPU PyTorch/JAX/NumPy
+      models, external SHM GPU server, batched or unbatched) run on the exact same C++20
       ``NativeSimSession`` + C++20 ``MetricsEngine`` with hardware-adaptive execution.
     """
     from nuplan._fast.config import is_exact_math_mode

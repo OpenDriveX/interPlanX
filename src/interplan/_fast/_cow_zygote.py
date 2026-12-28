@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import atexit
 import importlib
+import io
 import os
 import pickle
 import runpy
@@ -37,7 +38,38 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _HDR = struct.Struct("<Q")
 _TASK_I32 = struct.Struct("<i")
-_SYNCED_ENV_PREFIXES = ("PASFLOW_", "NUPLAN_", "INTERPLAN_", "SIM_")
+_SYNCED_ENV_PREFIXES: Tuple[str, ...] = ("NUPLAN_", "INTERPLAN_", "SIM_")
+_COW_ASSET_TAG = "interplan_cow_asset"
+
+
+def get_synced_env_prefixes(extra_raw: Optional[str] = None) -> Tuple[str, ...]:
+    """Return tracked env-var prefixes, extending defaults with optional ``INTERPLAN_SYNCED_ENV_PREFIXES``."""
+    raw = os.environ.get("INTERPLAN_SYNCED_ENV_PREFIXES", "") if extra_raw is None else extra_raw
+    if not raw or not raw.strip():
+        return _SYNCED_ENV_PREFIXES
+    extras = [p.strip() for p in raw.split(",") if p.strip()]
+    if not extras:
+        return _SYNCED_ENV_PREFIXES
+    return tuple(dict.fromkeys((*_SYNCED_ENV_PREFIXES, *extras)))
+
+
+class _SharedAssetUnpickler(pickle.Unpickler):
+    """Unpickler resolving pre-fork CoW-shared read-only model assets by integer slot."""
+
+    def __init__(self, bio: io.BytesIO, shared_assets: Sequence[Any]) -> None:
+        super().__init__(bio)
+        self._shared_assets = shared_assets
+
+    def persistent_load(self, pid: Any) -> Any:
+        if isinstance(pid, tuple) and len(pid) == 2 and pid[0] == _COW_ASSET_TAG:
+            return self._shared_assets[int(pid[1])]
+        raise pickle.UnpicklingError(f"unsupported persistent id: {pid!r}")
+
+
+def _loads_with_shared_assets(data: bytes, shared_assets: Sequence[Any]) -> Any:
+    if not shared_assets:
+        return pickle.loads(data)
+    return _SharedAssetUnpickler(io.BytesIO(data), shared_assets).load()
 
 
 def _write_exact(write_fn: Any, data: bytes) -> None:
@@ -99,8 +131,16 @@ def _os_thread_count() -> int:
 
 def _sync_child_env(worker_env_updates: Dict[str, str]) -> None:
     """Sync tracked environment prefixes in a child worker (setting present and deleting removed keys)."""
+    prefixes = tuple(
+        dict.fromkeys(
+            (
+                *get_synced_env_prefixes(),
+                *get_synced_env_prefixes(worker_env_updates.get("INTERPLAN_SYNCED_ENV_PREFIXES", "")),
+            )
+        )
+    )
     for k in list(os.environ.keys()):
-        if k.startswith(_SYNCED_ENV_PREFIXES) and k not in worker_env_updates:
+        if k.startswith(prefixes) and k not in worker_env_updates:
             os.environ.pop(k, None)
     for k, v in worker_env_updates.items():
         os.environ[k] = v
@@ -114,6 +154,7 @@ def _run_child_worker(
     planner_table: List[bytes],
     shared_planner_idx: Optional[int],
     preloaded_shared_planner: Optional[Any],
+    preloaded_shared_assets: Sequence[Any],
     planner_main_file: Optional[str],
     task_meta: List[Tuple[int, int, int, int, int, str, str, str, Dict[str, Any]]],
     worker_sys_path: List[str],
@@ -152,7 +193,7 @@ def _run_child_worker(
             preloaded_shared_planner
             if preloaded_shared_planner is not None
             else (
-                pickle.loads(planner_table[shared_planner_idx])
+                _loads_with_shared_assets(planner_table[shared_planner_idx], preloaded_shared_assets)
                 if shared_planner_idx is not None
                 else None
             )
@@ -178,7 +219,7 @@ def _run_child_worker(
                 planner = (
                     shared_planner
                     if shared_planner is not None
-                    else pickle.loads(planner_table[p_idx])
+                    else _loads_with_shared_assets(planner_table[p_idx], preloaded_shared_assets)
                 )
                 gpkg_path = gpkg_paths[map_idx]
                 base_db_req = base_db_reqs[db_idx]
@@ -487,11 +528,18 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                 raise load_exc[0]
             load_ms = load_ms_box[0]
 
-            # 2c. Pre-fork unpickle shared planner ONCE so all CoW workers share PyTorch model weights!
+            # 2c. Pre-fork unpickle shared read-only assets & shared planner ONCE so all CoW workers
+            # share model weights in RAM with zero per-worker duplication!
+            shared_assets_raw: Sequence[bytes] = req.get("shared_assets", ())
+            preloaded_shared_assets: List[Any] = []
+            if shared_assets_raw:
+                preloaded_shared_assets = [pickle.loads(ab) for ab in shared_assets_raw]
             preloaded_shared_planner: Optional[Any] = None
             if shared_planner_idx is not None and task_meta and _wait_single_thread() <= 1:
                 try:
-                    preloaded_shared_planner = pickle.loads(planner_table[shared_planner_idx])
+                    preloaded_shared_planner = _loads_with_shared_assets(
+                        planner_table[shared_planner_idx], preloaded_shared_assets
+                    )
                 except Exception:
                     preloaded_shared_planner = None
 
@@ -566,6 +614,7 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
                             planner_table,
                             shared_planner_idx,
                             preloaded_shared_planner,
+                            preloaded_shared_assets,
                             child_main_file,
                             task_meta,
                             worker_sys_path,
@@ -727,6 +776,7 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             planner_table = []
             task_meta = []
             preloaded_shared_planner = None
+            preloaded_shared_assets = []
             all_rows = []
 
 

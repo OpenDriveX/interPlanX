@@ -43,6 +43,7 @@ _OBJ_TYPES_TUP: Tuple[TrackedObjectType, ...] = (
     TrackedObjectType.BARRIER,
     TrackedObjectType.CZONE_SIGN,
     TrackedObjectType.GENERIC_OBJECT,
+    TrackedObjectType.EGO,
 )
 
 _CAT_STRS_TUP: Tuple[str, ...] = (
@@ -53,6 +54,7 @@ _CAT_STRS_TUP: Tuple[str, ...] = (
     "barrier",
     "czone_sign",
     "generic_object",
+    "ego",
 )
 
 _PY_OBS_TYPES_FAST: Tuple[Any, ...] = (
@@ -80,6 +82,7 @@ _PY_EGO_TYPES_FAST: Tuple[Any, ...] = (
 # Populated lazily INSIDE each forked child worker (AFTER fork!), never in the zygote!
 _WORKER_IMPORTS: Optional[Dict[str, Any]] = None
 _WORKER_MAP_CACHE: Dict[Tuple[str, str, str, Optional[str], bool], Any] = {}
+_INTERP_TRAJ_CLS: Any = None
 
 _MAP_PROXY_METHODS = (
     "get_available_map_objects",
@@ -322,15 +325,20 @@ def _extract_traj_step_args(
     states = None
     # For non-InterpolatedTrajectory custom AbstractTrajectory subclasses that implement custom
     # non-linear interpolation in get_state_at_times(), query exact LQR tracking times directly!
-    from nuplan.planning.simulation.trajectory.interpolated_trajectory import (
-        InterpolatedTrajectory,
-    )
+    global _INTERP_TRAJ_CLS
+    interp_cls = _INTERP_TRAJ_CLS
+    if interp_cls is None:
+        from nuplan.planning.simulation.trajectory.interpolated_trajectory import (
+            InterpolatedTrajectory as interp_cls,
+        )
+
+        _INTERP_TRAJ_CLS = interp_cls
 
     if (
         cur_ts_us is not None
         and lqr_dt is not None
         and tracking_horizon is not None
-        and not isinstance(trajectory, InterpolatedTrajectory)
+        and not isinstance(trajectory, interp_cls)
         and callable(getattr(trajectory, "get_state_at_times", None))
     ):
         try:
@@ -455,6 +463,8 @@ def run_session_loop(
     iter_idx = 0
     cur_ts_us = int(ego0._time_point.time_us)
     tl_data = cpp.session_get_traffic_lights_py(cap, 0, cur_ts_us, cls_tl, tl_enums)
+    ego_dq = history_buf._ego_state_buffer
+    obs_dq = history_buf._observations_buffer
     while True:
         p_input = PlannerIn(
             iteration=SimIter(TimePoint(cur_ts_us), iter_idx),
@@ -468,7 +478,8 @@ def run_session_loop(
         )
         if not still_running:
             break
-        history_buf.append(next_ego_py, LazyObs(cpp, cap, 1, next_iter))
+        ego_dq.append(next_ego_py)
+        obs_dq.append(LazyObs(cpp, cap, 1, next_iter))
         iter_idx = next_iter
         cur_ts_us = int(next_ts_us)
         tl_data = next_tl

@@ -44,7 +44,7 @@ class GpuSnapshot:
 class CustomExecutionPlan:
     """Resolved execution plan for arbitrary custom user planners on native C++20 sim+metrics."""
 
-    backend: str  # "sequential" | "cow_zygote" | "fork_cow" | "forkserver" | "thread_pool" | "gpu_pipeline" | "ray_worker_native"
+    backend: str  # "sequential" | "cow_zygote" | "fork_cow" | "forkserver" | "thread_pool" | "gpu_pipeline" | "multi_gpu_spawn" | "ray_worker_native"
     num_workers: int
     cpp_threads: int
     batch_size: int
@@ -276,7 +276,38 @@ def _planner_uses_cuda(planner: Any) -> bool:
 
 def _has_external_shm_gpu_server() -> bool:
     """Return True if an external SHM GPU inference server is active (workers stay pure CPU!)."""
-    return bool(os.environ.get("PASFLOW_GPU_SERVER_SOCK", "").strip())
+    return bool(
+        os.environ.get("INTERPLAN_GPU_SERVER_SOCK", "").strip()
+        or os.environ.get("NUPLAN_GPU_SERVER_SOCK", "").strip()
+    )
+
+
+def _probe_multi_gpu_workers(
+    worker: Any,
+    num_cpus: Optional[int],
+    num_scenarios: int,
+) -> Tuple[int, list[str]]:
+    """Probe visible quiet GPUs without initializing CUDA in parent and size pinned GPU workers."""
+    if _visible_cuda_env_empty() or num_scenarios < 2:
+        return 1, []
+    try:
+        from nuplan._fast.external_eval import (
+            _probe_visible_gpus_without_cuda_init,
+            _resolve_external_gpu_workers,
+        )
+
+        gpu_info = _probe_visible_gpus_without_cuda_init()
+        if not gpu_info:
+            return 1, []
+        if isinstance(worker, SingleMachineParallelExecutor):
+            return _resolve_external_gpu_workers(worker, num_cpus, num_scenarios, gpu_info)
+        eligible = [(tok, fg) for tok, fg in gpu_info if fg >= 3.5]
+        if not eligible:
+            eligible = [max(gpu_info, key=lambda pair: pair[1])]
+        n_w = max(1, min(len(eligible), num_scenarios))
+        return n_w, [tok for tok, _ in eligible[:n_w]]
+    except Exception:
+        return 1, []
 
 
 def _compute_conservative_cow_workers(num_scenarios: int, num_cpus: Optional[int]) -> int:
@@ -367,9 +398,10 @@ def resolve_custom_execution_plan(
         "fork_cow",
         "thread_pool",
         "gpu_pipeline",
+        "multi_gpu_spawn",
         "ray_worker_native",
     ):
-        dev = "cuda" if uses_gpu else "cpu"
+        dev = "cuda" if (uses_gpu or env_mode == "multi_gpu_spawn") else "cpu"
         bs = resolve_batch_size(n_sc, device=dev)
         safe_cpu_fallback = "thread_pool" if distinct_planners else "sequential"
         if env_mode == "fork_cow" and not is_fork_safe():
@@ -387,6 +419,22 @@ def resolve_custom_execution_plan(
             env_mode = "gpu_pipeline" if uses_gpu else safe_cpu_fallback
         elif env_mode == "thread_pool" and not distinct_planners:
             env_mode = "sequential"
+        elif env_mode == "multi_gpu_spawn":
+            if cuda_init or n_sc < 2 or not _planners_picklable_for_forkserver(runners):
+                env_mode = "gpu_pipeline"
+            else:
+                mg_w, mg_gpus = _probe_multi_gpu_workers(worker, num_cpus, n_sc)
+                if mg_w < 2 or not mg_gpus:
+                    env_mode = "gpu_pipeline"
+                else:
+                    return CustomExecutionPlan(
+                        backend="multi_gpu_spawn",
+                        num_workers=mg_w,
+                        cpp_threads=max(2, min(8, cpp_threads)),
+                        batch_size=bs,
+                        device="cuda",
+                        manual_override=True,
+                    )
         return CustomExecutionPlan(
             backend=env_mode,
             num_workers=1 if env_mode == "sequential" else workers,
@@ -409,10 +457,30 @@ def resolve_custom_execution_plan(
         )
 
     # Direct GPU planner (without external SHM GPU server): NEVER fork a CUDA context!
-    # Use C++20 pipelined wave overlapping background C++20 threads with GPU inference.
+    # When multiple quiet GPUs are available and CUDA is uninitialized in parent, spawn 1
+    # pinned worker per GPU (running full C++20/GPU pipelining inside each worker); otherwise
+    # run in-process C++20/GPU pipelined execution.
     if uses_gpu:
         bs = resolve_batch_size(n_sc, device="cuda")
         pipe_threads = max(2, min(16, cpp_threads))
+        if (
+            not cuda_init
+            and n_sc >= 8
+            and not (0.0 < req_gpus < 1.0)
+            and isinstance(worker, SingleMachineParallelExecutor)
+            and worker.use_process_pool
+            and _planners_picklable_for_forkserver(runners)
+        ):
+            mg_w, mg_gpus = _probe_multi_gpu_workers(worker, num_cpus, n_sc)
+            if mg_w >= 2 and len(set(mg_gpus)) >= 2:
+                return CustomExecutionPlan(
+                    backend="multi_gpu_spawn",
+                    num_workers=mg_w,
+                    cpp_threads=max(2, min(8, pipe_threads)),
+                    batch_size=bs,
+                    device="cuda",
+                    manual_override=manual_w,
+                )
         return CustomExecutionPlan(
             backend="gpu_pipeline",
             num_workers=pipe_threads,
@@ -422,7 +490,7 @@ def resolve_custom_execution_plan(
             manual_override=manual_w,
         )
 
-    # Pure-CPU custom planner OR external SHM GPU server (e.g., PaSFlow Hyper-Q):
+    # Pure-CPU custom planner OR external SHM GPU server:
     # Prioritize 100% deadlock-free process parallelism with 1x shared CoW NativeMaps!
     want_proc_pool = True
     mp_start = "auto"

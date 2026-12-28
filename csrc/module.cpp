@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1097,12 +1099,52 @@ struct SessionHolder {
     std::unordered_map<int64_t, PyObject*> py_lc_fid_cache;
     std::unordered_map<int64_t, PyObject*> py_ts_int_cache;
     std::unordered_map<int64_t, PyObject*> py_ts_tp_cache;
+    std::vector<PlannedTrajSample> traj_scratch;
+
+    bool vp_floats_ready = false;
+    double cached_r2c = 0.0;
+    double cached_len = 0.0;
+    double cached_wid = 0.0;
+    double cached_hgt = 0.0;
+    PyObject* py_r2c = nullptr;
+    PyObject* py_len = nullptr;
+    PyObject* py_wid = nullptr;
+    PyObject* py_hgt = nullptr;
 
     ~SessionHolder() {
         for (PyObject* o : py_tok_strs) Py_XDECREF(o);
         for (auto& kv : py_lc_fid_cache) Py_XDECREF(kv.second);
         for (auto& kv : py_ts_int_cache) Py_XDECREF(kv.second);
         for (auto& kv : py_ts_tp_cache) Py_XDECREF(kv.second);
+        Py_XDECREF(py_r2c);
+        Py_XDECREF(py_len);
+        Py_XDECREF(py_wid);
+        Py_XDECREF(py_hgt);
+    }
+
+    bool ensure_vp_floats(double r2c, double length, double width, double height) {
+        if (vp_floats_ready && cached_r2c == r2c && cached_len == length &&
+            cached_wid == width && cached_hgt == height) {
+            return true;
+        }
+        PyObject* nr = PyFloat_FromDouble(r2c);
+        PyObject* nl = PyFloat_FromDouble(length);
+        PyObject* nw = PyFloat_FromDouble(width);
+        PyObject* nh = PyFloat_FromDouble(height);
+        if (!nr || !nl || !nw || !nh) {
+            Py_XDECREF(nr); Py_XDECREF(nl); Py_XDECREF(nw); Py_XDECREF(nh);
+            return false;
+        }
+        Py_XDECREF(py_r2c); py_r2c = nr;
+        Py_XDECREF(py_len); py_len = nl;
+        Py_XDECREF(py_wid); py_wid = nw;
+        Py_XDECREF(py_hgt); py_hgt = nh;
+        cached_r2c = r2c;
+        cached_len = length;
+        cached_wid = width;
+        cached_hgt = height;
+        vp_floats_ready = true;
+        return true;
     }
 
     PyObject* get_lc_fid(int64_t fid) {
@@ -1385,12 +1427,11 @@ PyObject* py_session_step_arrays(PyObject* /*self*/, PyObject* args) {
     auto* holder = static_cast<SessionHolder*>(PyCapsule_GetPointer(cap, kSessionCapsuleName));
     if (!holder) return nullptr;
 
-    std::vector<PlannedTrajSample> traj;
-    if (!parse_traj_buffers(o_t, o_a, o_b, o_c, traj)) return nullptr;
+    if (!parse_traj_buffers(o_t, o_a, o_b, o_c, holder->traj_scratch)) return nullptr;
 
     bool still_running = false;
     Py_BEGIN_ALLOW_THREADS
-    still_running = holder->session.step(traj);
+    still_running = holder->session.step(holder->traj_scratch);
     Py_END_ALLOW_THREADS
 
     if (!still_running && !holder->session.error().empty()) {
@@ -1519,8 +1560,10 @@ struct FastPyKeys {
     PyObject* past_trajectory = nullptr;
     PyObject* velocity = nullptr;
     PyObject* tracked_objects = nullptr;
+    PyObject* _ranges_per_type = nullptr;
     PyObject* _vehicle_parameters = nullptr;
     PyObject* _exact_rear_axle = nullptr;
+    PyObject* rear_axle = nullptr;
     PyObject* _rear_axle_to_center_dist = nullptr;
     PyObject* _angular_acceleration = nullptr;
     PyObject* _rear_axle_velocity_2d = nullptr;
@@ -1534,6 +1577,7 @@ struct FastPyKeys {
     PyObject* status = nullptr;
     PyObject* lane_connector_id = nullptr;
     PyObject* timestamp = nullptr;
+    PyObject* f_zero = nullptr;
 
     void init() {
         if (ready) return;
@@ -1549,8 +1593,9 @@ struct FastPyKeys {
         instance_token = I("instance_token"); _tracked_object_type = I("_tracked_object_type");
         _box = I("_box"); _velocity = I("_velocity"); _angular_velocity = I("_angular_velocity");
         predictions = I("predictions"); past_trajectory = I("past_trajectory"); velocity = I("velocity");
-        tracked_objects = I("tracked_objects");
+        tracked_objects = I("tracked_objects"); _ranges_per_type = I("_ranges_per_type");
         _vehicle_parameters = I("_vehicle_parameters"); _exact_rear_axle = I("_exact_rear_axle");
+        rear_axle = I("rear_axle");
         _rear_axle_to_center_dist = I("_rear_axle_to_center_dist");
         _angular_acceleration = I("_angular_acceleration");
         _rear_axle_velocity_2d = I("_rear_axle_velocity_2d");
@@ -1560,11 +1605,20 @@ struct FastPyKeys {
         _is_in_auto_mode = I("_is_in_auto_mode"); _time_point = I("_time_point");
         _dynamic_car_state = I("_dynamic_car_state");
         status = I("status"); lane_connector_id = I("lane_connector_id"); timestamp = I("timestamp");
+        f_zero = PyFloat_FromDouble(0.0);
         ready = true;
     }
 };
 
 FastPyKeys g_py_keys;
+
+inline PyObject* fast_py_float(double v) {
+    if (v == 0.0 && !std::signbit(v) && g_py_keys.f_zero != nullptr) {
+        Py_INCREF(g_py_keys.f_zero);
+        return g_py_keys.f_zero;
+    }
+    return PyFloat_FromDouble(v);
+}
 
 inline bool set_attr_steal(PyObject* obj, PyObject* key, PyObject* val) {
     if (!val) return false;
@@ -1583,9 +1637,9 @@ inline bool set_dict_steal(PyObject* dict, PyObject* key, PyObject* val) {
 inline PyObject* fast_make_se2(PyTypeObject* tp, double xv, double yv, double hv) {
     PyObject* o = tp->tp_alloc(tp, 0);
     if (!o) return nullptr;
-    if (!set_attr_steal(o, g_py_keys.x, PyFloat_FromDouble(xv)) ||
-        !set_attr_steal(o, g_py_keys.y, PyFloat_FromDouble(yv)) ||
-        !set_attr_steal(o, g_py_keys.heading, PyFloat_FromDouble(hv))) {
+    if (!set_attr_steal(o, g_py_keys.x, fast_py_float(xv)) ||
+        !set_attr_steal(o, g_py_keys.y, fast_py_float(yv)) ||
+        !set_attr_steal(o, g_py_keys.heading, fast_py_float(hv))) {
         Py_DECREF(o);
         return nullptr;
     }
@@ -1595,8 +1649,8 @@ inline PyObject* fast_make_se2(PyTypeObject* tp, double xv, double yv, double hv
 inline PyObject* fast_make_vec2(PyTypeObject* tp, double xv, double yv) {
     PyObject* o = tp->tp_alloc(tp, 0);
     if (!o) return nullptr;
-    if (!set_attr_steal(o, g_py_keys._x, PyFloat_FromDouble(xv)) ||
-        !set_attr_steal(o, g_py_keys._y, PyFloat_FromDouble(yv)) ||
+    if (!set_attr_steal(o, g_py_keys._x, fast_py_float(xv)) ||
+        !set_attr_steal(o, g_py_keys._y, fast_py_float(yv)) ||
         PyObject_SetAttr(o, g_py_keys._array, Py_None) != 0) {
         Py_DECREF(o);
         return nullptr;
@@ -1685,6 +1739,7 @@ PyObject* py_session_materialize_obs(PyObject* /*self*/, PyObject* args) {
         auto* tp_tp = reinterpret_cast<PyTypeObject*>(cls_tp);
 
         auto boff = compute_obs_bucket_offsets(objs, 0);
+        const auto boff_start = boff;
 
         for (size_t i = 0; i < n_objs; ++i) {
             const auto& o = objs[i];
@@ -1779,7 +1834,52 @@ PyObject* py_session_materialize_obs(PyObject* /*self*/, PyObject* args) {
         PyObject* py_to = tp_to->tp_alloc(tp_to, 0);
         if (!py_to) { Py_DECREF(obj_list); return nullptr; }
         PyObject* tod = PyObject_GenericGetDict(py_to, nullptr);
-        const bool tok = tod && PyDict_SetItem(tod, g_py_keys.tracked_objects, obj_list) == 0;
+        bool tok = tod && PyDict_SetItem(tod, g_py_keys.tracked_objects, obj_list) == 0;
+        if (tok) {
+            const Py_ssize_t n_otypes = PyTuple_Check(obj_types_tup) ? PyTuple_GET_SIZE(obj_types_tup) : 0;
+            if (n_objs == 0) {
+                tok = set_dict_steal(tod, g_py_keys._ranges_per_type, PyDict_New());
+            } else if (n_otypes >= 8) {
+                PyObject* rdict = PyDict_New();
+                if (!rdict) {
+                    tok = false;
+                } else {
+                    PyObject* py_n = PyLong_FromSize_t(n_objs);
+                    PyObject* empty_rng = py_n ? PyTuple_Pack(2, py_n, py_n) : nullptr;
+                    if (!empty_rng) {
+                        Py_XDECREF(py_n);
+                        Py_DECREF(rdict);
+                        tok = false;
+                    } else {
+                        for (size_t b = 0; b < 7 && tok; ++b) {
+                            PyObject* key = PyTuple_GET_ITEM(obj_types_tup, static_cast<Py_ssize_t>(b));
+                            if (boff[b] > boff_start[b]) {
+                                PyObject* ps = PyLong_FromSize_t(boff_start[b]);
+                                PyObject* pe = PyLong_FromSize_t(boff[b]);
+                                PyObject* tup = (ps && pe) ? PyTuple_Pack(2, ps, pe) : nullptr;
+                                Py_XDECREF(ps);
+                                Py_XDECREF(pe);
+                                if (!tup || PyDict_SetItem(rdict, key, tup) != 0) tok = false;
+                                Py_XDECREF(tup);
+                            } else {
+                                if (PyDict_SetItem(rdict, key, empty_rng) != 0) tok = false;
+                            }
+                        }
+                        if (tok) {
+                            PyObject* ego_key = PyTuple_GET_ITEM(obj_types_tup, 7);
+                            if (PyDict_SetItem(rdict, ego_key, empty_rng) != 0) tok = false;
+                        }
+                        Py_DECREF(empty_rng);
+                        Py_DECREF(py_n);
+                        if (tok) {
+                            tok = set_dict_steal(tod, g_py_keys._ranges_per_type, rdict);
+                        } else {
+                            Py_DECREF(rdict);
+                        }
+                    }
+                }
+            }
+        }
         Py_XDECREF(tod);
         Py_DECREF(obj_list);
         if (!tok) { Py_DECREF(py_to); return nullptr; }
@@ -2055,7 +2155,8 @@ PyObject* build_ego_state_from_vals(
     double steer_ang, double steer_rate,
     PyObject* py_vp,
     double r2c, double length, double width, double height,
-    PyObject* py_ego_types) {
+    PyObject* py_ego_types,
+    SessionHolder* vp_holder = nullptr) {
     auto* tp_ego = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(py_ego_types, 0));
     auto* tp_cf = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(py_ego_types, 1));
     auto* tp_dcs = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(py_ego_types, 2));
@@ -2082,10 +2183,10 @@ PyObject* build_ego_state_from_vals(
             Py_DECREF(py_ra); Py_DECREF(py_vel); Py_DECREF(py_acc); Py_DECREF(py_tp);
             return nullptr;
         }
-        PyObject* p_sa = PyFloat_FromDouble(steer_ang);
-        PyObject* p_av = PyFloat_FromDouble(ang_vel);
-        PyObject* p_aa = PyFloat_FromDouble(ang_acc);
-        PyObject* p_sr = PyFloat_FromDouble(steer_rate);
+        PyObject* p_sa = fast_py_float(steer_ang);
+        PyObject* p_av = fast_py_float(ang_vel);
+        PyObject* p_aa = fast_py_float(ang_acc);
+        PyObject* p_sr = fast_py_float(steer_rate);
         PyObject* call_args[10] = {py_ra, py_vel, py_acc, p_sa, py_tp, py_vp, Py_True, p_av, p_aa, p_sr};
         PyObject* res = PyObject_Vectorcall(fn, call_args, 10, nullptr);
         Py_DECREF(fn); Py_DECREF(py_ra); Py_DECREF(py_vel); Py_DECREF(py_acc); Py_DECREF(py_tp);
@@ -2093,24 +2194,55 @@ PyObject* build_ego_state_from_vals(
         return res;
     }
 
+    const bool use_vp_cache = vp_holder != nullptr && vp_holder->ensure_vp_floats(r2c, length, width, height);
+    if (vp_holder != nullptr && !use_vp_cache) {
+        Py_DECREF(py_ts);
+        return nullptr;
+    }
+
     PyObject* py_ra = fast_make_se2(tp_se2, rx, ry, rh);
     if (!py_ra) { Py_DECREF(py_ts); return nullptr; }
-    const double cx = rx + std::cos(rh) * r2c;
-    const double cy = ry + std::sin(rh) * r2c;
+    const double ch = std::isfinite(rh) ? std::cos(rh) : std::numeric_limits<double>::quiet_NaN();
+    const double sh = std::isfinite(rh) ? std::sin(rh) : std::numeric_limits<double>::quiet_NaN();
+    const double cx = rx + ch * r2c;
+    const double cy = ry + sh * r2c;
     PyObject* py_cen = fast_make_se2(tp_se2, cx, cy, rh);
     if (!py_cen) { Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr; }
 
+    // Pre-populate cached rear_axle matching fast_car_rear_axle(center, r2c) in algo_exact mode
+    const double d_neg = -r2c;
+    const double ra_rt_x = cx + d_neg * ch;
+    const double ra_rt_y = cy + d_neg * sh;
+    PyObject* py_ra_rt = nullptr;
+    bool owns_ra_rt = false;
+    if (std::memcmp(&ra_rt_x, &rx, sizeof(double)) == 0 &&
+        std::memcmp(&ra_rt_y, &ry, sizeof(double)) == 0) {
+        py_ra_rt = py_ra;
+    } else {
+        py_ra_rt = fast_make_se2(tp_se2, ra_rt_x, ra_rt_y, rh);
+        owns_ra_rt = true;
+    }
+    if (!py_ra_rt) { Py_DECREF(py_cen); Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr; }
+
     PyObject* py_cf = tp_cf->tp_alloc(tp_cf, 0);
-    if (!py_cf) { Py_DECREF(py_cen); Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr; }
+    if (!py_cf) {
+        if (owns_ra_rt) Py_DECREF(py_ra_rt);
+        Py_DECREF(py_cen); Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr;
+    }
     PyObject* cfd = PyObject_GenericGetDict(py_cf, nullptr);
     bool cf_ok = cfd &&
         PyDict_SetItem(cfd, g_py_keys._center, py_cen) == 0 &&
-        set_dict_steal(cfd, g_py_keys._length, PyFloat_FromDouble(length)) &&
-        set_dict_steal(cfd, g_py_keys._width, PyFloat_FromDouble(width)) &&
-        set_dict_steal(cfd, g_py_keys._height, PyFloat_FromDouble(height)) &&
+        (use_vp_cache ? (PyDict_SetItem(cfd, g_py_keys._length, vp_holder->py_len) == 0)
+                      : set_dict_steal(cfd, g_py_keys._length, PyFloat_FromDouble(length))) &&
+        (use_vp_cache ? (PyDict_SetItem(cfd, g_py_keys._width, vp_holder->py_wid) == 0)
+                      : set_dict_steal(cfd, g_py_keys._width, PyFloat_FromDouble(width))) &&
+        (use_vp_cache ? (PyDict_SetItem(cfd, g_py_keys._height, vp_holder->py_hgt) == 0)
+                      : set_dict_steal(cfd, g_py_keys._height, PyFloat_FromDouble(height))) &&
         PyDict_SetItem(cfd, g_py_keys._vehicle_parameters, py_vp) == 0 &&
-        PyDict_SetItem(cfd, g_py_keys._exact_rear_axle, py_ra) == 0;
+        PyDict_SetItem(cfd, g_py_keys._exact_rear_axle, py_ra) == 0 &&
+        PyDict_SetItem(cfd, g_py_keys.rear_axle, py_ra_rt) == 0;
     Py_XDECREF(cfd);
+    if (owns_ra_rt) Py_DECREF(py_ra_rt);
     Py_DECREF(py_cen);
     Py_DECREF(py_ra);
     if (!cf_ok) { Py_DECREF(py_cf); Py_DECREF(py_ts); return nullptr; }
@@ -2124,12 +2256,13 @@ PyObject* build_ego_state_from_vals(
     if (!py_dcs) { Py_DECREF(py_acc); Py_DECREF(py_vel); Py_DECREF(py_cf); Py_DECREF(py_ts); return nullptr; }
     PyObject* dcsd = PyObject_GenericGetDict(py_dcs, nullptr);
     bool dcs_ok = dcsd &&
-        set_dict_steal(dcsd, g_py_keys._rear_axle_to_center_dist, PyFloat_FromDouble(r2c)) &&
-        set_dict_steal(dcsd, g_py_keys._angular_velocity, PyFloat_FromDouble(ang_vel)) &&
-        set_dict_steal(dcsd, g_py_keys._angular_acceleration, PyFloat_FromDouble(ang_acc)) &&
+        (use_vp_cache ? (PyDict_SetItem(dcsd, g_py_keys._rear_axle_to_center_dist, vp_holder->py_r2c) == 0)
+                      : set_dict_steal(dcsd, g_py_keys._rear_axle_to_center_dist, PyFloat_FromDouble(r2c))) &&
+        set_dict_steal(dcsd, g_py_keys._angular_velocity, fast_py_float(ang_vel)) &&
+        set_dict_steal(dcsd, g_py_keys._angular_acceleration, fast_py_float(ang_acc)) &&
         PyDict_SetItem(dcsd, g_py_keys._rear_axle_velocity_2d, py_vel) == 0 &&
         PyDict_SetItem(dcsd, g_py_keys._rear_axle_acceleration_2d, py_acc) == 0 &&
-        set_dict_steal(dcsd, g_py_keys._tire_steering_rate, PyFloat_FromDouble(steer_rate));
+        set_dict_steal(dcsd, g_py_keys._tire_steering_rate, fast_py_float(steer_rate));
     Py_XDECREF(dcsd);
     Py_DECREF(py_acc);
     Py_DECREF(py_vel);
@@ -2145,7 +2278,7 @@ PyObject* build_ego_state_from_vals(
     bool ego_ok = egod &&
         PyDict_SetItem(egod, g_py_keys._car_footprint, py_cf) == 0 &&
         PyDict_SetItem(egod, g_py_keys._dynamic_car_state, py_dcs) == 0 &&
-        set_dict_steal(egod, g_py_keys._tire_steering_angle, PyFloat_FromDouble(steer_ang)) &&
+        set_dict_steal(egod, g_py_keys._tire_steering_angle, fast_py_float(steer_ang)) &&
         PyDict_SetItem(egod, g_py_keys._is_in_auto_mode, Py_True) == 0 &&
         PyDict_SetItem(egod, g_py_keys._time_point, py_tp) == 0;
     Py_XDECREF(egod);
@@ -2160,14 +2293,15 @@ inline PyObject* build_ego_state_from_sim(
     const SimEgoState& e,
     PyObject* py_vp,
     double r2c, double length, double width, double height,
-    PyObject* py_ego_types) {
+    PyObject* py_ego_types,
+    SessionHolder* vp_holder = nullptr) {
     return build_ego_state_from_vals(
         e.timestamp_us,
         e.ra_x, e.ra_y, e.heading,
         e.vx, e.vy, e.ax, e.ay,
         e.angular_vel, e.angular_accel,
         e.steer_angle, e.steer_rate,
-        py_vp, r2c, length, width, height, py_ego_types);
+        py_vp, r2c, length, width, height, py_ego_types, vp_holder);
 }
 
 PyObject* py_build_ego_state_fast(PyObject* /*self*/, PyObject* args) {
@@ -2231,11 +2365,11 @@ PyObject* py_session_init_ego_states(PyObject* /*self*/, PyObject* args) {
     PyObject* py_past = PyList_New(static_cast<Py_ssize_t>(n_keep));
     if (!py_past) return nullptr;
     for (size_t i = 0; i < n_keep; ++i) {
-        PyObject* eobj = build_ego_state_from_sim(pego[start + i], py_vp, r2c, length, width, height, py_ego_types);
+        PyObject* eobj = build_ego_state_from_sim(pego[start + i], py_vp, r2c, length, width, height, py_ego_types, holder);
         if (!eobj) { Py_DECREF(py_past); return nullptr; }
         PyList_SET_ITEM(py_past, static_cast<Py_ssize_t>(i), eobj);
     }
-    PyObject* py_ego0 = build_ego_state_from_sim(sess.current_ego(), py_vp, r2c, length, width, height, py_ego_types);
+    PyObject* py_ego0 = build_ego_state_from_sim(sess.current_ego(), py_vp, r2c, length, width, height, py_ego_types, holder);
     if (!py_ego0) { Py_DECREF(py_past); return nullptr; }
 
     PyObject* ret = PyTuple_Pack(2, py_ego0, py_past);
@@ -2281,13 +2415,12 @@ PyObject* py_session_step_build_fast(PyObject* /*self*/, PyObject* args) {
         PyErr_SetString(PyExc_TypeError, "invalid type tuples for session_step_build_fast");
         return nullptr;
     }
-    std::vector<PlannedTrajSample> traj;
-    if (!parse_step_args_tuple(step_tup, traj)) return nullptr;
+    if (!parse_step_args_tuple(step_tup, holder->traj_scratch)) return nullptr;
     g_py_keys.init();
 
     bool still_running = false;
     Py_BEGIN_ALLOW_THREADS
-    still_running = holder->session.step(traj);
+    still_running = holder->session.step(holder->traj_scratch);
     Py_END_ALLOW_THREADS
 
     if (!still_running) {
@@ -2306,7 +2439,7 @@ PyObject* py_session_step_build_fast(PyObject* /*self*/, PyObject* args) {
     }
     const size_t next_iter = holder->session.current_iter();
     const SimEgoState& ne = holder->session.current_ego();
-    PyObject* py_ego = build_ego_state_from_sim(ne, py_vp, r2c, length, width, height, py_ego_types);
+    PyObject* py_ego = build_ego_state_from_sim(ne, py_vp, r2c, length, width, height, py_ego_types, holder);
     if (!py_ego) return nullptr;
     PyObject* py_tl = build_tl_list_from_session(holder, next_iter, ne.timestamp_us, cls_tl, tl_enums);
     if (!py_tl) { Py_DECREF(py_ego); return nullptr; }
@@ -2406,7 +2539,7 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
         } else {
             const size_t next_iter = m.holder->session.current_iter();
             const SimEgoState& ne = m.holder->session.current_ego();
-            PyObject* py_ego = build_ego_state_from_sim(ne, m.vp, m.r2c, m.length, m.width, m.height, py_ego_types);
+            PyObject* py_ego = build_ego_state_from_sim(ne, m.vp, m.r2c, m.length, m.width, m.height, py_ego_types, m.holder);
             if (!py_ego) { Py_DECREF(out); return nullptr; }
             PyObject* py_tl = build_tl_list_from_session(m.holder, next_iter, ne.timestamp_us, cls_tl, tl_enums);
             if (!py_tl) { Py_DECREF(py_ego); Py_DECREF(out); return nullptr; }

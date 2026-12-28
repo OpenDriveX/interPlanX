@@ -1241,7 +1241,7 @@ def test_prop_bug45_history_buffer_slicing_and_buf_size_one(
 
 @forall(
     trials=15,
-    prefix=sampled_from(["PASFLOW_", "NUPLAN_", "INTERPLAN_", "SIM_"]),
+    prefix=sampled_from(["NUPLAN_", "INTERPLAN_", "SIM_"]),
     key_suffix=text(min_size=2, max_size=8, alphabet="ABCDEF0123456789"),
     v1=text(min_size=1, max_size=10, alphabet="abcdef0123456789"),
     v2=text(min_size=1, max_size=10, alphabet="abcdef0123456789"),
@@ -1253,7 +1253,7 @@ def test_prop_bug46_sync_child_env_deletes_unset_tracked_vars(
     tracked_k = f"{prefix}PROP_TEST_{key_suffix}"
     untracked_k = f"UNTRACKED_PROP_{key_suffix}"
     with _temp_env(**{tracked_k: None, untracked_k: "keep_me"}):
-        snap_base = {k: v for k, v in os.environ.items() if k.startswith(("PASFLOW_", "NUPLAN_", "INTERPLAN_", "SIM_"))}
+        snap_base = {k: v for k, v in os.environ.items() if k.startswith(("NUPLAN_", "INTERPLAN_", "SIM_"))}
         # Batch 1: set tracked_k = v1
         _sync_child_env({**snap_base, tracked_k: v1})
         assert os.environ.get(tracked_k) == v1
@@ -1303,9 +1303,9 @@ def test_prop_bug46_cow_zygote_live_worker_env_unset_across_batches(
     client = CowZygoteClient()
     try:
         for batch_env, exp_pres, exp_abs in [
-            ({"PASFLOW_PROP_B46": "val_one"}, {"PASFLOW_PROP_B46": "val_one"}, []),
-            ({"PASFLOW_PROP_B46": "val_two"}, {"PASFLOW_PROP_B46": "val_two"}, []),
-            ({}, {}, ["PASFLOW_PROP_B46"]),
+            ({"SIM_PROP_B46": "val_one"}, {"SIM_PROP_B46": "val_one"}, []),
+            ({"SIM_PROP_B46": "val_two"}, {"SIM_PROP_B46": "val_two"}, []),
+            ({}, {}, ["SIM_PROP_B46"]),
         ]:
             planner = _PropEnvProbePlanner(exp_pres, exp_abs)
             req = {
@@ -1555,7 +1555,7 @@ def test_prop_bug49_never_fork_cow_when_multithreaded_or_cuda_init(
     fake_runners = [MagicMock(planner=_PropConstVelPlanner(tag=f"p{i}")) for i in range(n_sc)]
     worker = SingleMachineParallelExecutor(use_process_pool=True, max_workers=4, mp_start_method=mp_start)
 
-    with _temp_env(INTERPLAN_EXEC_MODE=env_mode, PASFLOW_GPU_SERVER_SOCK=None):
+    with _temp_env(INTERPLAN_EXEC_MODE=env_mode, INTERPLAN_GPU_SERVER_SOCK=None, NUPLAN_GPU_SERVER_SOCK=None):
         plan = resolve_custom_execution_plan(fake_runners, worker=worker)
         if n_threads > 1 or cuda_init:
             assert plan.backend != "fork_cow", f"Unsafe fork_cow chosen for threads={n_threads}, cuda={cuda_init}"

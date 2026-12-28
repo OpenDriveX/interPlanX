@@ -63,7 +63,7 @@ from tests.test_r15_native_eval import (
 
 
 class NoOpSimulationLogCallback(AbstractCallback):
-    """Exact signature match to PaSFlow's NoOpSimulationLogCallback."""
+    """Lightweight no-op log callback verifying custom callback eligibility."""
 
     def __init__(self, worker_pool: Any = None) -> None:
         self._worker_pool = worker_pool
@@ -629,11 +629,11 @@ def test_hardware_autotune_defaults_overrides_and_fork_safety(monkeypatch, tmp_p
     p_gpu = resolve_custom_execution_plan(runners, worker=w_proc, num_gpus=0.5)
     assert p_gpu.backend == "gpu_pipeline" and p_gpu.device == "cuda"
 
-    # External SHM GPU server (PaSFlow Hyper-Q) keeps workers on CPU cow_zygote
-    monkeypatch.setenv("PASFLOW_GPU_SERVER_SOCK", "/dev/shm/fake.sock")
+    # External SHM GPU server keeps workers on CPU cow_zygote
+    monkeypatch.setenv("INTERPLAN_GPU_SERVER_SOCK", "/dev/shm/fake.sock")
     p_shm = resolve_custom_execution_plan(runners, worker=w_proc, num_gpus=0.0)
     assert p_shm.backend != "gpu_pipeline" and p_shm.device == "cpu"
-    monkeypatch.delenv("PASFLOW_GPU_SERVER_SOCK", raising=False)
+    monkeypatch.delenv("INTERPLAN_GPU_SERVER_SOCK", raising=False)
 
     # Ray worker with num_gpus > 0 selects ray_worker_native
     class RayDistributedMock:
@@ -750,7 +750,7 @@ class _EnvCheckPlanner(_PicklableCustomPlanner):
         import os
 
         if current_input.iteration.index == 0:
-            actual = os.environ.get("PASFLOW_GPU_SERVER_SOCK")
+            actual = os.environ.get("INTERPLAN_GPU_SERVER_SOCK")
             if actual != self._expected_val:
                 raise AssertionError(
                     f"Worker env mismatch: expected {self._expected_val!r}, got {actual!r}"
@@ -1015,7 +1015,7 @@ def test_cow_zygote_env_sync_unset_and_error_propagation(monkeypatch, tmp_path: 
     worker = SingleMachineParallelExecutor(use_process_pool=True, max_workers=2)
     try:
         # 1. Propagate new tracked env var to zygote children
-        monkeypatch.setenv("PASFLOW_GPU_SERVER_SOCK", "/dev/shm/test_sock_1")
+        monkeypatch.setenv("INTERPLAN_GPU_SERVER_SOCK", "/dev/shm/test_sock_1")
         r1 = [
             _make_custom_runner(
                 maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_e1",
@@ -1029,7 +1029,7 @@ def test_cow_zygote_env_sync_unset_and_error_propagation(monkeypatch, tmp_path: 
         assert all(r.succeeded for r in reps1)
 
         # 2. Propagate DELETION of tracked env var in subsequent batch on same zygote!
-        monkeypatch.delenv("PASFLOW_GPU_SERVER_SOCK", raising=False)
+        monkeypatch.delenv("INTERPLAN_GPU_SERVER_SOCK", raising=False)
         r2 = [
             _make_custom_runner(
                 maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_e2",
@@ -1072,5 +1072,5 @@ def test_cow_zygote_env_sync_unset_and_error_propagation(monkeypatch, tmp_path: 
         assert by_log4["e4_1"].succeeded is True
     finally:
         monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
-        monkeypatch.delenv("PASFLOW_GPU_SERVER_SOCK", raising=False)
+        monkeypatch.delenv("INTERPLAN_GPU_SERVER_SOCK", raising=False)
         shutdown_cow_zygote_client()
