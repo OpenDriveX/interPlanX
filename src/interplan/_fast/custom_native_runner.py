@@ -620,72 +620,146 @@ def _run_gpu_pipeline_batch(
                 mg_sig = (float(mg[0]), float(mg[1]), float(mg[2])) if mg is not None else None
                 return (int(sp["map_idx"]), mg_sig, tuple(info.get("route_roadblock_ids", ())))
 
+            def _sync_init_batch() -> None:
+                if not callable(init_batch_fn) or not active:
+                    return
+                try:
+                    init_batch_fn([active[k]["p_init"] for k in active])
+                    return
+                except Exception:
+                    _reset_planner_runtime_buffers(planner0)
+                    if exit_on_failure:
+                        raise
+                    if len(active) == 1:
+                        only_k = next(iter(active))
+                        st_only = active.pop(only_k)
+                        results[only_k] = (
+                            False,
+                            traceback.format_exc(),
+                            time.perf_counter() - st_only["t_start"],
+                            [],
+                            None,
+                        )
+                        return
+                # Isolate per-scenario initialize_batch failure so surviving scenarios continue
+                last_iso_k: Optional[int] = None
+                for k in list(active.keys()):
+                    try:
+                        last_iso_k = None
+                        init_batch_fn([active[k]["p_init"]])
+                        last_iso_k = k
+                    except Exception:
+                        _reset_planner_runtime_buffers(planner0)
+                        st_bad = active.pop(k)
+                        results[k] = (
+                            False,
+                            traceback.format_exc(),
+                            time.perf_counter() - st_bad["t_start"],
+                            [],
+                            None,
+                        )
+                if active and not (len(active) == 1 and last_iso_k == next(iter(active))):
+                    try:
+                        init_batch_fn([active[k]["p_init"] for k in active])
+                    except Exception:
+                        _reset_planner_runtime_buffers(planner0)
+                        err_tb = traceback.format_exc()
+                        for k in list(active.keys()):
+                            st_rem = active.pop(k)
+                            results[k] = (
+                                False,
+                                err_tb,
+                                time.perf_counter() - st_rem["t_start"],
+                                [],
+                                None,
+                            )
+
             def _refill_active(wave_changed: bool = False) -> None:
-                _fill_init_prefetch(max(prefetch_depth, bs))
-                wave_map_idx: Optional[int] = None
-                wave_init_sig: Optional[Tuple[Any, ...]] = None
-                if enforce_same_init_wave and active:
-                    first_active = next(iter(active))
-                    wave_map_idx = int(specs[first_active]["map_idx"])
-                    wave_init_sig = active[first_active]["init_sig"]
-                new_inits: List[Tuple[int, PlannerInitialization]] = []
-                while len(active) < bs and (held_ready or init_futs):
-                    if held_ready:
-                        sc_idx, cap, info, t_start = held_ready[0]
-                        peek_map_idx = int(specs[sc_idx]["map_idx"])
-                        if enforce_same_init_wave and wave_map_idx is not None and peek_map_idx != wave_map_idx:
-                            break
-                        cand_sig = _init_sig(specs[sc_idx], info)
-                        if enforce_same_init_wave and wave_init_sig is not None and cand_sig != wave_init_sig:
-                            break
-                        held_ready.popleft()
-                    else:
-                        peek_idx = init_futs[0][0]
-                        peek_map_idx = int(specs[peek_idx]["map_idx"])
-                        if enforce_same_init_wave and wave_map_idx is not None and peek_map_idx != wave_map_idx:
-                            break
-                        sc_idx, init_fut = init_futs.popleft()
-                        t_start = time.perf_counter()
+                need_sync = wave_changed
+                while True:
+                    _fill_init_prefetch(max(prefetch_depth, bs))
+                    wave_map_idx: Optional[int] = None
+                    wave_init_sig: Optional[Tuple[Any, ...]] = None
+                    if enforce_same_init_wave and active:
+                        first_active = next(iter(active))
+                        wave_map_idx = int(specs[first_active]["map_idx"])
+                        wave_init_sig = active[first_active]["init_sig"]
+                    new_inits: List[Tuple[int, PlannerInitialization]] = []
+                    while len(active) < bs and (held_ready or init_futs):
+                        if held_ready:
+                            sc_idx, cap, info, t_start = held_ready[0]
+                            peek_map_idx = int(specs[sc_idx]["map_idx"])
+                            if enforce_same_init_wave and wave_map_idx is not None and peek_map_idx != wave_map_idx:
+                                break
+                            cand_sig = _init_sig(specs[sc_idx], info)
+                            if enforce_same_init_wave and wave_init_sig is not None and cand_sig != wave_init_sig:
+                                break
+                            held_ready.popleft()
+                        else:
+                            peek_idx = init_futs[0][0]
+                            peek_map_idx = int(specs[peek_idx]["map_idx"])
+                            if enforce_same_init_wave and wave_map_idx is not None and peek_map_idx != wave_map_idx:
+                                break
+                            sc_idx, init_fut = init_futs.popleft()
+                            t_start = time.perf_counter()
+                            try:
+                                cap, info = init_fut.result()
+                            except Exception:
+                                if exit_on_failure:
+                                    raise
+                                results[sc_idx] = (
+                                    False,
+                                    traceback.format_exc(),
+                                    time.perf_counter() - t_start,
+                                    [],
+                                    None,
+                                )
+                                continue
+                            cand_sig = _init_sig(specs[sc_idx], info)
+                            if enforce_same_init_wave and wave_init_sig is not None and cand_sig != wave_init_sig:
+                                # Different goal/route on a shared planner without initialize_batch: hold until wave drains!
+                                held_ready.appendleft((sc_idx, cap, info, t_start))
+                                break
+                        if enforce_same_init_wave and wave_map_idx is None:
+                            wave_map_idx = int(specs[sc_idx]["map_idx"])
+                            wave_init_sig = cand_sig
                         try:
-                            cap, info = init_fut.result()
+                            st, p_init = _init_session_state(sc_idx, cap, info, t_start)
+                            st["init_sig"] = cand_sig
+                            new_inits.append((sc_idx, p_init))
+                            active[sc_idx] = st
                         except Exception:
                             if exit_on_failure:
                                 raise
                             results[sc_idx] = (
-                                False,
-                                traceback.format_exc(),
-                                time.perf_counter() - t_start,
-                                [],
-                                None,
+                                False, traceback.format_exc(), time.perf_counter() - t_start, [], None,
                             )
-                            continue
-                        cand_sig = _init_sig(specs[sc_idx], info)
-                        if enforce_same_init_wave and wave_init_sig is not None and cand_sig != wave_init_sig:
-                            # Different goal/route on a shared planner without initialize_batch: hold until wave drains!
-                            held_ready.appendleft((sc_idx, cap, info, t_start))
-                            break
-                    if enforce_same_init_wave and wave_map_idx is None:
-                        wave_map_idx = int(specs[sc_idx]["map_idx"])
-                        wave_init_sig = cand_sig
-                    try:
-                        st, p_init = _init_session_state(sc_idx, cap, info, t_start)
-                        st["init_sig"] = cand_sig
-                        new_inits.append((sc_idx, p_init))
-                        active[sc_idx] = st
-                    except Exception:
-                        if exit_on_failure:
-                            raise
-                        results[sc_idx] = (
-                            False, traceback.format_exc(), time.perf_counter() - t_start, [], None,
-                        )
-                if callable(init_batch_fn):
-                    # Always keep initialize_batch synchronized 1-to-1 with the exact active wave!
-                    if (new_inits or wave_changed) and active:
-                        init_batch_fn([active[k]["p_init"] for k in active])
-                elif new_inits:
-                    for sc_idx, pi in new_inits:
-                        runners[sc_idx].planner.initialize(pi)
-                _fill_init_prefetch(max(prefetch_depth, bs))
+                    if callable(init_batch_fn):
+                        # Always keep initialize_batch synchronized 1-to-1 with the exact active wave!
+                        if (new_inits or need_sync) and active:
+                            _sync_init_batch()
+                            need_sync = False
+                    elif new_inits:
+                        for sc_idx, pi in new_inits:
+                            try:
+                                runners[sc_idx].planner.initialize(pi)
+                            except Exception:
+                                _reset_planner_runtime_buffers(runners[sc_idx].planner)
+                                st_bad = active.pop(sc_idx, None)
+                                if exit_on_failure:
+                                    raise
+                                t0_bad = st_bad["t_start"] if st_bad is not None else time.perf_counter()
+                                results[sc_idx] = (
+                                    False,
+                                    traceback.format_exc(),
+                                    time.perf_counter() - t0_bad,
+                                    [],
+                                    None,
+                                )
+                    _fill_init_prefetch(max(prefetch_depth, bs))
+                    if active or (not held_ready and not init_futs):
+                        break
+                    need_sync = True
 
             _refill_active(wave_changed=False)
             while active:
@@ -698,29 +772,66 @@ def _run_gpu_pipeline_batch(
                     )
                     for sc_idx in batch_ids
                 ]
+                finished_any = False
+                need_init_resync = False
+                trajs_with_ids: List[Tuple[int, Any, float]] = []
                 try:
                     t_b0 = time.perf_counter()
-                    trajs = planner0.compute_planner_trajectories(batch_inputs)
+                    trajs = list(planner0.compute_planner_trajectories(batch_inputs))
                     dt_per = (time.perf_counter() - t_b0) / max(1, len(batch_ids))
                     if len(trajs) != len(batch_ids):
                         raise ValueError(
                             f"compute_planner_trajectories returned {len(trajs)} trajectories for {len(batch_ids)} inputs"
                         )
+                    trajs_with_ids = [(sc_idx, traj, dt_per) for sc_idx, traj in zip(batch_ids, trajs)]
                 except Exception:
+                    _reset_planner_runtime_buffers(planner0)
                     if exit_on_failure:
                         raise
-                    err_txt = traceback.format_exc()
-                    for sc_idx in batch_ids:
+                    if len(batch_ids) == 1:
+                        sc_idx = batch_ids[0]
                         st = active.pop(sc_idx)
-                        results[sc_idx] = (False, err_txt, time.perf_counter() - st["t_start"], [], None)
-                    _refill_active(wave_changed=True)
-                    continue
+                        results[sc_idx] = (False, traceback.format_exc(), time.perf_counter() - st["t_start"], [], None)
+                        _refill_active(wave_changed=True)
+                        continue
+                    # Isolate per-scenario failure so surviving scenarios in the wave still succeed
+                    last_iso_sc: Optional[int] = None
+                    for sc_idx, p_in in zip(batch_ids, batch_inputs):
+                        try:
+                            if callable(init_batch_fn):
+                                last_iso_sc = None
+                                init_batch_fn([active[sc_idx]["p_init"]])
+                                last_iso_sc = sc_idx
+                            t_s0 = time.perf_counter()
+                            sub_trajs = list(planner0.compute_planner_trajectories([p_in]))
+                            if len(sub_trajs) != 1:
+                                raise ValueError(
+                                    f"compute_planner_trajectories returned {len(sub_trajs)} trajectories for 1 input"
+                                )
+                            trajs_with_ids.append((sc_idx, sub_trajs[0], time.perf_counter() - t_s0))
+                        except Exception:
+                            _reset_planner_runtime_buffers(planner0)
+                            st = active.pop(sc_idx)
+                            finished_any = True
+                            results[sc_idx] = (
+                                False,
+                                traceback.format_exc(),
+                                time.perf_counter() - st["t_start"],
+                                [],
+                                None,
+                            )
+                    if callable(init_batch_fn) and active and not (
+                        len(active) == 1 and last_iso_sc == next(iter(active))
+                    ):
+                        need_init_resync = True
+                    if not trajs_with_ids:
+                        _refill_active(wave_changed=True)
+                        continue
 
                 step_jobs: List[Tuple[int, Any]] = []
-                finished_any = False
-                for sc_idx, traj in zip(batch_ids, trajs):
+                for sc_idx, traj, dt_item in trajs_with_ids:
                     st = active[sc_idx]
-                    st["runtimes"].append(dt_per)
+                    st["runtimes"].append(dt_item)
                     try:
                         step_args = _extract_traj_step_args(
                             traj, st["ts_us"], st["lqr_dt"], st["track_h"]
@@ -772,10 +883,11 @@ def _run_gpu_pipeline_batch(
                             for sc_idx, step_args in step_jobs
                         ]
                         raw_outs = batch_step_build(
-                            batch_items, plan.cpp_threads, _PY_EGO_TYPES, TrafficLightStatusData, _TL_ENUMS
+                            batch_items, plan.cpp_threads, _PY_EGO_TYPES, TrafficLightStatusData, _TL_ENUMS, True
                         )
                         step_outs = [(sc_idx, ro) for (sc_idx, _), ro in zip(step_jobs, raw_outs)]
                     except Exception:
+                        # Only reached on pre-step argument validation failure (zero sessions mutated in C++)
                         if exit_on_failure:
                             raise
                         _step_sequential(respect_exit=False)
@@ -784,13 +896,27 @@ def _run_gpu_pipeline_batch(
 
                 for sc_idx, (still_running, next_iter, next_ts_us, next_ego_py, next_tl) in step_outs:
                     st = active[sc_idx]
-                    if still_running:
+                    if still_running is None:
+                        finished_any = True
+                        active.pop(sc_idx)
+                        _reset_planner_runtime_buffers(st["planner"])
+                        err_msg = str(next_ego_py)
+                        if exit_on_failure:
+                            raise ValueError(err_msg)
+                        results[sc_idx] = (
+                            False,
+                            f"ValueError: {err_msg}\n",
+                            time.perf_counter() - st["t_start"],
+                            [],
+                            None,
+                        )
+                    elif still_running:
                         _advance_session_state(st, next_iter, next_ts_us, next_ego_py, next_tl)
                     else:
                         finished_any = True
                         active.pop(sc_idx)
                         _complete_session(st["cap"], sc_idx, st["t_start"], st["planner"], st["sp"], list(st["runtimes"]))
-                if finished_any:
+                if finished_any or need_init_resync:
                     _refill_active(wave_changed=True)
 
         # Finalize all async metric futures
@@ -970,13 +1096,22 @@ def _is_cow_shareable_asset(obj: Any, nn_module_cls: Any) -> bool:
             for m in sub_mods:
                 if bool(getattr(m, "training", True)):
                     return False
+            has_state = False
             for p in obj.parameters():
-                if bool(getattr(p, "requires_grad", False)) or bool(getattr(p, "is_cuda", False)):
+                has_state = True
+                if bool(getattr(p, "is_cuda", False)) or getattr(p, "grad", None) is not None:
+                    return False
+                dev = getattr(p, "device", None)
+                if dev is not None and getattr(dev, "type", str(dev)) != "cpu":
                     return False
             for b in obj.buffers():
+                has_state = True
                 if bool(getattr(b, "is_cuda", False)):
                     return False
-            return True
+                dev = getattr(b, "device", None)
+                if dev is not None and getattr(dev, "type", str(dev)) != "cpu":
+                    return False
+            return has_state
         except Exception:
             return False
     return False
@@ -1687,7 +1822,7 @@ def execute_native_custom_batch(
                     )
                 finally:
                     for ex in gpu_pools:
-                        ex.shutdown(wait=True)
+                        ex.shutdown(wait=True, cancel_futures=True)
         if not spawn_ok:
             load_ms = float(cpp.preload_native_resources(gpkg_paths, base_db_reqs, plan.cpp_threads))
             if needs_nuplan_map:

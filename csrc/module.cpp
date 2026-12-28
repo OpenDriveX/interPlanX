@@ -2455,7 +2455,8 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
     PyObject* py_ego_types = nullptr;
     PyObject* cls_tl = nullptr;
     PyObject* tl_enums = nullptr;
-    if (!PyArg_ParseTuple(args, "OiOOO", &items, &num_threads, &py_ego_types, &cls_tl, &tl_enums)) {
+    int return_errors = 0;
+    if (!PyArg_ParseTuple(args, "OiOOO|p", &items, &num_threads, &py_ego_types, &cls_tl, &tl_enums, &return_errors)) {
         return nullptr;
     }
     if (!PyList_Check(items) || !PyTuple_Check(py_ego_types) || PyTuple_GET_SIZE(py_ego_types) != 6 ||
@@ -2507,11 +2508,13 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
     });
     Py_END_ALLOW_THREADS
 
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        const auto& m = meta[static_cast<size_t>(i)];
-        if (running[static_cast<size_t>(i)] == 0 && !m.holder->session.error().empty()) {
-            PyErr_SetString(PyExc_ValueError, m.holder->session.error().c_str());
-            return nullptr;
+    if (!return_errors) {
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            const auto& m = meta[static_cast<size_t>(i)];
+            if (running[static_cast<size_t>(i)] == 0 && !m.holder->session.error().empty()) {
+                PyErr_SetString(PyExc_ValueError, m.holder->session.error().c_str());
+                return nullptr;
+            }
         }
     }
 
@@ -2520,6 +2523,22 @@ PyObject* py_session_batch_step_build_fast(PyObject* /*self*/, PyObject* args) {
     for (Py_ssize_t i = 0; i < n; ++i) {
         const auto& m = meta[static_cast<size_t>(i)];
         if (running[static_cast<size_t>(i)] == 0) {
+            const auto& err_s = m.holder->session.error();
+            if (return_errors && !err_s.empty()) {
+                PyObject* py_err = PyUnicode_FromStringAndSize(err_s.data(), static_cast<Py_ssize_t>(err_s.size()));
+                if (!py_err) { Py_DECREF(out); return nullptr; }
+                PyObject* tup = Py_BuildValue(
+                    "(OnLOO)",
+                    Py_None,
+                    static_cast<Py_ssize_t>(m.holder->session.current_iter()),
+                    0LL,
+                    py_err,
+                    Py_None);
+                Py_DECREF(py_err);
+                if (!tup) { Py_DECREF(out); return nullptr; }
+                PyList_SET_ITEM(out, i, tup);
+                continue;
+            }
             PyObject* tup = Py_BuildValue(
                 "(OnLOO)",
                 Py_False,

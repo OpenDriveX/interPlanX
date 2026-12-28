@@ -91,25 +91,41 @@ def probe_gpu_snapshot(*, allow_import_torch: bool = False) -> GpuSnapshot:
     if cuda is None:
         return GpuSnapshot(False, 0, 0.0, 0.0, False)
     try:
+        is_init = bool(cuda.is_initialized())
         if not cuda.is_available():
-            return GpuSnapshot(False, 0, 0.0, 0.0, bool(cuda.is_initialized()))
+            return GpuSnapshot(False, 0, 0.0, 0.0, is_init)
         count = int(cuda.device_count())
         if count <= 0:
-            return GpuSnapshot(False, 0, 0.0, 0.0, bool(cuda.is_initialized()))
-        # Query total VRAM via device properties (works cleanly without allocating memory)
+            return GpuSnapshot(False, 0, 0.0, 0.0, is_init)
+        if not is_init:
+            # Never call torch.cuda.get_device_properties() when CUDA is uninitialized:
+            # PyTorch's get_device_properties() triggers _lazy_init() and creates a live CUDA
+            # context in the parent process, breaking subsequent multi_gpu_spawn & fork_cow.
+            try:
+                from nuplan._fast.external_eval import _probe_visible_gpus_without_cuda_init
+
+                gpu_info = _probe_visible_gpus_without_cuda_init()
+                frees = [float(fg) for _, fg in gpu_info if fg > 0.0]
+            except Exception:
+                frees = []
+            min_free = min(frees) if frees else 0.0
+            return GpuSnapshot(
+                available=True,
+                device_count=count,
+                min_free_vram_gib=min_free,
+                total_vram_gib=min_free,
+                cuda_initialized=False,
+            )
         totals = []
         frees = []
         for idx in range(count):
             props = cuda.get_device_properties(idx)
             tot_gib = float(props.total_memory) / _GIB
             totals.append(tot_gib)
-            if cuda.is_initialized():
-                try:
-                    free_b, _tot_b = cuda.mem_get_info(idx)
-                    frees.append(float(free_b) / _GIB)
-                except Exception:
-                    frees.append(tot_gib * 0.75)
-            else:
+            try:
+                free_b, _tot_b = cuda.mem_get_info(idx)
+                frees.append(float(free_b) / _GIB)
+            except Exception:
                 frees.append(tot_gib * 0.75)
         return GpuSnapshot(
             available=True,

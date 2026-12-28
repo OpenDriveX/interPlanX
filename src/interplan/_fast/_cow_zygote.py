@@ -997,10 +997,11 @@ def prewarm_cow_zygote(
     """Non-blocking prewarm of the CoW zygote (overlaps torch/module import + C++ map preloads with build_simulations)."""
     if sys.platform != "linux":
         return
+    synced_prefixes = get_synced_env_prefixes()
     env_updates = {
         k: v
         for k, v in os.environ.items()
-        if k.startswith(_SYNCED_ENV_PREFIXES)
+        if k.startswith(synced_prefixes)
     }
     affinity: Optional[List[int]] = None
     if hasattr(os, "sched_getaffinity"):

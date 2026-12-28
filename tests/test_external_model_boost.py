@@ -364,6 +364,7 @@ def test_multi_gpu_spawn_routing_guards_and_chunk_execution(
     ]
     w_proc = SingleMachineParallelExecutor(use_process_pool=True, max_workers=4)
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("interplan._fast.hardware_autotune.is_torch_cuda_initialized", lambda: False)
     monkeypatch.delenv("INTERPLAN_GPU_SERVER_SOCK", raising=False)
     monkeypatch.delenv("NUPLAN_GPU_SERVER_SOCK", raising=False)
@@ -397,6 +398,7 @@ def test_multi_gpu_spawn_routing_guards_and_chunk_execution(
     monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
 
     # Single GPU stays on gpu_pipeline
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("interplan._fast.hardware_autotune.is_torch_cuda_initialized", lambda: False)
     monkeypatch.setattr(
         "nuplan._fast.external_eval._probe_visible_gpus_without_cuda_init",
@@ -476,9 +478,17 @@ class _FileNotFoundPlanner(_SharedWeightsMLPPlanner):
 
 
 class _FakeTorchParam:
-    def __init__(self, requires_grad: bool = False, is_cuda: bool = False) -> None:
+    def __init__(
+        self,
+        requires_grad: bool = False,
+        is_cuda: bool = False,
+        grad: Any = None,
+        device: str = "cpu",
+    ) -> None:
         self.requires_grad = requires_grad
         self.is_cuda = is_cuda
+        self.grad = grad
+        self.device = device
 
 
 class _FakeTorchModule:
@@ -564,7 +574,8 @@ def test_cow_asset_dedup_safety_slots_and_nested_module_identity(monkeypatch: py
     slots_sl, bytes_sl = _collect_shared_cow_assets([_SlottedWeightPlanner(big_w, 1), _SlottedWeightPlanner(big_w, 2)])
     assert id(big_w) in slots_sl and len(bytes_sl) == 1
 
-    # 4. torch.nn.Module: reject submodule with training=True; preserve identity for nested frozen modules
+    # 4. torch.nn.Module: accept standard model.eval() (even with default requires_grad=True),
+    # reject training=True / non-CPU / attached grad / parameterless modules, preserve nested identity
     fake_torch = types.ModuleType("torch")
     fake_torch.nn = types.SimpleNamespace(Module=_FakeTorchModule)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
@@ -574,7 +585,20 @@ def test_cow_asset_dedup_safety_slots_and_nested_module_identity(monkeypatch: py
     slots_bad, _ = _collect_shared_cow_assets([_Holder(parent_bad, 1), _Holder(parent_bad, 2)])
     assert id(parent_bad) not in slots_bad
 
-    sub_ok = _FakeTorchModule(training=False, params=[_FakeTorchParam(False, False)])
+    # Standard model.eval() with default requires_grad=True MUST be deduplicated
+    eval_req_grad = _FakeTorchModule(training=False, params=[_FakeTorchParam(True, False)])
+    slots_rg, bytes_rg = _collect_shared_cow_assets([_Holder(eval_req_grad, 1), _Holder(eval_req_grad, 2)])
+    assert id(eval_req_grad) in slots_rg and len(bytes_rg) == 1
+
+    # Module with active .grad tensor, non-CPU device, or zero params/buffers MUST NOT be deduplicated
+    mod_with_grad = _FakeTorchModule(training=False, params=[_FakeTorchParam(True, False, grad=1.0)])
+    mod_meta = _FakeTorchModule(training=False, params=[_FakeTorchParam(False, False, device="meta")])
+    mod_empty = _FakeTorchModule(training=False, params=[], buffers=[])
+    for bad_mod in (mod_with_grad, mod_meta, mod_empty):
+        slots_m, _ = _collect_shared_cow_assets([_Holder(bad_mod, 1), _Holder(bad_mod, 2)])
+        assert id(bad_mod) not in slots_m
+
+    sub_ok = _FakeTorchModule(training=False, params=[_FakeTorchParam(True, False)])
     parent_ok = _FakeTorchModule(training=False, children=[sub_ok])
     p0 = _NestedModulePlanner(parent_ok, sub_ok, 0)
     p1 = _NestedModulePlanner(parent_ok, sub_ok, 1)
@@ -592,6 +616,152 @@ def test_cow_asset_dedup_safety_slots_and_nested_module_identity(monkeypatch: py
     assert rt0.sub is rt1.sub
 
 
+def test_batched_wave_mid_wave_failure_isolation_and_no_double_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not is_fast_enabled() or is_exact_math_mode() or get_interplan_cpp() is None:
+        pytest.skip("Requires NUPLAN_FAST=1 algo_exact and compiled C++20 extension")
+
+    maps_root, db_path, map_name, init_tok, t0_us, _rbs = _write_synthetic_gpkg_and_db(tmp_path)
+    w1 = np.zeros((16, 16), dtype=np.float64)
+    w2 = np.zeros((16, 1), dtype=np.float64)
+
+    class _MidWaveFaultPlanner(_SharedWeightsMLPPlanner):
+        """Batched planner injecting failures in initialize_batch, compute_planner_trajectories, or C++ step."""
+
+        def __init__(self, fault_mode: str, bad_indices: set[int]) -> None:
+            super().__init__(w1, w2, batched=True, stateless_batched=False, device_label="cpu")
+            self._fault_mode = fault_mode
+            self._bad_indices = set(bad_indices)
+            self._active_tags: List[int] = []
+            self._seen_init_ids: dict[int, int] = {}
+            self._next_tag = 0
+            self.step_counts: dict[int, int] = {}
+
+        def _tag_for_init(self, pi: PlannerInitialization) -> int:
+            key = id(pi)
+            if key not in self._seen_init_ids:
+                self._seen_init_ids[key] = self._next_tag
+                self._next_tag += 1
+            return self._seen_init_ids[key]
+
+        def initialize_batch(self, initializations: List[PlannerInitialization]) -> None:
+            tags = [self._tag_for_init(pi) for pi in initializations]
+            if self._fault_mode == "init" and any(t in self._bad_indices for t in tags):
+                raise RuntimeError(f"Injected initialize_batch fault for {tags}")
+            self._active_tags = tags
+
+        def compute_planner_trajectories(self, current_inputs: List[PlannerInput]) -> List[AbstractTrajectory]:
+            assert len(current_inputs) == len(self._active_tags)
+            for tag in self._active_tags:
+                self.step_counts[tag] = self.step_counts.get(tag, 0) + 1
+            if self._fault_mode == "compute":
+                for tag, inp in zip(self._active_tags, current_inputs):
+                    if tag in self._bad_indices and inp.iteration.index == 2:
+                        raise RuntimeError(f"Injected mid-wave compute fault for tag={tag}")
+            trajs = super().compute_planner_trajectories(current_inputs)
+            if self._fault_mode == "cpp_step":
+                out: List[AbstractTrajectory] = []
+                for tag, inp, tr in zip(self._active_tags, current_inputs, trajs):
+                    if tag in self._bad_indices and inp.iteration.index == 2:
+                        # Construct a valid Python InterpolatedTrajectory whose timestamps lie far in the
+                        # past so C++ session.step() fails while sibling sessions in batch_step_build succeed!
+                        ego = inp.history.ego_states[-1]
+                        bad_ts = np.array([100_000, 200_000], dtype=np.int64)
+                        bad_xyh = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+                        bad_v = np.zeros((2, 2), dtype=np.float64)
+                        bad_a = np.zeros((2, 2), dtype=np.float64)
+                        out.append(InterpolatedTrajectory.from_ego_arrays(ego, bad_ts, bad_xyh, bad_v, bad_a))
+                    else:
+                        out.append(tr)
+                return out
+            return trajs
+
+    # Reference baseline scores from clean Sequential execution (using zero-copy handoff so all 4 log_names are kept)
+    from nuplan._fast.metric_handoff import consume_pending_metric_handoff, metric_file_handoff_context
+
+    def _collect_handoff_scores(mdir: Path) -> dict[tuple[str, str], Any]:
+        tables_lists, _ = consume_pending_metric_handoff(mdir)
+        out_s: dict[tuple[str, str], Any] = {}
+        for mname, tbls in tables_lists.items():
+            for tbl in tbls:
+                for ln, sc in zip(tbl.column("log_name").to_pylist(), tbl.column("metric_score").to_pylist()):
+                    out_s[(str(ln), str(mname))] = sc
+        return out_s
+
+    ref_dir = tmp_path / "m_mw_ref"
+    ref_planner = _SharedWeightsMLPPlanner(w1, w2, batched=False, device_label="cpu")
+    ref_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, ref_dir, ref_planner)
+        for _ in range(4)
+    ]
+    for i, r in enumerate(ref_runners):
+        r.simulation.scenario._log_name = f"mw_{i}"
+    with metric_file_handoff_context([ref_dir]):
+        reps_ref = execute_runners(ref_runners, worker=Sequential(), num_gpus=0, num_cpus=1, exit_on_failure=True)
+        assert all(r.succeeded for r in reps_ref)
+        ref_scores = _collect_handoff_scores(ref_dir)
+
+    monkeypatch.setenv("INTERPLAN_EXEC_MODE", "gpu_pipeline")
+    monkeypatch.setenv("INTERPLAN_BATCH_SIZE", "4")
+    w_thr = SingleMachineParallelExecutor(use_process_pool=False, max_workers=4)
+
+    for mode, bad_set in [("init", {1}), ("compute", {2}), ("cpp_step", {1})]:
+        mdir = tmp_path / f"m_mw_{mode}"
+        p_fault = _MidWaveFaultPlanner(mode, bad_set)
+        runners = [
+            _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, mdir, p_fault)
+            for _ in range(4)
+        ]
+        for i, r in enumerate(runners):
+            r.simulation.scenario._log_name = f"mw_{i}"
+        with metric_file_handoff_context([mdir]):
+            reps = execute_runners(runners, worker=w_thr, num_gpus=0, num_cpus=1, exit_on_failure=False)
+            assert [r.succeeded for r in reps] == [i not in bad_set for i in range(4)], (mode, [r.succeeded for r in reps])
+            got_scores = _collect_handoff_scores(mdir)
+        # Verify surviving scenarios match exact Sequential metrics (proving ZERO double-stepping!)
+        for i in range(4):
+            if i in bad_set:
+                continue
+            lname = f"mw_{i}"
+            scen_keys = [k for k in ref_scores if k[0] == lname]
+            assert scen_keys
+            for k in scen_keys:
+                rv, gv = ref_scores[k], got_scores[k]
+                if rv is None:
+                    assert gv is None
+                elif math.isnan(float(rv)):
+                    assert gv is not None and math.isnan(float(gv))
+                else:
+                    assert gv is not None and math.isclose(float(gv), float(rv), rel_tol=1e-9, abs_tol=1e-9), (mode, k, gv, rv)
+
+    # All-failing first wave (bs=2, bad={0, 1}) must still admit and complete wave 2 ({2, 3})!
+    monkeypatch.setenv("INTERPLAN_BATCH_SIZE", "2")
+    p_allbad = _MidWaveFaultPlanner("init", {0, 1})
+    runners_w2 = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_mw_w2", p_allbad)
+        for _ in range(4)
+    ]
+    for i, r in enumerate(runners_w2):
+        r.simulation.scenario._log_name = f"mw2_{i}"
+    reps_w2 = execute_runners(runners_w2, worker=w_thr, num_gpus=0, num_cpus=1, exit_on_failure=False)
+    assert [r.succeeded for r in reps_w2] == [False, False, True, True]
+
+    # exit_on_failure=True must propagate ValueError on C++ step error in batch_step_build
+    monkeypatch.setenv("INTERPLAN_BATCH_SIZE", "4")
+    p_exit = _MidWaveFaultPlanner("cpp_step", {1})
+    runners_exit = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_mw_exit", p_exit)
+        for _ in range(4)
+    ]
+    for i, r in enumerate(runners_exit):
+        r.simulation.scenario._log_name = f"mwe_{i}"
+    with pytest.raises(ValueError):
+        execute_runners(runners_exit, worker=w_thr, num_gpus=0, num_cpus=1, exit_on_failure=True)
+    monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
+    monkeypatch.delenv("INTERPLAN_BATCH_SIZE", raising=False)
+
+
 def test_multi_gpu_spawn_non_batched_map_fallback_and_oserror_propagation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -607,6 +777,7 @@ def test_multi_gpu_spawn_non_batched_map_fallback_and_oserror_propagation(
     # NUPLAN_FAST_NATIVE_MAP=0 forces fallback to stock NuPlanMap(map_root, map_version, map_name)!
     monkeypatch.setenv("NUPLAN_FAST_NATIVE_MAP", "0")
     monkeypatch.setenv("INTERPLAN_EXEC_MODE", "multi_gpu_spawn")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("interplan._fast.hardware_autotune.is_torch_cuda_initialized", lambda: False)
     monkeypatch.setattr(
         "nuplan._fast.external_eval._probe_visible_gpus_without_cuda_init",
@@ -663,3 +834,34 @@ def test_multi_gpu_spawn_non_batched_map_fallback_and_oserror_propagation(
     with pytest.raises(FileNotFoundError, match="missing_checkpoint.pt"):
         execute_runners(fnf_runners, worker=w_mg, num_gpus=1.0, num_cpus=1, exit_on_failure=True)
     monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
+
+
+def test_probe_gpu_snapshot_does_not_initialize_cuda_in_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from interplan._fast.hardware_autotune import probe_gpu_snapshot
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def _forbid_get_props(_idx: int) -> Any:
+        raise AssertionError("probe_gpu_snapshot must never call get_device_properties() before CUDA init")
+
+    fake_cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        is_available=lambda: True,
+        device_count=lambda: 2,
+        get_device_properties=_forbid_get_props,
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = fake_cuda  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(
+        "nuplan._fast.external_eval._probe_visible_gpus_without_cuda_init",
+        lambda: [("0", 20.0), ("1", 18.0)],
+    )
+    snap = probe_gpu_snapshot(allow_import_torch=False)
+    assert snap.available is True
+    assert snap.device_count == 2
+    assert snap.cuda_initialized is False
+    assert math.isclose(snap.min_free_vram_gib, 18.0)
