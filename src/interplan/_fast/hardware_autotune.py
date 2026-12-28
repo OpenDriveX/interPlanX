@@ -224,6 +224,15 @@ def _is_main_module_forkserver_safe() -> bool:
         return False
 
 
+class _NullPickleSink:
+    """Zero-allocation writable sink for verifying picklability without retaining serialized bytes."""
+
+    __slots__ = ()
+
+    def write(self, data: Any) -> int:
+        return len(data)
+
+
 def _planners_picklable_for_forkserver(runners: Any) -> bool:
     """Verify every distinct runner planner instance can be pickled cleanly for process workers."""
     if not runners:
@@ -235,10 +244,32 @@ def _planners_picklable_for_forkserver(runners: Any) -> bool:
             continue
         seen_ids.add(id(p))
         try:
-            pickle.dumps(p, protocol=pickle.HIGHEST_PROTOCOL)
+            pickle.Pickler(_NullPickleSink(), protocol=pickle.HIGHEST_PROTOCOL).dump(p)  # type: ignore[arg-type]
         except Exception:
             return False
     return True
+
+
+def _is_main_module_spawn_safe(runners: Any) -> bool:
+    """Return False when multiprocessing.spawn would fail (e.g. ``<stdin>``) or recurse."""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is None:
+        return False
+    if getattr(getattr(main_mod, "__spec__", None), "name", None) is not None:
+        return True
+    main_file = getattr(main_mod, "__file__", None)
+    if main_file is None:
+        # Under `python -c` / Jupyter / REPL, spawn skips init_main_from_path; safe iff no planner lives in __main__.
+        return not any(type(r.planner).__module__ == "__main__" for r in runners)
+    if not isinstance(main_file, str) or not main_file or main_file in ("<stdin>", "<string>"):
+        return False
+    p = Path(main_file)
+    if not p.is_file():
+        return False
+    try:
+        return "__main__" in p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
 
 
 def is_forkserver_safe(runners: Any) -> bool:
@@ -259,35 +290,101 @@ def is_cow_zygote_safe(runners: Any) -> bool:
     return _planners_picklable_for_forkserver(runners)
 
 
+def _host_has_visible_gpu_hint() -> bool:
+    if _visible_cuda_env_empty():
+        return False
+    return (
+        probe_gpu_snapshot(allow_import_torch=False).available
+        or os.path.exists("/dev/nvidia0")
+        or os.path.exists("/dev/nvidiactl")
+    )
+
+
 def _device_val_uses_cuda(val: Any) -> bool:
     if val is None:
         return False
+    dev_type = getattr(val, "type", None)
+    if isinstance(dev_type, str):
+        return dev_type.lower().startswith("cuda")
     s = str(val).strip().lower()
     if s.startswith("cuda"):
         return True
-    return (
-        s == "auto"
-        and not _visible_cuda_env_empty()
-        and (
-            probe_gpu_snapshot(allow_import_torch=False).available
-            or os.path.exists("/dev/nvidia0")
-            or os.path.exists("/dev/nvidiactl")
-        )
-    )
+    return s == "auto" and _host_has_visible_gpu_hint()
+
+
+def _device_val_has_explicit_nonzero_cuda_index(val: Any) -> bool:
+    """Return True if ``val`` pins a non-zero CUDA ordinal (e.g. 'cuda:1' or torch.device('cuda', 1))."""
+    if val is None:
+        return False
+    dev_type = getattr(val, "type", None)
+    if isinstance(dev_type, str):
+        if dev_type.lower() != "cuda":
+            return False
+        idx = getattr(val, "index", None)
+        return idx is not None and int(idx) != 0
+    if isinstance(val, str):
+        cleaned = val.strip().lower()
+        if cleaned.startswith("cuda:"):
+            suffix = cleaned.split(":", 1)[1].strip()
+            try:
+                return int(suffix) != 0
+            except ValueError:
+                return True
+    return False
+
+
+def _planners_target_explicit_nonzero_cuda_ordinal(runners: Any) -> bool:
+    """Return True if any runner's planner targets an explicit non-zero CUDA ordinal."""
+    planners = [r.planner for r in runners]
+    try:
+        from nuplan._fast.external_eval import _planners_target_explicit_nonzero_cuda_ordinal as _np_check
+
+        return bool(_np_check(planners))
+    except Exception:
+        pass
+    seen: set[int] = set()
+    for planner in planners:
+        pid = id(planner)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        for obj in (planner, getattr(planner, "_core", None), getattr(planner, "_model_loader", None)):
+            if obj is None:
+                continue
+            for attr in ("_device_spec", "_device", "device"):
+                if _device_val_has_explicit_nonzero_cuda_index(getattr(obj, attr, None)):
+                    return True
+    return False
 
 
 def _planner_uses_cuda(planner: Any) -> bool:
     """Best-effort check whether a custom planner targets CUDA without triggering CUDA init."""
+    ml_loader = getattr(planner, "_model_loader", None)
+    if ml_loader is not None and hasattr(ml_loader, "_device_spec"):
+        ds = getattr(ml_loader, "_device_spec", None)
+        if ds is None or (isinstance(ds, str) and ds.strip().lower() in ("", "auto")):
+            if _host_has_visible_gpu_hint():
+                return True
     checks = (
-        (planner, ("_device", "device")),
-        (getattr(planner, "_core", None), ("device", "_device")),
-        (getattr(planner, "_model_loader", None), ("_device_spec", "device", "_device")),
+        (planner, ("_device_spec", "_device", "device")),
+        (getattr(planner, "_core", None), ("_device_spec", "device", "_device")),
+        (ml_loader, ("_device_spec", "device", "_device")),
     )
-    return any(
+    if any(
         obj is not None and _device_val_uses_cuda(getattr(obj, attr, None))
         for obj, attrs in checks
         for attr in attrs
-    )
+    ):
+        return True
+    if "torch" in sys.modules:
+        try:
+            from nuplan._fast.external_eval import _planners_hold_live_cuda_tensors
+
+            if _planners_hold_live_cuda_tensors([planner]):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _has_external_shm_gpu_server() -> bool:
@@ -436,7 +533,13 @@ def resolve_custom_execution_plan(
         elif env_mode == "thread_pool" and not distinct_planners:
             env_mode = "sequential"
         elif env_mode == "multi_gpu_spawn":
-            if cuda_init or n_sc < 2 or not _planners_picklable_for_forkserver(runners):
+            if (
+                cuda_init
+                or n_sc < 2
+                or not _is_main_module_spawn_safe(runners)
+                or _planners_target_explicit_nonzero_cuda_ordinal(runners)
+                or not _planners_picklable_for_forkserver(runners)
+            ):
                 env_mode = "gpu_pipeline"
             else:
                 mg_w, mg_gpus = _probe_multi_gpu_workers(worker, num_cpus, n_sc)
@@ -485,6 +588,8 @@ def resolve_custom_execution_plan(
             and not (0.0 < req_gpus < 1.0)
             and isinstance(worker, SingleMachineParallelExecutor)
             and worker.use_process_pool
+            and _is_main_module_spawn_safe(runners)
+            and not _planners_target_explicit_nonzero_cuda_ordinal(runners)
             and _planners_picklable_for_forkserver(runners)
         ):
             mg_w, mg_gpus = _probe_multi_gpu_workers(worker, num_cpus, n_sc)

@@ -865,3 +865,147 @@ def test_probe_gpu_snapshot_does_not_initialize_cuda_in_parent(monkeypatch: pyte
     assert snap.device_count == 2
     assert snap.cuda_initialized is False
     assert math.isclose(snap.min_free_vram_gib, 18.0)
+
+
+class _WrappedBackboneModule(_FakeTorchModule):
+    """Per-scenario wrapper nn.Module owning a shared inner backbone module via _modules."""
+
+    def __init__(self, backbone: _FakeTorchModule, tag: int) -> None:
+        super().__init__(training=False, children=[backbone])
+        self._modules = {"backbone": backbone}
+        self.tag = tag
+
+
+class _WrappedBackbonePlanner:
+    def __init__(self, backbone: _FakeTorchModule, tag: int) -> None:
+        self.model = _WrappedBackboneModule(backbone, tag)
+        self.tag = tag
+
+
+class _ExplicitDeviceSpecPlanner(_SharedWeightsMLPPlanner):
+    def __init__(self, w1: np.ndarray, w2: np.ndarray, device_spec: Any) -> None:
+        super().__init__(w1, w2, device_label="cpu")
+        self._device = None
+        self._device_spec = device_spec
+
+
+class _FakeMLNoneDevicePlanner(_SharedWeightsMLPPlanner):
+    def __init__(self, w1: np.ndarray, w2: np.ndarray, device_spec: Any = None) -> None:
+        super().__init__(w1, w2, device_label="cpu")
+        self._device = None
+        self._model_loader = type("_Loader", (), {"_device_spec": device_spec})()
+
+
+def test_gpu_routing_ml_none_cuda1_wrapped_cow_and_same_init_lockstep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    if not is_fast_enabled() or is_exact_math_mode() or get_interplan_cpp() is None:
+        pytest.skip("Requires NUPLAN_FAST=1 algo_exact and compiled C++20 extension")
+
+    # 1. Wrapped shared backbone inside per-scenario nn.Module wrapper MUST deduplicate to 1 slot,
+    #    while a directly shared multi-layer nn.Module MUST remain 1 maximal root slot (not fragmented).
+    fake_torch = types.ModuleType("torch")
+    fake_torch.nn = types.SimpleNamespace(Module=_FakeTorchModule)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    leaf_layer = _FakeTorchModule(training=False, params=[_FakeTorchParam(True, False)])
+    shared_backbone = _FakeTorchModule(training=False, children=[leaf_layer])
+    shared_backbone._modules = {"fc": leaf_layer}
+
+    wrapped_planners = [_WrappedBackbonePlanner(shared_backbone, i) for i in range(4)]
+    slots_w, bytes_w = _collect_shared_cow_assets(wrapped_planners)
+    assert id(shared_backbone) in slots_w
+    assert len(bytes_w) == 1
+    assert id(leaf_layer) not in slots_w  # maximal root only
+
+    class _DirectHolder:
+        def __init__(self, m: Any, tag: int) -> None:
+            self.model = m
+            self.tag = tag
+
+    slots_dir, bytes_dir = _collect_shared_cow_assets(
+        [_DirectHolder(shared_backbone, 0), _DirectHolder(shared_backbone, 1)]
+    )
+    assert id(shared_backbone) in slots_dir and len(bytes_dir) == 1
+    assert id(leaf_layer) not in slots_dir
+
+    # Round-trip identity check for wrapped planners
+    preloaded_w = [_loads_with_shared_assets(ab, []) for ab in bytes_w]
+    rt_w0 = _loads_with_shared_assets(_dumps_with_shared_assets(wrapped_planners[0], slots_w, _COW_ASSET_TAG), preloaded_w)
+    rt_w1 = _loads_with_shared_assets(_dumps_with_shared_assets(wrapped_planners[1], slots_w, _COW_ASSET_TAG), preloaded_w)
+    assert rt_w0.model is not rt_w1.model
+    assert rt_w0.model._modules["backbone"] is rt_w1.model._modules["backbone"]
+    assert rt_w0.tag == 0 and rt_w1.tag == 1
+
+    # 2. MLPlanner(device=None) and planner._device_spec='cuda' detect GPU; explicit cuda:1 falls back to gpu_pipeline
+    maps_root, db_path, map_name, init_tok, t0_us, _rbs = _write_synthetic_gpkg_and_db(tmp_path)
+    w1 = np.zeros((16, 16), dtype=np.float64)
+    w2 = np.zeros((16, 1), dtype=np.float64)
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
+    monkeypatch.setattr("interplan._fast.hardware_autotune.is_torch_cuda_initialized", lambda: False)
+    monkeypatch.setattr("interplan._fast.hardware_autotune._host_has_visible_gpu_hint", lambda: True)
+    monkeypatch.setattr(
+        "nuplan._fast.external_eval._probe_visible_gpus_without_cuda_init",
+        lambda: [("GPU-A", 20.0), ("GPU-B", 20.0)],
+    )
+    w_proc = SingleMachineParallelExecutor(use_process_pool=True, max_workers=2)
+
+    p_ml_none = _FakeMLNoneDevicePlanner(w1, w2, device_spec=None)
+    ml_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_mln", p_ml_none)
+        for _ in range(8)
+    ]
+    plan_ml_none = resolve_custom_execution_plan(ml_runners, worker=w_proc, num_gpus=None, num_cpus=1)
+    assert plan_ml_none.device == "cuda"
+    assert plan_ml_none.backend in ("multi_gpu_spawn", "gpu_pipeline")
+
+    p_dspec = _ExplicitDeviceSpecPlanner(w1, w2, device_spec="cuda")
+    ds_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_ds", p_dspec)
+        for _ in range(8)
+    ]
+    plan_ds = resolve_custom_execution_plan(ds_runners, worker=w_proc, num_gpus=None, num_cpus=1)
+    assert plan_ds.backend == "multi_gpu_spawn" and plan_ds.device == "cuda"
+
+    p_c1 = _SharedWeightsMLPPlanner(w1, w2, device_label="cuda:1")
+    c1_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_c1", p_c1)
+        for _ in range(8)
+    ]
+    plan_c1_auto = resolve_custom_execution_plan(c1_runners, worker=w_proc, num_gpus=1.0, num_cpus=1)
+    assert plan_c1_auto.backend == "gpu_pipeline" and plan_c1_auto.device == "cuda"
+    monkeypatch.setenv("INTERPLAN_EXEC_MODE", "multi_gpu_spawn")
+    plan_c1_forced = resolve_custom_execution_plan(c1_runners, worker=w_proc, num_gpus=1.0, num_cpus=1)
+    assert plan_c1_forced.backend == "gpu_pipeline" and plan_c1_forced.device == "cuda"
+    monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
+
+    # 3. Same-init batched planner (no initialize_batch, not stateless) calls initialize() ONCE per wave
+    class _CountingSameInitBatched(_SharedWeightsMLPPlanner):
+        def __init__(self) -> None:
+            super().__init__(w1, w2, batched=True, stateless_batched=False, device_label="cpu")
+            self.init_calls = 0
+
+        def initialize(self, initialization: PlannerInitialization) -> None:
+            self.init_calls += 1
+            super().initialize(initialization)
+
+    monkeypatch.setenv("INTERPLAN_EXEC_MODE", "gpu_pipeline")
+    monkeypatch.setenv("INTERPLAN_BATCH_SIZE", "2")
+    p_cnt = _CountingSameInitBatched()
+    cnt_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_cnt", p_cnt)
+        for _ in range(4)
+    ]
+    for i, r in enumerate(cnt_runners):
+        r.simulation.scenario._log_name = f"cnt_{i}"
+    w_thr = SingleMachineParallelExecutor(use_process_pool=False, max_workers=2)
+    reps_cnt = execute_runners(cnt_runners, worker=w_thr, num_gpus=0, num_cpus=1, exit_on_failure=True)
+    assert len(reps_cnt) == 4 and all(r.succeeded for r in reps_cnt)
+    assert p_cnt.init_calls == 2
+    monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
+    monkeypatch.delenv("INTERPLAN_BATCH_SIZE", raising=False)

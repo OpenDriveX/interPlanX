@@ -677,6 +677,11 @@ def _run_gpu_pipeline_batch(
             def _refill_active(wave_changed: bool = False) -> None:
                 need_sync = wave_changed
                 while True:
+                    # For shared planners without initialize_batch or stateless_batched_inference,
+                    # drain the current lockstep wave before admitting new scenarios so initialize()
+                    # is never called mid-episode while sibling scenarios are still running.
+                    if enforce_same_init_wave and active:
+                        break
                     _fill_init_prefetch(max(prefetch_depth, bs))
                     wave_map_idx: Optional[int] = None
                     wave_init_sig: Optional[Tuple[Any, ...]] = None
@@ -740,22 +745,43 @@ def _run_gpu_pipeline_batch(
                             _sync_init_batch()
                             need_sync = False
                     elif new_inits:
-                        for sc_idx, pi in new_inits:
+                        if enforce_same_init_wave:
+                            # All scenarios in this lockstep wave share identical init_sig on planner0:
+                            # initialize planner0 ONCE for the wave instead of redundantly per slot.
                             try:
-                                runners[sc_idx].planner.initialize(pi)
+                                planner0.initialize(new_inits[0][1])
                             except Exception:
-                                _reset_planner_runtime_buffers(runners[sc_idx].planner)
-                                st_bad = active.pop(sc_idx, None)
+                                _reset_planner_runtime_buffers(planner0)
                                 if exit_on_failure:
                                     raise
-                                t0_bad = st_bad["t_start"] if st_bad is not None else time.perf_counter()
-                                results[sc_idx] = (
-                                    False,
-                                    traceback.format_exc(),
-                                    time.perf_counter() - t0_bad,
-                                    [],
-                                    None,
-                                )
+                                err_tb = traceback.format_exc()
+                                for sc_idx, _pi in new_inits:
+                                    st_bad = active.pop(sc_idx, None)
+                                    t0_bad = st_bad["t_start"] if st_bad is not None else time.perf_counter()
+                                    results[sc_idx] = (
+                                        False,
+                                        err_tb,
+                                        time.perf_counter() - t0_bad,
+                                        [],
+                                        None,
+                                    )
+                        else:
+                            for sc_idx, pi in new_inits:
+                                try:
+                                    runners[sc_idx].planner.initialize(pi)
+                                except Exception:
+                                    _reset_planner_runtime_buffers(runners[sc_idx].planner)
+                                    st_bad = active.pop(sc_idx, None)
+                                    if exit_on_failure:
+                                        raise
+                                    t0_bad = st_bad["t_start"] if st_bad is not None else time.perf_counter()
+                                    results[sc_idx] = (
+                                        False,
+                                        traceback.format_exc(),
+                                        time.perf_counter() - t0_bad,
+                                        [],
+                                        None,
+                                    )
                     _fill_init_prefetch(max(prefetch_depth, bs))
                     if active or (not held_ready and not init_futs):
                         break
@@ -1055,16 +1081,44 @@ def _run_gpu_spawn_city_chunk(
 _SHARED_ARRAY_MIN_BYTES = 65536
 
 
-def _iter_obj_children(cur: Any) -> List[Any]:
-    """Yield direct attribute/container children of ``cur`` (supporting both ``__dict__`` and ``__slots__``)."""
+def _iter_obj_children(cur: Any, nn_module_cls: Any = None) -> List[Any]:
+    """Yield direct attribute/container children of ``cur`` (supporting ``__dict__``, ``__slots__``, ``nn.Module``)."""
     if isinstance(cur, dict):
-        return list(cur.values())
+        return list(cur.values()) if len(cur) <= 128 else []
     if isinstance(cur, (list, tuple)):
         return list(cur) if len(cur) <= 64 else []
+    if isinstance(cur, (str, bytes, bytearray, int, float, bool, type(None), np.ndarray)):
+        return []
     out: List[Any] = []
     d = getattr(cur, "__dict__", None)
     if isinstance(d, dict):
-        out.extend(d.values())
+        if nn_module_cls is not None and isinstance(cur, nn_module_cls):
+            # Yield child nn.Modules directly (+1 depth instead of +2 through _modules dict)
+            # while skipping internal parameter/buffer/hook registries.
+            mods = d.get("_modules")
+            if isinstance(mods, dict):
+                out.extend(v for v in mods.values() if v is not None)
+            for k, v in d.items():
+                if k not in (
+                    "_modules",
+                    "_parameters",
+                    "_buffers",
+                    "_non_persistent_buffers_set",
+                    "_backward_hooks",
+                    "_backward_pre_hooks",
+                    "_forward_hooks",
+                    "_forward_hooks_with_kwargs",
+                    "_forward_hooks_always_called",
+                    "_forward_pre_hooks",
+                    "_forward_pre_hooks_with_kwargs",
+                    "_state_dict_hooks",
+                    "_state_dict_pre_hooks",
+                    "_load_state_dict_pre_hooks",
+                    "_load_state_dict_post_hooks",
+                ):
+                    out.append(v)
+        else:
+            out.extend(d.values())
     cls = type(cur)
     if hasattr(cls, "__mro__"):
         for base in cls.__mro__:
@@ -1120,8 +1174,10 @@ def _is_cow_shareable_asset(obj: Any, nn_module_cls: Any) -> bool:
 def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], List[bytes]]:
     """Find large read-only numpy arrays or frozen CPU eval torch modules shared across >=2 distinct planners.
 
-    Nested shared assets are topologically ordered (children before parents) and serialized using
-    persistent IDs so object identity is preserved with zero duplicate bytes.
+    Handles both directly shared modules and shared backbones wrapped inside per-scenario wrapper
+    ``nn.Module`` instances, selects maximal shared roots (avoiding fragmenting a shared model into
+    tiny per-layer slots), and topologically orders nested shared assets children-before-parents so
+    persistent IDs preserve exact object identity with zero duplicate bytes.
     """
     if len(planners) < 2:
         return {}, []
@@ -1131,6 +1187,11 @@ def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], Lis
     asset_objs: Dict[int, Any] = {}
     order_ids: List[int] = []
 
+    def _max_depth_for(obj: Any) -> int:
+        return 8 if (nn_module_cls is not None and isinstance(obj, nn_module_cls)) else 4
+
+    # Pass 1: count distinct planners referencing every shareable asset (descending through unique
+    # outer nn.Module wrappers so shared child backbones inside per-scenario wrappers are discovered).
     for planner in planners:
         seen_in_planner: set[int] = set()
         stack: List[Tuple[Any, int]] = [(planner, 0)]
@@ -1145,13 +1206,40 @@ def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], Lis
                     asset_objs[cid] = cur
                     order_ids.append(cid)
                 asset_counts[cid] = asset_counts.get(cid, 0) + 1
+                if type(cur) is np.ndarray:
+                    continue
+            if depth >= _max_depth_for(cur):
                 continue
-            if depth >= 4:
-                continue
-            for child in _iter_obj_children(cur):
+            for child in _iter_obj_children(cur, nn_module_cls):
                 stack.append((child, depth + 1))
 
-    cand_ids = [aid for aid in order_ids if asset_counts.get(aid, 0) >= 2]
+    shared_set = {aid for aid in order_ids if asset_counts.get(aid, 0) >= 2}
+    if not shared_set:
+        return {}, []
+
+    # Pass 2: select maximal shared roots (shared assets reachable from any planner without first
+    # passing through an ancestor shared asset). This keeps a shared nn.Sequential as 1 slot while
+    # still selecting both a shared parent AND a shared submodule if any planner references the
+    # submodule directly (or through a non-shared wrapper).
+    root_set: set[int] = set()
+    for planner in planners:
+        seen_r: set[int] = set()
+        stack_r: List[Tuple[Any, int]] = [(planner, 0)]
+        while stack_r:
+            cur, depth = stack_r.pop()
+            cid = id(cur)
+            if cid in seen_r:
+                continue
+            seen_r.add(cid)
+            if depth > 0 and cid in shared_set:
+                root_set.add(cid)
+                continue
+            if depth >= _max_depth_for(cur):
+                continue
+            for child in _iter_obj_children(cur, nn_module_cls):
+                stack_r.append((child, depth + 1))
+
+    cand_ids = [aid for aid in order_ids if aid in root_set]
     if not cand_ids:
         return {}, []
 
@@ -1164,7 +1252,7 @@ def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], Lis
             if type(obj) is np.ndarray:
                 continue
             seen_sub: set[int] = {aid}
-            sub_stack: List[Tuple[Any, int]] = [(c, 1) for c in _iter_obj_children(obj)]
+            sub_stack: List[Tuple[Any, int]] = [(c, 1) for c in _iter_obj_children(obj, nn_module_cls)]
             while sub_stack:
                 cur, d = sub_stack.pop()
                 cid = id(cur)
@@ -1174,8 +1262,8 @@ def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], Lis
                 if cid in cand_set:
                     deps[aid].append(cid)
                     continue
-                if d < 4:
-                    for ch in _iter_obj_children(cur):
+                if d < 8:
+                    for ch in _iter_obj_children(cur, nn_module_cls):
                         sub_stack.append((ch, d + 1))
 
     topo_ids: List[int] = []
