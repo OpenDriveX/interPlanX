@@ -9,7 +9,7 @@ import os
 import pickle
 import struct
 from pathlib import Path
-from typing import List, Type
+from typing import Any, List, Type
 
 import numpy as np
 import pytest
@@ -145,21 +145,23 @@ class _SharedWeightsMLPPlanner(AbstractPlanner):
 # ---------------------------------------------------------------------------
 # 1. C-API EgoState rear_axle pre-population & TrackedObjects._ranges_per_type
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", ["algo_exact", "math_exact"])
 def test_interplan_c_api_ego_rear_axle_and_obs_ranges_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     cpp = get_interplan_cpp()
     if cpp is None:
         pytest.skip("interPlanX C++20 extension unavailable")
 
     monkeypatch.setenv("NUPLAN_FAST", "1")
-    monkeypatch.setenv("NUPLAN_FAST_MODE", "algo_exact")
+    monkeypatch.setenv("NUPLAN_MATH_MODE", mode)
 
     vp = get_pacifica_parameters()
     r2c = float(vp.rear_axle_to_center)
     length, width, height = float(vp.length), float(vp.width), float(vp.height)
 
     # Verify rear_axle is pre-populated in CarFootprint.__dict__ with 0-ULP parity vs Python
+    # and never aliases _exact_rear_axle mutably.
     for pose in [
         (12345.678, -9876.543, 0.7891234),
         (0.0, 0.0, 0.0),
@@ -170,6 +172,7 @@ def test_interplan_c_api_ego_rear_axle_and_obs_ranges_parity(
         e_c = cpp.build_ego_state_fast(ego_tup, vp, r2c, length, width, height, _PY_EGO_TYPES_FAST)
         assert "rear_axle" in e_c.car_footprint.__dict__
         assert "_exact_rear_axle" in e_c.car_footprint.__dict__
+        assert e_c.car_footprint.__dict__["rear_axle"] is not e_c.car_footprint.__dict__["_exact_rear_axle"]
 
         e_py = EgoState.build_from_rear_axle(
             StateSE2(pose[0], pose[1], pose[2]),
@@ -447,4 +450,216 @@ def test_multi_gpu_spawn_routing_guards_and_chunk_execution(
         r.simulation.scenario._log_name = f"mg_{i}"
     reps_mg = execute_runners(mg_runners, worker=w_mg, num_gpus=1.0, num_cpus=1, exit_on_failure=True)
     assert len(reps_mg) == 4 and all(r.succeeded for r in reps_mg)
+    monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests: multi_gpu_spawn non-batched map fallback + shared planner reuse,
+#    CoW asset dedup safety (dtype=object, subclasses, __slots__, nested nn.Module identity)
+# ---------------------------------------------------------------------------
+class _MapFallbackNonBatchedPlanner(_SharedWeightsMLPPlanner):
+    """Shared non-batched planner exercising map_api including NuPlanMap fallback."""
+
+    def initialize(self, initialization: PlannerInitialization) -> None:
+        from nuplan.common.actor_state.state_representation import Point2D
+        from nuplan.common.maps.maps_datatypes import SemanticMapLayer
+
+        super().initialize(initialization)
+        _ = initialization.map_api.get_proximal_map_objects(Point2D(0.0, 0.0), 20.0, [SemanticMapLayer.LANE])
+
+
+class _FileNotFoundPlanner(_SharedWeightsMLPPlanner):
+    """Planner raising FileNotFoundError (subclass of OSError) to test exit_on_failure propagation."""
+
+    def compute_planner_trajectory(self, current_input: PlannerInput) -> AbstractTrajectory:
+        raise FileNotFoundError("missing_checkpoint.pt")
+
+
+class _FakeTorchParam:
+    def __init__(self, requires_grad: bool = False, is_cuda: bool = False) -> None:
+        self.requires_grad = requires_grad
+        self.is_cuda = is_cuda
+
+
+class _FakeTorchModule:
+    def __init__(
+        self,
+        *,
+        training: bool = False,
+        params: List[_FakeTorchParam] | None = None,
+        buffers: List[_FakeTorchParam] | None = None,
+        children: List[_FakeTorchModule] | None = None,
+    ) -> None:
+        self.training = training
+        self._params = list(params or [])
+        self._buffers = list(buffers or [])
+        self._children = list(children or [])
+        for i, ch in enumerate(self._children):
+            setattr(self, f"sub_{i}", ch)
+
+    def parameters(self) -> List[_FakeTorchParam]:
+        out = list(self._params)
+        for ch in self._children:
+            out.extend(ch.parameters())
+        return out
+
+    def buffers(self) -> List[_FakeTorchParam]:
+        out = list(self._buffers)
+        for ch in self._children:
+            out.extend(ch.buffers())
+        return out
+
+    def modules(self) -> List[_FakeTorchModule]:
+        out = [self]
+        for ch in self._children:
+            out.extend(ch.modules())
+        return out
+
+
+class _NestedModulePlanner:
+    def __init__(self, parent_mod: Any, sub_mod: Any, tag: int) -> None:
+        self.parent = parent_mod
+        self.sub = sub_mod
+        self.tag = tag
+
+
+class _SlottedWeightPlanner:
+    __slots__ = ("w", "tag")
+
+    def __init__(self, w: np.ndarray, tag: int) -> None:
+        self.w = w
+        self.tag = tag
+
+
+def test_cow_asset_dedup_safety_slots_and_nested_module_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    # 1. Read-only dtype=object array MUST NOT be deduplicated (elements are mutable Python dicts)
+    obj_arr = np.empty(10_000, dtype=object)
+    for i in range(10_000):
+        obj_arr[i] = {"k": i}
+    obj_arr.setflags(write=False)
+
+    class _Holder:
+        def __init__(self, a: Any, tag: int) -> None:
+            self.a = a
+            self.tag = tag
+
+    slots_obj, _ = _collect_shared_cow_assets([_Holder(obj_arr, 1), _Holder(obj_arr, 2)])
+    assert id(obj_arr) not in slots_obj
+
+    # 2. np.ndarray subclass MUST NOT be deduplicated
+    class _SubArr(np.ndarray):
+        pass
+
+    sub_arr = np.ones((256, 256), dtype=np.float32).view(_SubArr)
+    sub_arr.setflags(write=False)
+    slots_sub, _ = _collect_shared_cow_assets([_Holder(sub_arr, 1), _Holder(sub_arr, 2)])
+    assert id(sub_arr) not in slots_sub
+
+    # 3. __slots__ planner read-only float32 array MUST be deduplicated
+    big_w = np.ones((256, 256), dtype=np.float32)
+    big_w.setflags(write=False)
+    slots_sl, bytes_sl = _collect_shared_cow_assets([_SlottedWeightPlanner(big_w, 1), _SlottedWeightPlanner(big_w, 2)])
+    assert id(big_w) in slots_sl and len(bytes_sl) == 1
+
+    # 4. torch.nn.Module: reject submodule with training=True; preserve identity for nested frozen modules
+    fake_torch = types.ModuleType("torch")
+    fake_torch.nn = types.SimpleNamespace(Module=_FakeTorchModule)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    sub_train = _FakeTorchModule(training=True, params=[_FakeTorchParam(False, False)])
+    parent_bad = _FakeTorchModule(training=False, children=[sub_train])
+    slots_bad, _ = _collect_shared_cow_assets([_Holder(parent_bad, 1), _Holder(parent_bad, 2)])
+    assert id(parent_bad) not in slots_bad
+
+    sub_ok = _FakeTorchModule(training=False, params=[_FakeTorchParam(False, False)])
+    parent_ok = _FakeTorchModule(training=False, children=[sub_ok])
+    p0 = _NestedModulePlanner(parent_ok, sub_ok, 0)
+    p1 = _NestedModulePlanner(parent_ok, sub_ok, 1)
+    slots_nested, bytes_nested = _collect_shared_cow_assets([p0, p1])
+    assert id(sub_ok) in slots_nested and id(parent_ok) in slots_nested
+    assert slots_nested[id(sub_ok)] < slots_nested[id(parent_ok)]
+
+    preloaded: List[Any] = []
+    for ab in bytes_nested:
+        preloaded.append(_loads_with_shared_assets(ab, preloaded))
+    rt0 = _loads_with_shared_assets(_dumps_with_shared_assets(p0, slots_nested, _COW_ASSET_TAG), preloaded)
+    rt1 = _loads_with_shared_assets(_dumps_with_shared_assets(p1, slots_nested, _COW_ASSET_TAG), preloaded)
+    assert rt0.parent.sub_0 is rt0.sub
+    assert rt0.parent is rt1.parent
+    assert rt0.sub is rt1.sub
+
+
+def test_multi_gpu_spawn_non_batched_map_fallback_and_oserror_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not is_fast_enabled() or is_exact_math_mode() or get_interplan_cpp() is None:
+        pytest.skip("Requires NUPLAN_FAST=1 algo_exact and compiled C++20 extension")
+
+    maps_root, db_path, map_name, init_tok, t0_us, _rbs = _write_synthetic_gpkg_and_db(tmp_path)
+    w1 = np.zeros((16, 16), dtype=np.float64)
+    w2 = np.zeros((16, 1), dtype=np.float64)
+    p_map = _MapFallbackNonBatchedPlanner(w1, w2, batched=False, device_label="cpu")
+
+    # Shared non-batched planner accessing map_api MUST succeed under multi_gpu_spawn even when
+    # NUPLAN_FAST_NATIVE_MAP=0 forces fallback to stock NuPlanMap(map_root, map_version, map_name)!
+    monkeypatch.setenv("NUPLAN_FAST_NATIVE_MAP", "0")
+    monkeypatch.setenv("INTERPLAN_EXEC_MODE", "multi_gpu_spawn")
+    monkeypatch.setattr("interplan._fast.hardware_autotune.is_torch_cuda_initialized", lambda: False)
+    monkeypatch.setattr(
+        "nuplan._fast.external_eval._probe_visible_gpus_without_cuda_init",
+        lambda: [("-1", 20.0), ("-1", 20.0)],
+    )
+    w_mg = SingleMachineParallelExecutor(use_process_pool=True, max_workers=2)
+
+    seq_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_nb_seq", p_map)
+        for _ in range(4)
+    ]
+    mg_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_nb_mg", p_map)
+        for _ in range(4)
+    ]
+    for i in range(4):
+        seq_runners[i].simulation.scenario._log_name = f"nb_{i}"
+        mg_runners[i].simulation.scenario._log_name = f"nb_{i}"
+
+    reps_seq = execute_runners(seq_runners, worker=Sequential(), num_gpus=0, num_cpus=1, exit_on_failure=True)
+    reps_mg = execute_runners(mg_runners, worker=w_mg, num_gpus=1.0, num_cpus=1, exit_on_failure=True)
+    assert all(r.succeeded for r in reps_seq)
+    assert all(r.succeeded for r in reps_mg)
+
+    # Compare serialized metric scores between Sequential and multi_gpu_spawn
+    seq_scores = {
+        (rec["log_name"], rec["metric_statistics_name"]): rec["metric_score"]
+        for pf in sorted((tmp_path / "m_nb_seq").glob("*.pickle.temp"))
+        for rec in pickle.loads(pf.read_bytes())
+    }
+    mg_scores = {
+        (rec["log_name"], rec["metric_statistics_name"]): rec["metric_score"]
+        for pf in sorted((tmp_path / "m_nb_mg").glob("*.pickle.temp"))
+        for rec in pickle.loads(pf.read_bytes())
+    }
+    assert seq_scores and set(seq_scores.keys()) == set(mg_scores.keys())
+    for k, sv in seq_scores.items():
+        mv = mg_scores[k]
+        if sv is None:
+            assert mv is None
+        elif math.isnan(float(sv)):
+            assert mv is not None and math.isnan(float(mv))
+        else:
+            assert mv is not None and math.isclose(float(mv), float(sv), rel_tol=1e-9, abs_tol=1e-9)
+
+    # User planner raising FileNotFoundError (OSError subclass) inside worker with exit_on_failure=True
+    # MUST propagate directly instead of being swallowed into a gpu_pipeline fallback retry!
+    monkeypatch.delenv("NUPLAN_FAST_NATIVE_MAP", raising=False)
+    p_fnf = _FileNotFoundPlanner(w1, w2, batched=False, device_label="cpu")
+    fnf_runners = [
+        _make_custom_runner(maps_root, db_path, map_name, init_tok, t0_us, tmp_path / "m_fnf", p_fnf)
+        for _ in range(4)
+    ]
+    with pytest.raises(FileNotFoundError, match="missing_checkpoint.pt"):
+        execute_runners(fnf_runners, worker=w_mg, num_gpus=1.0, num_cpus=1, exit_on_failure=True)
     monkeypatch.delenv("INTERPLAN_EXEC_MODE", raising=False)

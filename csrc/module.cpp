@@ -2209,24 +2209,17 @@ PyObject* build_ego_state_from_vals(
     PyObject* py_cen = fast_make_se2(tp_se2, cx, cy, rh);
     if (!py_cen) { Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr; }
 
-    // Pre-populate cached rear_axle matching fast_car_rear_axle(center, r2c) in algo_exact mode
+    // Pre-populate cached rear_axle matching fast_car_rear_axle(center, r2c) in algo_exact mode.
+    // Always allocate a distinct StateSE2 so rear_axle and _exact_rear_axle never alias mutably.
     const double d_neg = -r2c;
     const double ra_rt_x = cx + d_neg * ch;
     const double ra_rt_y = cy + d_neg * sh;
-    PyObject* py_ra_rt = nullptr;
-    bool owns_ra_rt = false;
-    if (std::memcmp(&ra_rt_x, &rx, sizeof(double)) == 0 &&
-        std::memcmp(&ra_rt_y, &ry, sizeof(double)) == 0) {
-        py_ra_rt = py_ra;
-    } else {
-        py_ra_rt = fast_make_se2(tp_se2, ra_rt_x, ra_rt_y, rh);
-        owns_ra_rt = true;
-    }
+    PyObject* py_ra_rt = fast_make_se2(tp_se2, ra_rt_x, ra_rt_y, rh);
     if (!py_ra_rt) { Py_DECREF(py_cen); Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr; }
 
     PyObject* py_cf = tp_cf->tp_alloc(tp_cf, 0);
     if (!py_cf) {
-        if (owns_ra_rt) Py_DECREF(py_ra_rt);
+        Py_DECREF(py_ra_rt);
         Py_DECREF(py_cen); Py_DECREF(py_ra); Py_DECREF(py_ts); return nullptr;
     }
     PyObject* cfd = PyObject_GenericGetDict(py_cf, nullptr);
@@ -2242,7 +2235,7 @@ PyObject* build_ego_state_from_vals(
         PyDict_SetItem(cfd, g_py_keys._exact_rear_axle, py_ra) == 0 &&
         PyDict_SetItem(cfd, g_py_keys.rear_axle, py_ra_rt) == 0;
     Py_XDECREF(cfd);
-    if (owns_ra_rt) Py_DECREF(py_ra_rt);
+    Py_DECREF(py_ra_rt);
     Py_DECREF(py_cen);
     Py_DECREF(py_ra);
     if (!cf_ok) { Py_DECREF(py_cf); Py_DECREF(py_ts); return nullptr; }

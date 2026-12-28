@@ -258,6 +258,44 @@ def _preload_nuplan_native_maps_if_enabled(gpkg_paths: List[str], cpp_threads: i
         pass
 
 
+def _get_or_create_map_proxy(
+    spec: Dict[str, Any],
+    sc: Any,
+    gpkg_path: str,
+    shared_map_proxies: Optional[Dict[Tuple[str, str, str, str], Any]],
+) -> Any:
+    """Return a shared city map proxy when safe (without retaining per-scenario references)."""
+    map_root = str(spec.get("map_root", "") or "")
+    map_version = str(spec.get("map_version", "") or "")
+    map_name = str(spec["map_name"])
+    can_share = (
+        shared_map_proxies is not None
+        and (sc is None or (type(sc).__name__ == "NuPlanScenario" and getattr(sc, "_map_api", None) is None))
+    )
+    if can_share:
+        assert shared_map_proxies is not None
+        mkey = (map_root, map_version, map_name, gpkg_path)
+        map_proxy = shared_map_proxies.get(mkey)
+        if map_proxy is None:
+            # Pass scenario=None so the shared proxy never retains scenario 0's NuPlanScenario object.
+            map_proxy = _LazyNativeMapProxy(
+                map_name,
+                None,
+                gpkg_path=gpkg_path,
+                map_root=map_root,
+                map_version=map_version,
+            )
+            shared_map_proxies[mkey] = map_proxy
+        return map_proxy
+    return _LazyNativeMapProxy(
+        map_name,
+        sc,
+        gpkg_path=gpkg_path,
+        map_root=map_root,
+        map_version=map_version,
+    )
+
+
 def _run_single_custom_session(
     cpp: Any,
     runner: SimulationRunner,
@@ -278,28 +316,7 @@ def _run_single_custom_session(
 
     try:
         cap, info = cpp.create_sim_session(gpkg_path, base_db_req, spec, True, map_load_threads)
-        sc = sim.scenario
-        map_proxy: Any = None
-        if shared_map_proxies is not None and (sc is None or getattr(sc, "_map_api", None) is None):
-            mkey = (spec["map_root"], spec["map_version"], spec["map_name"], gpkg_path)
-            map_proxy = shared_map_proxies.get(mkey)
-            if map_proxy is None:
-                map_proxy = _LazyNativeMapProxy(
-                    spec["map_name"],
-                    sc,
-                    gpkg_path=gpkg_path,
-                    map_root=spec["map_root"],
-                    map_version=spec["map_version"],
-                )
-                shared_map_proxies[mkey] = map_proxy
-        if map_proxy is None:
-            map_proxy = _LazyNativeMapProxy(
-                spec["map_name"],
-                sc,
-                gpkg_path=gpkg_path,
-                map_root=spec["map_root"],
-                map_version=spec["map_version"],
-            )
+        map_proxy = _get_or_create_map_proxy(spec, sim.scenario, gpkg_path, shared_map_proxies)
         runtimes, metric_blob = run_session_loop(
             cpp,
             cap,
@@ -446,28 +463,7 @@ def _run_gpu_pipeline_batch(
             hbuf, ego0 = _build_history_buffer_from_session(cpp, cap, info, vp)
             mg = info["mission_goal"]
             mission_goal = StateSE2(mg[0], mg[1], mg[2]) if mg is not None else None
-            sc = sim.scenario
-            gpkg_p = gpkg_paths[sp["map_idx"]]
-            if sc is None or getattr(sc, "_map_api", None) is None:
-                mkey = (sp["map_root"], sp["map_version"], sp["map_name"], gpkg_p)
-                map_proxy = shared_map_proxies.get(mkey)
-                if map_proxy is None:
-                    map_proxy = _LazyNativeMapProxy(
-                        sp["map_name"],
-                        sc,
-                        gpkg_path=gpkg_p,
-                        map_root=sp["map_root"],
-                        map_version=sp["map_version"],
-                    )
-                    shared_map_proxies[mkey] = map_proxy
-            else:
-                map_proxy = _LazyNativeMapProxy(
-                    sp["map_name"],
-                    sc,
-                    gpkg_path=gpkg_p,
-                    map_root=sp["map_root"],
-                    map_version=sp["map_version"],
-                )
+            map_proxy = _get_or_create_map_proxy(sp, sim.scenario, gpkg_paths[sp["map_idx"]], shared_map_proxies)
             p_init = PlannerInitialization(
                 route_roadblock_ids=info["route_roadblock_ids"],
                 mission_goal=mission_goal,  # type: ignore[arg-type]
@@ -602,7 +598,7 @@ def _run_gpu_pipeline_batch(
                         vp,
                         float(ctrl_cfg["lqr_dt"]),
                         int(ctrl_cfg["tracking_horizon"]),
-                        _LazyNativeMapProxy(sp["map_name"], sim.scenario, gpkg_path=gpkg_paths[sp["map_idx"]]),
+                        _get_or_create_map_proxy(sp, sim.scenario, gpkg_paths[sp["map_idx"]], shared_map_proxies),
                         sp["metrics"],
                         compute_metrics=False,
                     )
@@ -849,6 +845,24 @@ class _SpawnRunnerStub:
         self.simulation = _SpawnSimStub(vp)
 
 
+_SPAWN_SHARED_PLANNER: Any = None
+_USE_WORKER_SHARED_PLANNER = "__interplan_use_worker_shared_planner__"
+
+
+def _init_interplan_gpu_spawn_worker(
+    single_thread_blas: bool,
+    gpu_token: str,
+    cpu_threads: Optional[int],
+    shared_planner_bytes: Optional[bytes] = None,
+) -> None:
+    """Initialize a pinned-GPU spawned worker and optionally unpickle a shared planner ONCE."""
+    global _SPAWN_SHARED_PLANNER
+    from nuplan._fast.hardware import init_gpu_spawn_worker
+
+    init_gpu_spawn_worker(single_thread_blas, gpu_token, cpu_threads)
+    _SPAWN_SHARED_PLANNER = pickle.loads(shared_planner_bytes) if shared_planner_bytes is not None else None
+
+
 def _run_gpu_spawn_city_chunk(
     payload: Tuple[Any, ...],
 ) -> List[Tuple[int, bool, Optional[str], float, Any, Optional[bytes]]]:
@@ -868,6 +882,8 @@ def _run_gpu_spawn_city_chunk(
         cpp_threads,
         preload_nuplan_map,
     ) = payload
+    if shared_planner == _USE_WORKER_SHARED_PLANNER:
+        shared_planner = _SPAWN_SHARED_PLANNER
     cpp = _CPP
     gpkg_paths = [gpkg_path]
     uniq_reqs: List[Tuple[str, str, int, float, float, float, int]] = []
@@ -913,13 +929,47 @@ def _run_gpu_spawn_city_chunk(
 _SHARED_ARRAY_MIN_BYTES = 65536
 
 
+def _iter_obj_children(cur: Any) -> List[Any]:
+    """Yield direct attribute/container children of ``cur`` (supporting both ``__dict__`` and ``__slots__``)."""
+    if isinstance(cur, dict):
+        return list(cur.values())
+    if isinstance(cur, (list, tuple)):
+        return list(cur) if len(cur) <= 64 else []
+    out: List[Any] = []
+    d = getattr(cur, "__dict__", None)
+    if isinstance(d, dict):
+        out.extend(d.values())
+    cls = type(cur)
+    if hasattr(cls, "__mro__"):
+        for base in cls.__mro__:
+            slots = getattr(base, "__dict__", {}).get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for sname in slot_names:
+                if sname in ("__dict__", "__weakref__"):
+                    continue
+                try:
+                    out.append(getattr(cur, sname))
+                except AttributeError:
+                    pass
+    return out
+
+
 def _is_cow_shareable_asset(obj: Any, nn_module_cls: Any) -> bool:
-    if isinstance(obj, np.ndarray):
-        return int(obj.nbytes) >= _SHARED_ARRAY_MIN_BYTES and not bool(obj.flags.writeable)
+    if type(obj) is np.ndarray:
+        return (
+            not bool(obj.dtype.hasobject)
+            and int(obj.nbytes) >= _SHARED_ARRAY_MIN_BYTES
+            and not bool(obj.flags.writeable)
+        )
     if nn_module_cls is not None and isinstance(obj, nn_module_cls):
-        if bool(getattr(obj, "training", True)):
-            return False
         try:
+            mods_fn = getattr(obj, "modules", None)
+            sub_mods = mods_fn() if callable(mods_fn) else (obj,)
+            for m in sub_mods:
+                if bool(getattr(m, "training", True)):
+                    return False
             for p in obj.parameters():
                 if bool(getattr(p, "requires_grad", False)) or bool(getattr(p, "is_cuda", False)):
                     return False
@@ -933,7 +983,11 @@ def _is_cow_shareable_asset(obj: Any, nn_module_cls: Any) -> bool:
 
 
 def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], List[bytes]]:
-    """Find large read-only numpy arrays or frozen CPU eval torch modules shared across >=2 distinct planners."""
+    """Find large read-only numpy arrays or frozen CPU eval torch modules shared across >=2 distinct planners.
+
+    Nested shared assets are topologically ordered (children before parents) and serialized using
+    persistent IDs so object identity is preserved with zero duplicate bytes.
+    """
     if len(planners) < 2:
         return {}, []
     torch_mod = sys.modules.get("torch")
@@ -959,27 +1013,60 @@ def _collect_shared_cow_assets(planners: List[Any]) -> Tuple[Dict[int, int], Lis
                 continue
             if depth >= 4:
                 continue
-            if isinstance(cur, dict):
-                for v in cur.values():
-                    stack.append((v, depth + 1))
-            elif isinstance(cur, (list, tuple)):
-                if len(cur) <= 64:
-                    for v in cur:
-                        stack.append((v, depth + 1))
-            else:
-                d = getattr(cur, "__dict__", None)
-                if isinstance(d, dict):
-                    for v in d.values():
-                        stack.append((v, depth + 1))
+            for child in _iter_obj_children(cur):
+                stack.append((child, depth + 1))
+
+    cand_ids = [aid for aid in order_ids if asset_counts.get(aid, 0) >= 2]
+    if not cand_ids:
+        return {}, []
+
+    # Order nested candidate assets children-before-parents so persistent IDs preserve identity
+    cand_set = set(cand_ids)
+    deps: Dict[int, List[int]] = {aid: [] for aid in cand_ids}
+    if len(cand_ids) >= 2:
+        for aid in cand_ids:
+            obj = asset_objs[aid]
+            if type(obj) is np.ndarray:
+                continue
+            seen_sub: set[int] = {aid}
+            sub_stack: List[Tuple[Any, int]] = [(c, 1) for c in _iter_obj_children(obj)]
+            while sub_stack:
+                cur, d = sub_stack.pop()
+                cid = id(cur)
+                if cid in seen_sub:
+                    continue
+                seen_sub.add(cid)
+                if cid in cand_set:
+                    deps[aid].append(cid)
+                    continue
+                if d < 4:
+                    for ch in _iter_obj_children(cur):
+                        sub_stack.append((ch, d + 1))
+
+    topo_ids: List[int] = []
+    vis_state: Dict[int, int] = {}  # 1 = visiting, 2 = done
+
+    def _visit(aid: int) -> None:
+        st = vis_state.get(aid, 0)
+        if st != 0:
+            return
+        vis_state[aid] = 1
+        for dep_id in deps[aid]:
+            _visit(dep_id)
+        vis_state[aid] = 2
+        topo_ids.append(aid)
+
+    for aid in cand_ids:
+        _visit(aid)
+
+    from interplan._fast._cow_zygote import _COW_ASSET_TAG
 
     asset_slots: Dict[int, int] = {}
     shared_bytes: List[bytes] = []
-    for aid in order_ids:
-        if asset_counts.get(aid, 0) < 2:
-            continue
+    for aid in topo_ids:
         obj = asset_objs[aid]
         try:
-            raw = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+            raw = _dumps_with_shared_assets(obj, asset_slots, _COW_ASSET_TAG)
         except Exception:
             continue
         asset_slots[aid] = len(shared_bytes)
@@ -1492,7 +1579,6 @@ def execute_native_custom_batch(
         from nuplan._fast.external_eval import _resolve_gpu_worker_cpu_threads
         from nuplan._fast.hardware import (
             detect_hardware_profile,
-            init_gpu_spawn_worker,
             temporary_blas_threads_env,
         )
 
@@ -1501,8 +1587,9 @@ def execute_native_custom_batch(
         mg_w, assigned_gpus = _probe_multi_gpu_workers(worker, num_cpus, n)
         spawn_ok = False
         if mg_w >= 2 and assigned_gpus:
+            all_share_one_planner = len({id(r.planner) for r in runners}) == 1
             is_batched = (
-                len({id(r.planner) for r in runners}) == 1
+                all_share_one_planner
                 and bool(getattr(runners[0].planner, "consume_batched_inputs", False))
                 and callable(getattr(runners[0].planner, "compute_planner_trajectories", None))
             )
@@ -1519,8 +1606,26 @@ def execute_native_custom_batch(
                 prof = detect_hardware_profile()
                 gpu_cpu_threads = _resolve_gpu_worker_cpu_threads(prof.effective_physical_cpus, pool_workers)
                 worker_cpp_threads = max(2, min(8, gpu_cpu_threads))
+                shared_planner_bytes: Optional[bytes] = None
+                if all_share_one_planner:
+                    try:
+                        shared_planner_bytes = pickle.dumps(runners[0].planner, protocol=pickle.HIGHEST_PROTOCOL)
+                    except Exception:
+                        shared_planner_bytes = None
                 gpu_chunks = [
-                    (*ch, plan.batch_size, worker_cpp_threads, needs_nuplan_map)
+                    (
+                        ch[0],
+                        ch[1],
+                        ch[2],
+                        ch[3],
+                        ch[4],
+                        _USE_WORKER_SHARED_PLANNER if shared_planner_bytes is not None else ch[5],
+                        ch[6],
+                        ch[7],
+                        plan.batch_size,
+                        worker_cpp_threads,
+                        needs_nuplan_map,
+                    )
                     for ch in base_chunks
                 ]
                 spawn_ctx = multiprocessing.get_context("spawn")
@@ -1529,6 +1634,7 @@ def execute_native_custom_batch(
                 pending_map: Dict[concurrent.futures.Future[Any], int] = {}
                 chunk_outs_gpu: List[List[Tuple[int, bool, Optional[str], float, Any, Optional[bytes]]]] = []
                 next_ci = 0
+                in_worker_execution = False
                 try:
                     with temporary_blas_threads_env(gpu_cpu_threads):
                         try:
@@ -1537,8 +1643,8 @@ def execute_native_custom_batch(
                                 ex = concurrent.futures.ProcessPoolExecutor(
                                     max_workers=1,
                                     mp_context=spawn_ctx,
-                                    initializer=init_gpu_spawn_worker,
-                                    initargs=(True, str(gtok), gpu_cpu_threads),
+                                    initializer=_init_interplan_gpu_spawn_worker,
+                                    initargs=(True, str(gtok), gpu_cpu_threads, shared_planner_bytes),
                                 )
                                 gpu_pools.append(ex)
                                 fut = ex.submit(_run_gpu_spawn_city_chunk, gpu_chunks[next_ci])
@@ -1549,6 +1655,7 @@ def execute_native_custom_batch(
                                 os.environ.pop("CUDA_VISIBLE_DEVICES", None)
                             else:
                                 os.environ["CUDA_VISIBLE_DEVICES"] = orig_cvd
+                    in_worker_execution = True
                     while pending_map:
                         done_futs, _ = concurrent.futures.wait(
                             pending_map.keys(),
@@ -1568,7 +1675,11 @@ def execute_native_custom_batch(
                     )
                     spawn_ok = True
                 except Exception as spawn_exc:
-                    if exit_on_failure and not isinstance(spawn_exc, (OSError, pickle.PicklingError)):
+                    is_pool_infra_err = isinstance(
+                        spawn_exc,
+                        (pickle.PicklingError, concurrent.futures.process.BrokenProcessPool),
+                    ) or (not in_worker_execution and isinstance(spawn_exc, OSError))
+                    if exit_on_failure and not is_pool_infra_err:
                         raise
                     logger.warning(
                         "multi_gpu_spawn unavailable (%s); falling back to in-process gpu_pipeline.",

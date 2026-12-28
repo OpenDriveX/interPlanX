@@ -532,8 +532,9 @@ def _zygote_server_loop(req_fd: int, resp_fd: int) -> None:
             # share model weights in RAM with zero per-worker duplication!
             shared_assets_raw: Sequence[bytes] = req.get("shared_assets", ())
             preloaded_shared_assets: List[Any] = []
-            if shared_assets_raw:
-                preloaded_shared_assets = [pickle.loads(ab) for ab in shared_assets_raw]
+            if shared_assets_raw and _wait_single_thread() <= 1:
+                for ab in shared_assets_raw:
+                    preloaded_shared_assets.append(_loads_with_shared_assets(ab, preloaded_shared_assets))
             preloaded_shared_planner: Optional[Any] = None
             if shared_planner_idx is not None and task_meta and _wait_single_thread() <= 1:
                 try:
