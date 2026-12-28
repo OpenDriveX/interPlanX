@@ -822,17 +822,39 @@ def test_cnr_cz1_hardware_autotune_and_lazy_proxies() -> None:
     proxy = _LazyNativeMapProxy("city", MagicMock(), "/tmp/none.gpkg")
     assert isinstance(proxy, NuPlanMap)
 
-    # CZ-1: _LazyDetectionsTracks supports deepcopy & pickle
+    # CZ-1: _LazyDetectionsTracks returns exact DetectionsTracks identity (required by external
+    # planners such as ZhengYinan-AIR/Diffusion-Planner checking `type(obs) == DetectionsTracks`),
+    # stays lazy before first .tracked_objects read, and supports deepcopy/pickle & mutation detach.
+    calls = []
     fake_cpp = SimpleNamespace(
-        session_materialize_obs=lambda _cap, _fk, _fi, _types: TrackedObjects(
-            [_make_agent("a0", 1.0, 2.0, 0.0, 3.0, 0.0)]
+        session_materialize_obs=lambda _cap, _fk, _fi, _types: (
+            calls.append((_fk, _fi))
+            or TrackedObjects([_make_agent("a0", 1.0, 2.0, 0.0, 3.0, 0.0)])
         )
     )
-    ldt = _LazyDetectionsTracks(fake_cpp, object(), 1, 0)
+    cap_obj = object()
+    ldt = _LazyDetectionsTracks(fake_cpp, cap_obj, 1, 0)
+    assert type(ldt) is DetectionsTracks
+    assert type(ldt) == DetectionsTracks  # noqa: E721
+    assert isinstance(ldt, DetectionsTracks)
+    assert ldt._cpp is fake_cpp
+    assert ldt._cap is cap_obj
+    assert calls == []
     ldt_dc = copy.deepcopy(ldt)
+    assert type(ldt_dc) is DetectionsTracks
     assert len(ldt_dc.tracked_objects.tracked_objects) == 1
+    assert len(calls) == 1
+    assert ldt._cpp is None and ldt._cap is None
     ldt_pk = pickle.loads(pickle.dumps(ldt))
+    assert type(ldt_pk) is DetectionsTracks
     assert len(ldt_pk.tracked_objects.tracked_objects) == 1
+    # Reassignment before materialization detaches native _cpp/_cap without materializing
+    ldt_mut = _LazyDetectionsTracks(fake_cpp, cap_obj, 1, 1)
+    empty_to = TrackedObjects([])
+    ldt_mut.tracked_objects = empty_to
+    assert ldt_mut._cpp is None and ldt_mut._cap is None
+    assert ldt_mut.tracked_objects is empty_to
+    assert len(calls) == 1
 
     # CZ-1: MLPlannerReport lossless pack/unpack
     ml_rep = MLPlannerReport(

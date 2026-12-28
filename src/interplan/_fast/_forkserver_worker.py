@@ -228,35 +228,71 @@ def _get_worker_imports() -> Dict[str, Any]:
                 (lambda _n: lambda self, *a, **kw: getattr(self._ensure_real(), _n)(*a, **kw))(_m_name),
             )
 
-        class LazyDetectionsTracks(DetectionsTracks):
-            """Authentic DetectionsTracks lazily materializing C++20 frame objects on first read."""
+        def _materialize_interplan_detections_tracks(obs: DetectionsTracks) -> TrackedObjects:
+            d = obs.__dict__
+            to = d["_cpp"].session_materialize_obs(
+                d["_cap"], d["_frame_kind"], d["_frame_idx"], _PY_OBS_TYPES_FAST
+            )
+            d["_cached_to"] = to
+            d["_cap"] = None
+            d["_cpp"] = None
+            return to
 
-            __slots__ = ("_cpp", "_cap", "_frame_kind", "_frame_idx", "_cached_to")
+        if hasattr(DetectionsTracks, "_from_lazy"):
 
-            def __init__(self, cpp: Any, cap: Any, frame_kind: int, frame_idx: int) -> None:
-                object.__setattr__(self, "_cpp", cpp)
-                object.__setattr__(self, "_cap", cap)
-                object.__setattr__(self, "_frame_kind", frame_kind)
-                object.__setattr__(self, "_frame_idx", frame_idx)
-                object.__setattr__(self, "_cached_to", None)
+            class LazyDetectionsTracks(DetectionsTracks):
+                """Factory returning an authentic ``DetectionsTracks`` with lazy C++20 frame loading.
 
-            @property
-            def tracked_objects(self) -> TrackedObjects:
-                to = self._cached_to
-                if to is None:
-                    to = self._cpp.session_materialize_obs(
-                        self._cap, self._frame_kind, self._frame_idx, _PY_OBS_TYPES_FAST
+                Guarantees ``type(obs) is DetectionsTracks`` so external planners checking
+                ``type(obs) == DetectionsTracks`` (e.g. ``ZhengYinan-AIR/Diffusion-Planner``)
+                work unmodified while C++ feature builders still read ``_cpp``/``_cap`` directly.
+                """
+
+                def __new__(cls, cpp: Any, cap: Any, frame_kind: int, frame_idx: int) -> DetectionsTracks:  # type: ignore[misc]
+                    return DetectionsTracks._from_lazy(
+                        _materialize_interplan_detections_tracks,
+                        {
+                            "_cpp": cpp,
+                            "_cap": cap,
+                            "_frame_kind": frame_kind,
+                            "_frame_idx": frame_idx,
+                            "_cached_to": None,
+                        },
                     )
-                    object.__setattr__(self, "_cached_to", to)
-                    object.__setattr__(self, "_cap", None)
-                    object.__setattr__(self, "_cpp", None)
-                return to
 
-            def __deepcopy__(self, memo: Dict[int, Any]) -> DetectionsTracks:
-                return copy.deepcopy(DetectionsTracks(self.tracked_objects), memo)
+        else:
 
-            def __reduce__(self) -> Tuple[type, Tuple[TrackedObjects]]:
-                return (DetectionsTracks, (self.tracked_objects,))
+            class LazyDetectionsTracks(DetectionsTracks):
+                """Fallback DetectionsTracks subclass when paired with stock upstream nuplan-devkit."""
+
+                __slots__ = ("_cpp", "_cap", "_frame_kind", "_frame_idx", "_cached_to")
+
+                def __init__(self, cpp: Any, cap: Any, frame_kind: int, frame_idx: int) -> None:
+                    object.__setattr__(self, "_cpp", cpp)
+                    object.__setattr__(self, "_cap", cap)
+                    object.__setattr__(self, "_frame_kind", frame_kind)
+                    object.__setattr__(self, "_frame_idx", frame_idx)
+                    object.__setattr__(self, "_cached_to", None)
+
+                @property
+                def tracked_objects(self) -> TrackedObjects:
+                    to = self._cached_to
+                    if to is None:
+                        to = self._cpp.session_materialize_obs(
+                            self._cap, self._frame_kind, self._frame_idx, _PY_OBS_TYPES_FAST
+                        )
+                        object.__setattr__(self, "_cached_to", to)
+                        object.__setattr__(self, "_cap", None)
+                        object.__setattr__(self, "_cpp", None)
+                    return to
+
+                def __deepcopy__(self, memo: Dict[int, Any]) -> DetectionsTracks:
+                    res = DetectionsTracks(copy.deepcopy(self.tracked_objects, memo))
+                    memo[id(self)] = res
+                    return res
+
+                def __reduce__(self) -> Tuple[type, Tuple[TrackedObjects]]:
+                    return (DetectionsTracks, (self.tracked_objects,))
 
         _WORKER_IMPORTS = {
             "TrafficLightStatusData": TrafficLightStatusData,
