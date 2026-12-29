@@ -14,17 +14,18 @@
 </p>
 
 <p align="center">
-  <img alt="interPlanX 338-scenario speed comparison" src="docs/assets/benchmark.png" width="680">
+  <img alt="interPlanX full closed-loop speed comparison" src="docs/assets/benchmark.png" width="680"><br>
+  <sub>Full benchmark_scenarios (335) &amp; interplan10 (80), IDM+MOBIL, 48-core CPU · 100% discrete parity · <a href="benchmarks/README.md">Full methodology, tuned baselines, external models &amp; parity &rarr; benchmarks/README.md</a></sub>
 </p>
 
 ## interPlanX: Fast, Exact Benchmark for Interactive Closed-Loop Planning
 
-`interPlanX` is a drop-in fork of [`mh0797/interPlan`](https://github.com/mh0797/interPlan) built on `nuplan-devkitX` for closed-loop evaluation on modified long-tail nuPlan scenarios.
+`interPlanX` is a drop-in fork of [`mh0797/interPlan`](https://github.com/mh0797/interPlan) built on `nuplan-devkitX` with a native C++ simulation engine for closed-loop evaluation on modified long-tail nuPlan scenarios.
 
-- **Fast**: [up to 21x faster end-to-end](benchmarks/README.md) closed-loop evaluation
+- **Fast**: [up to 142.8x faster end-to-end](benchmarks/README.md) closed-loop evaluation
 - **Interactive long-tail scenarios**: covers lane changes across traffic densities, jaywalkers, construction zones, parked vehicles, and accident sites
 - **Drop-in compatible**: keeps `import interplan`, Hydra configs, `interplan-sim`, and existing nuPlan and tuPlan planners unchanged
-- **Dual numerical modes**: reproduces upstream discrete metric decisions in `algo_exact` (median final pose difference `1.33e-6 m`), or switches to continuous-time solvers in `math_exact`
+- **Dual numerical modes**: reproduces upstream discrete metric decisions (`100%` agreement) in `algo_exact`, or switches to continuous-time solvers in `math_exact`
 
 See [scripts/](scripts/) for baseline launch scripts or [benchmarks/README.md](benchmarks/README.md) for per-split timing and parity numbers.
 

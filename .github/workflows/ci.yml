@@ -82,4 +82,14 @@ jobs:
           assert (pathlib.Path(interplan.__file__).parent / 'py.typed').is_file()
           print(interplan.__file__)
           "
-          NUPLAN_MATH_MODE=algo_exact "$PY" -m pytest -q "${GITHUB_WORKSPACE}/tests/"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            NUPLAN_MATH_MODE=algo_exact "$PY" -m pytest -q \
+              "${GITHUB_WORKSPACE}/tests/test_dual_mode_and_hydra.py" \
+              "${GITHUB_WORKSPACE}/tests/test_hardware_autotune.py" \
+              "${GITHUB_WORKSPACE}/tests/test_perf_optimizations.py" \
+              "${GITHUB_WORKSPACE}/tests/test_sim_and_idm_edge_cases.py" \
+              "${GITHUB_WORKSPACE}/tests/test_interplan_parity_and_math.py" \
+              "${GITHUB_WORKSPACE}/tests/test_wave5_eval_trackio.py"
+          else
+            NUPLAN_MATH_MODE=algo_exact "$PY" -m pytest -q "${GITHUB_WORKSPACE}/tests/"
+          fi

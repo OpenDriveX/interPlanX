@@ -1,76 +1,69 @@
 # Benchmarks
 
-Full-scale closed-loop validation speed and accuracy comparison between unmodified upstream [`mh0797/interPlan`](https://github.com/mh0797/interPlan) (running on unmodified `nuplan-devkit`) and `interPlanX` (running on `nuplan-devkitX`) across `algo_exact` and `math_exact`.
+Full-split closed-loop speed and numerical parity comparison between unmodified upstream [`mh0797/interPlan`](https://github.com/mh0797/interPlan) (running on unmodified `nuplan-devkit`) and `interPlanX` (running on `nuplan-devkitX`) across both official peer splits (`benchmark_scenarios` 335 and `interplan10` 80).
 
-## Full-Split Speed & Parity: Hardware-Adaptive Auto Defaults vs. Upstream Default
+## 1. Environment & Methodology
 
-Comparison between unmodified upstream `interPlan` under its 100% default Hydra configuration (`worker=ray_distributed`, `threads_per_node=null` seeing all 144 host logical CPUs, no thread/affinity overrides) and `interPlanX` (`algo_exact`) under its default hardware-adaptive `SingleMachineParallelExecutor` (48 physical cores pinned, auto-resolved `32` forked city-grouped workers, `OMP_NUM_THREADS=1`, zero manual overrides) on dual Intel Xeon Platinum 8352V (72c/144t) servers with RAM-backed local storage.
+- **CPU hardware**: 48 pinned physical cores (balanced across NUMA 0/1) on dual Intel Xeon Platinum 8352V (72c/144t) with RAM-backed local storage; host background load `< 1.1%` on selected cores.
+- **GPU hardware**: single 100% exclusive NVIDIA GeForce RTX 4090 (24 GiB), verified by a continuous GPU process watchdog (`foreign_poll_hits == 0`, `CLEAN_PASS`).
+- **Software & commits**: Python 3.13, PyTorch 2.16.0+cu132; `interPlanX` (`5b5fbc1`) + `nuplan-devkitX` (`cfc0ce0`) vs. unmodified `mh0797/interPlan` + `motional/nuplan-devkit`.
+- **Protocol**: `benchmark_scenarios` (335 scenarios, unbalanced micro-average) and `interplan10` (80 scenarios, 8 classes × 10 balanced) are always reported separately and never mixed. CPU results for `interPlanX` are medians of 3 repetitions; Upstream Default uses unmodified Hydra defaults (`worker=ray_distributed`), and Upstream Tuned adds `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, and matched worker count.
 
-| Benchmark Split | Scenarios | Upstream Default Outer Wall | `interPlanX` Outer / Inner Wall | Speedup (Outer / Inner) | Upstream Score | `interPlanX` Score |
-|---|---:|---:|---:|---:|---:|---:|
-| **`interplan10`** | 80 | 128.87 s | **9.51 s** / **8.51 s** | **13.55×** / **15.15×** | 0.3131 | 0.3131 |
-| **`benchmark_scenarios`** | 335 | 348.96 s | **17.49 s** / **16.26 s** | **19.95×** / **21.46×** | 0.4445 | 0.4428 |
-| **Union (`interplan10 ∪ benchmark335`)** | 338 | 354.13 s | **16.91 s** / **15.71 s** | **20.95×** / **22.54×** | 0.4408 | 0.4405 |
+## 2. Full-Split Closed-Loop Speed & Parity (Built-in `IDM+MOBIL`, 48-Core CPU)
 
-- Against the archived 96-worker upstream Union baseline (`427.41 s`), the 32-worker auto configuration reaches **27.21×** on inner wall time (`15.71 s`).
-- Small score differences (`<= 1.7e-3`) on `benchmark_scenarios` come solely from upstream `lane_changes_to_goal` (`list(set(candidates))` tie ordering on `NuPlanLaneConnector`), which is kept unmodified to preserve upstream metric definitions.
+### Primary Out-of-the-Box & Tuned Comparison
 
-## Dual-Mode Breakdown & 96-Worker Historical Comparison
+| Official Split | Scenarios | Upstream Default Outer / Inner | Upstream Tuned Outer / Inner | `interPlanX` (`auto`) Outer / Inner | Speedup vs. Default (Outer / Inner) | Speedup vs. Tuned (Outer / Inner) | Score (Default / Tuned / X) | Discrete Agreement (vs. Default) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`benchmark_scenarios`** | 335 | 422.19 s / 399.07 s | 374.46 s / 366.07 s | **2.96 s** / **1.84 s** | **142.78×** / **217.00×** | **126.63×** / **199.06×** | 0.445099 / 0.443111 / 0.444632 | **335 / 335 (100%)** |
+| **`interplan10`** | 80 | 173.86 s / 154.58 s | 152.10 s / 143.19 s | **2.81 s** / **1.89 s** | **61.92×** / **81.70×** | **54.17×** / **75.68×** | 0.314075 / 0.314435 / 0.312192 | **80 / 80 (100%)** |
 
-### Setup
+### Stage Breakdown (Scenario Build vs. Simulation + Metrics)
 
-- Hardware: dual Intel Xeon Platinum 8352V (144 logical CPUs), 96 persistent city-grouped workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`)
-- Dataset: full **interPlan** union of 338 unique scenarios (`interplan10`: 80 scenarios; `benchmark_scenarios`: 335 scenarios), lazy map loading
-- Protocol: median of 3 repetitions under identical scenario manifests and worker harnesses
+| Official Split | Upstream Default (Build / Sim+Metrics) | Upstream Tuned (Build / Sim+Metrics) | `interPlanX` (Build / Sim+Metrics) | Build Speedup (vs. Tuned) | Sim+Metrics Speedup (vs. Tuned) |
+|---|---:|---:|---:|---:|---:|
+| **`benchmark_scenarios`** (335) | 88.82 s / 297.77 s | 85.70 s / 270.65 s | **0.21 s** / **0.85 s** | **402.4×** | **319.5×** |
+| **`interplan10`** (80) | 59.35 s / 82.73 s | 58.21 s / 75.45 s | **0.16 s** / **0.90 s** | **368.4×** | **83.7×** |
 
-## End-to-End Speed (338 Scenarios, 96 Workers)
+### Parity Note on Upstream Tie-Breaking
 
-| Metric | Upstream | `algo_exact` (default) | `math_exact` |
-|---|---:|---:|---:|
-| Cold-to-done wall time | 397.69 s | 17.32 s [17.05..18.64] (**22.96×**) | 16.19 s [16.08..16.60] (**24.56×**) |
-| Warm work wall time | 382.16 s | 9.87 s [9.39..10.76] (**38.73×**) | 9.02 s [8.46..9.08] (**42.37×**) |
-| Total simulation + metric CPU | 19,517.9 s | 315.5 s (**61.86×**) | 262.5 s (**74.36×**) |
-| Simulation / metric CPU | 18,952.6 / 565.2 s | 259.3 / 56.2 s (**10.05×** metric) | 211.1 / 51.4 s (**11.00×** metric) |
-| Per-scenario median | 42.294 s | 0.739 s (**57.23×**) | 0.606 s (**69.76×**) |
-| Official metric aggregator | 0.289 s | 0.052 s (**5.56×**) | 0.048 s (**5.98×**) |
+On `benchmark_scenarios`, `interPlanX` matches upstream Default to `Δ = -0.000467` (`335/335` 100% discrete agreement, `p99_abs_diff = 0.0`). Residual continuous differences (`±0.05214 = 4/20 × 0.2607` on rare 0.0-distance tie scenarios) originate from unmodified upstream `LaneChangesToGoalStatistics` iterating over `list(set(candidates))` in Python hash-randomized order—causing upstream Default vs. upstream Tuned itself to differ by `0.05214` and up to `0.709` on stochastic cone yaw. `interPlanX` resolves lane-connector ties deterministically by `(fde, sde, id)`. Comparing `INTERPLAN_CPP=1` vs. `INTERPLAN_CPP=0` on `interplan10` matches `79/80` bit-exact (the remaining scenario differs by `-0.000140` from upstream's unseeded `np.random.uniform` construction-cone yaw).
 
-## Accuracy and Parity
+## 3. External & Public Open-Source Neural Models (Exclusive RTX 4090, 12 Workers)
 
-| Benchmark Split | Scenarios | Upstream Score | `algo_exact` Score | Score Diff (`algo - up`) | `math_exact` Score | Discrete Agreement (`algo`) |
-|---|---:|---:|---:|---:|---:|---:|
-| `benchmark_scenarios` | 335 | 0.444248 | 0.444957 | `+7.09e-04` | 0.540782 | 335 / 335 (100.00%) |
-| `interplan10` | 80 | 0.311831 | 0.314801 | `+2.97e-03` | 0.208459 | 80 / 80 (100.00%) |
-| Union (`interplan10 ∪ benchmark335`) | 338 | 0.440305 | 0.441008 | `+7.03e-04` | 0.535982 | 338 / 338 (100.00%) |
+Both upstream and `interPlanX` run identical unmodified PyTorch model code and weights with authentic `DetectionsTracks` observations (zero compatibility shims).
 
-- Final ego pose error (`algo_exact` vs. upstream across all 338 scenarios): median `1.33e-06 m`, p95 `2.31e-05 m`, p99 `1.07e-04 m`, max `1.72e-04 m`.
-- Repeat determinism across 3 runs: `0.0` maximum score drift in both `algo_exact` and `math_exact`.
-- `math_exact` replaces upstream discrete IDM/kinematic approximations, polyline projection, and swept TTC quantization with continuous-time solvers, so its aggregate score differs from upstream and should be reported separately when publishing results.
+| Workload | Split (Scenarios) | Upstream Tuned Inner / Outer (Build) | `interPlanX` Inner / Outer (Build) | E2E Speedup (Inner / Outer) | Build Speedup | Score (Up / X) | Parity |
+|---|---|---:|---:|---:|---:|---:|---|
+| Custom PyTorch Neural Planner | `benchmark_scenarios` (335) | 559.24 s / 566.50 s (37.94 s) | **30.63 s** / **33.22 s** (**0.31 s**) | **18.26×** / **17.05×** | **123.57×** | 0.046670 / 0.046203 | `332 / 335 <= 1e-6` (3 `set()` ties) |
+| Custom PyTorch Neural Planner | `interplan10` (80) | 126.85 s / 132.88 s (15.60 s) | **18.86 s** / **21.47 s** (**0.12 s**) | **6.73×** / **6.19×** | **132.22×** | 0.081074 / 0.075860 | `72 / 80 <= 1e-6` (8 `set()` ties) |
+| [`ZhengYinan-AIR/Diffusion-Planner`](https://github.com/ZhengYinan-AIR/Diffusion-Planner) | `benchmark_scenarios` (335) | 2,679.82 s / 2,687.76 s (37.39 s) | **2,154.55 s** / **2,157.13 s** (**0.31 s**) | **1.24×** / **1.25×** | **121.40×** | 0.532833 / 0.525144 | Model diffusion sampling dominates |
+| [`ZhengYinan-AIR/Diffusion-Planner`](https://github.com/ZhengYinan-AIR/Diffusion-Planner) | `interplan10` (80) | 627.39 s / 634.22 s (15.75 s) | **530.36 s** / **532.94 s** (**0.12 s**) | **1.18×** / **1.19×** | **134.57×** | 0.248258 / 0.246429 | Model diffusion sampling dominates |
 
-## Latest End-to-End Optimization Pass (338 Scenarios, 96 Workers)
+- **Non-model engine breakdown (`Diffusion-Planner`, controlled 8-scenario sequential run on exclusive RTX 4090)**:
+  - Upstream Tuned: `607.85 s` inner = `477.07 s` model GPU + `130.78 s` non-model simulator/metrics.
+  - `interPlanX` (`auto`): `359.79 s` inner = `353.97 s` model GPU + **`5.82 s`** non-model simulator/metrics (**`1.69×`** E2E, **`22.49×`** non-model engine).
 
-Same-harness 3-repeat median `[min..max]` comparison against prior baseline (`interPlanX@50457a5107` + `nuplan-devkitX@16bc6c33c3`) on the same dual Intel Xeon Platinum 8352V (144 logical CPUs) host with 96 persistent city-grouped `fork` workers (`OMP_NUM_THREADS=1`, `PYTHONHASHSEED=1`, deterministic per-scenario seeding). Cold-to-done wall time includes package import, Hydra composition, sequential scenario discovery, worker startup, warm simulation + metrics, `MetricFileCallback`, and `MetricAggregatorCallback`.
+## 4. Dual-Mode (`math_exact`)
 
-| Metric | Prior Baseline (`algo_exact`) | Current (`algo_exact`) | Prior Baseline (`math_exact`) | Current (`math_exact`) |
-|---|---:|---:|---:|---:|
-| Cold-to-done wall time | 39.06 s [38.75..39.18] | **13.12 s** [12.96..14.18] (**2.98×**) | 36.06 s [35.44..36.33] | **14.30 s** [13.63..14.35] (**2.52×**) |
-| Scenario discovery wall time | 18.73 s [18.63..19.00] | **3.79 s** [3.74..4.01] (**4.94×**) | 17.46 s [17.28..17.78] | **4.02 s** [3.88..4.20] (**4.34×**) |
-| Worker spawn ready time | 8.24 s [7.91..8.37] | **1.87 s** [1.75..2.32] (**4.40×**) | 8.25 s [8.24..8.49] | **2.50 s** [1.85..2.64] (**3.29×**) |
-| Warm work wall time | 7.81 s [7.53..7.81] | **4.67 s** [4.32..4.97] (**1.67×**) | 6.05 s [6.03..6.29] | **4.84 s** [4.72..4.87] (**1.25×**) |
-| `MetricFileCallback` wall time | 2.10 s [2.08..2.12] | **0.88 s** [0.76..0.96] (**2.38×**) | 1.95 s [1.78..1.97] | **0.83 s** [0.69..0.89] (**2.34×**) |
-| Total simulation + metric CPU | 357.3 s | **217.0 s** (**1.65×**) | 298.5 s | **235.7 s** (**1.27×**) |
-| Simulation / metric CPU | 289.8 / 68.3 s | **194.8 / 22.2 s** (**1.49× / 3.07×**) | 232.6 / 64.9 s | **215.2 / 20.6 s** (**1.08× / 3.16×**) |
-| Per-scenario median / max | 0.811 / 4.085 s | **0.543 / 1.966 s** (**1.49× / 2.08×**) | 0.652 / 2.952 s | **0.606 / 1.788 s** (**1.08× / 1.65×**) |
+| Official Split | `algo_exact` Outer Wall / Score | `math_exact` Outer Wall / Score |
+|---|---:|---:|
+| **`benchmark_scenarios`** (335) | 2.96 s / 0.444632 | 10.55 s / 0.527341 |
+| **`interplan10`** (80) | 2.81 s / 0.312192 | 5.68 s / 0.191997 |
 
-### Parity Against Prior Baseline (All 338 Scenarios)
+`math_exact` replaces upstream discrete IDM/kinematic approximations, polyline projection, and swept TTC quantization with continuous-time solvers; report `math_exact` scores separately from upstream baselines.
 
-- **`algo_exact`**: aggregate union score `0.437911` (`benchmark_scenarios`: `0.441833`, `interplan10`: `0.308993`, `diff = -2.89e-14`), final pose med / p99 / max err `0.00e+00` / `6.99e-09` / `2.54e-08 m`, max non-`lane_changes_to_goal` metric diff `5.59e-11`, discrete agreement `338 / 338 (100.00%)`.
-- **`math_exact`**: aggregate union score `0.534262` (`benchmark_scenarios`: `0.539047`, `interplan10`: `0.204319`, `diff = 0.00e+00`), final pose max err `0.00e+00 m`, max non-`lane_changes_to_goal` metric diff `0.00e+00`, boolean discrete agreement `338 / 338 (100.00%)`.
-- **Repeat determinism (`PYTHONHASHSEED=1`, 3 runs)**: `0.00e+00` max pose and non-`lane_changes_to_goal` per-metric drift across all 338 scenarios in both `algo_exact` and `math_exact` (`agg_drift <= 5.55e-17` under `PYTHONHASHSEED=1`). Upstream `lane_changes_to_goal` (`list(set(candidates))` over `NuPlanLaneConnector`, which hashes by object address on 0.0-distance ties) is kept unmodified to preserve upstream metric definitions.
-
-## Reproducing Locally
-
-Run local speed and dual-mode parity benchmarks with [bench_interplan.py](bench_interplan.py):
+## 5. Reproducing Locally
 
 ```bash
+# Local speed and dual-mode parity benchmark
 python benchmarks/bench_interplan.py
+
+# Full benchmark_scenarios (335) evaluation
+interplan-sim \
+  +simulation=default_interplan_benchmark \
+  planner=idm_mobil_planner \
+  scenario_filter=benchmark_scenarios \
+  experiment_name=interplan_335 \
+  'hydra.searchpath=[pkg://interplan.planning.script.config.common,pkg://interplan.planning.script.config.simulation,pkg://interplan.planning.script.experiments,pkg://nuplan.planning.script.config.common,pkg://nuplan.planning.script.config.simulation,pkg://nuplan.planning.script.experiments]'
 ```
