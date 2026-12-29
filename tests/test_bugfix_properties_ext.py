@@ -2478,6 +2478,7 @@ def test_prop_bug58_wait_single_thread_tolerates_reaping_delay(
 ) -> None:
     """[INTERPLANX-BUG-58] _wait_single_thread waits out brief /proc/self/task reaping delays while catching persistent threads."""
     calls = [0]
+    now = [0.0]
 
     def _fake_os_threads() -> int:
         calls[0] += 1
@@ -2485,7 +2486,15 @@ def test_prop_bug58_wait_single_thread_tolerates_reaping_delay(
             return 1
         return 2
 
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(dt: float) -> None:
+        now[0] += dt
+
     monkeypatch.setattr("interplan._fast._cow_zygote._os_thread_count", _fake_os_threads)
+    monkeypatch.setattr("interplan._fast._cow_zygote.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("interplan._fast._cow_zygote.time.sleep", _fake_sleep)
     got = _wait_single_thread(timeout_s=0.02)
     if converges:
         assert got == 1
