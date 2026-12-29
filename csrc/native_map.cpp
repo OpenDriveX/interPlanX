@@ -905,10 +905,22 @@ std::string resolve_gpkg_path(const std::string& map_root, const std::string& ma
 }
 
 std::shared_ptr<const NativeMap> load_native_map(const std::string& gpkg_path, int num_threads) {
+#ifdef _WIN32
+    struct _stat64 st{};
+    if (_stat64(gpkg_path.c_str(), &st) != 0) return nullptr;
+    const int64_t mtime_ns = static_cast<int64_t>(st.st_mtime) * 1000000000LL;
+#else
     struct stat st{};
     if (::stat(gpkg_path.c_str(), &st) != 0) return nullptr;
-    MapCacheKey ckey{gpkg_path, static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
-                     static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtim.tv_nsec)};
+#if defined(__APPLE__)
+    const int64_t mtime_ns =
+        static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    const int64_t mtime_ns =
+        static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+#endif
+    MapCacheKey ckey{gpkg_path, static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size), mtime_ns};
     {
         std::lock_guard<std::mutex> lk(g_map_cache_mu);
         auto it = g_map_cache.find(ckey);

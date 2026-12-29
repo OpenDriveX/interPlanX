@@ -49,6 +49,11 @@ def _build_extensions() -> list[Extension]:
         link_args = ["-pthread"]
         if sys.platform.startswith("linux"):
             link_args.append("-ldl")
+        elif sys.platform == "darwin":
+            deploy = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "").strip()
+            if not deploy:
+                compile_args.append("-mmacosx-version-min=13.3")
+                link_args.append("-mmacosx-version-min=13.3")
 
     depends = sorted(str(p.relative_to(_ROOT)) for p in csrc_dir.glob("*.hpp"))
 
