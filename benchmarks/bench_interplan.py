@@ -23,7 +23,11 @@ import json
 import math
 import os
 import random
-import resource
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 import subprocess
 import sys
 import tempfile
@@ -680,7 +684,7 @@ def _run_worker(
         _mgr.propagate_agents(ego_states[_s], 0.1, _s, {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []}, [], 100.0)
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource is not None else 0
     return {
         "mode": mode,
         "timings_ms": timings,

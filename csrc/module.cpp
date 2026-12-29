@@ -2827,6 +2827,6 @@ PyModuleDef kModuleDef = {
 
 }  // namespace
 
-extern "C" __attribute__((visibility("default"))) PyObject* PyInit__fast_interplan_cpp(void) {
+PyMODINIT_FUNC PyInit__fast_interplan_cpp(void) {
     return PyModule_Create(&kModuleDef);
 }

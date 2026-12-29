@@ -952,7 +952,8 @@ def test_prop_bug09_ego_expanded_zero_distance_tie_breaking(
     # strictly ahead of self_ag (rel_x > 0), angled so ego_expanded (NOT ego.box) overlaps self_ag.
     ag_box = OrientedBox(StateSE2(pt0.x, pt0.y, pt0.heading), 14.0, 2.0, 1.5)
     ego_close = make_ego(pt0.x + 1.0, pt0.y - 3.6, pt0.heading + 0.55, ego_speed, 0, vp)
-    ego_exp_close = get_agent_constant_velocity_geometry(ego_close.agent)
+    with _temp_env(NUPLAN_FAST="1", NUPLAN_MATH_MODE="algo_exact"):
+        ego_exp_close = get_agent_constant_velocity_geometry(ego_close.agent)
 
     assert not lane0.contains_point(ego_close.center.point)
     assert lane1.contains_point(ego_close.center.point)

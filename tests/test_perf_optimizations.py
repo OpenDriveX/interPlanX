@@ -823,6 +823,7 @@ def test_agents_modifier_obb_collision_and_stopped_overwrite_parity(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     """Zero-Shapely OBB collision check in AgentsModifier.add_agent_in_location matches NUPLAN_FAST=0."""
+    monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
     import random
     from typing import List, Tuple
 

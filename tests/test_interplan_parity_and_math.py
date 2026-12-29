@@ -76,6 +76,7 @@ def road_world():
 
 def test_agent_utils_geometry_and_aabb_parity(monkeypatch):
     """Fast 3-vertex constant-velocity geometry matches 33-vertex upstream geometry & tight AABB."""
+    monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
     for h in [0.0, 0.35, -1.2, 2.7, math.pi]:
         for spd in [0.0, 4.5, 12.0]:
             ag = Agent(
@@ -111,6 +112,7 @@ def test_agent_utils_geometry_and_aabb_parity(monkeypatch):
 
 def test_agents_modifier_incremental_parity(road_world, tmp_path, monkeypatch):
     """Incremental extended occupancy map in AgentsModifier produces identical spawns to NUPLAN_FAST=0."""
+    monkeypatch.setenv("NUPLAN_MATH_MODE", "algo_exact")
     nmap, _rbs, _lanes, _lcs, (x0, _y0, _lw, y_curve) = road_world
     vp = get_pacifica_parameters()
     t0_us = 1_620_000_000_000_000

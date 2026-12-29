@@ -1371,7 +1371,7 @@ def test_prop_bug47_cow_zygote_exit_on_failure_with_mixed_siblings(
     ]
     worker = SingleMachineParallelExecutor(use_process_pool=True, max_workers=2)
 
-    with _temp_env(INTERPLAN_EXEC_MODE="cow_zygote", NUPLAN_FAST="1"):
+    with _temp_env(INTERPLAN_EXEC_MODE="cow_zygote", NUPLAN_FAST="1", NUPLAN_MATH_MODE="algo_exact"):
         if exit_on_failure:
             with pytest.raises(RuntimeError, match=f"intentional_prop_planner_failure_s{fail_pos}"):
                 execute_native_custom_batch(
@@ -2217,7 +2217,7 @@ def test_prop_bug54_cow_zygote_nonfile_main_script_switch_and_edit_reload(
         with monkeypatch.context() as mp:
             mp.setattr(client, "execute_batch", _spy_exec_batch)
             mp.setattr("interplan._fast._cow_zygote.get_cow_zygote_client", lambda: client)
-            with _temp_env(INTERPLAN_EXEC_MODE="cow_zygote", NUPLAN_FAST="1"):
+            with _temp_env(INTERPLAN_EXEC_MODE="cow_zygote", NUPLAN_FAST="1", NUPLAN_MATH_MODE="algo_exact"):
                 reports_nested = execute_native_custom_batch(
                     [
                         SimulationRunner(base_runner.simulation, nested_planner),
@@ -2245,7 +2245,7 @@ def test_prop_bug54_cow_zygote_nonfile_main_script_switch_and_edit_reload(
         with monkeypatch.context() as mp:
             mp.setattr(client, "execute_batch", _spy_exec_batch)
             mp.setattr("interplan._fast._cow_zygote.get_cow_zygote_client", lambda: client)
-            with _temp_env(INTERPLAN_EXEC_MODE="cow_zygote", NUPLAN_FAST="1"):
+            with _temp_env(INTERPLAN_EXEC_MODE="cow_zygote", NUPLAN_FAST="1", NUPLAN_MATH_MODE="algo_exact"):
                 reports_pseudo = execute_native_custom_batch(
                     [
                         SimulationRunner(base_runner.simulation, pseudo_planner),
