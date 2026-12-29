@@ -192,7 +192,7 @@ jobs:
 
   publish_testpypi:
     needs: [release_please, build_sdist, build_wheels]
-    if: ${{ !failure() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi' }}
+    if: ${{ !failure() && !cancelled() && needs.build_sdist.result == 'success' && needs.build_wheels.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi' }}
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
@@ -210,7 +210,7 @@ jobs:
 
   publish_pypi:
     needs: [release_please, build_sdist, build_wheels]
-    if: ${{ needs.build_sdist.result == 'success' && needs.build_wheels.result == 'success' && (needs.release_please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')) }}
+    if: ${{ !failure() && !cancelled() && needs.build_sdist.result == 'success' && needs.build_wheels.result == 'success' && (needs.release_please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')) }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -230,7 +230,7 @@ jobs:
 
   upload_release_assets:
     needs: [release_please, publish_pypi]
-    if: ${{ needs.publish_pypi.result == 'success' && (needs.release_please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')) }}
+    if: ${{ !failure() && !cancelled() && needs.publish_pypi.result == 'success' && (needs.release_please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
