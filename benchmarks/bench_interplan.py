@@ -23,7 +23,11 @@ import json
 import math
 import os
 import random
-import resource
+
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 import subprocess
 import sys
 import tempfile
@@ -680,7 +684,7 @@ def _run_worker(
         _mgr.propagate_agents(ego_states[_s], 0.1, _s, {TrafficLightStatusType.RED: [], TrafficLightStatusType.GREEN: []}, [], 100.0)
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource is not None else 0
     return {
         "mode": mode,
         "timings_ms": timings,
@@ -832,25 +836,12 @@ def _compare_algo_vs_upstream(up: Dict[str, Any], al: Dict[str, Any]) -> Dict[st
     }
 
 
-def main() -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    parent_root = repo_root.parent
-    default_ip_base = os.environ.get("INTERPLAN_BASELINE_ROOT") or (
-        str(parent_root / "interPlan-baseline") if (parent_root / "interPlan-baseline").is_dir() else None
-    )
-    default_np_base = os.environ.get("NUPLAN_BASELINE_ROOT") or (
-        str(parent_root / "nuplan-devkit") if (parent_root / "nuplan-devkit").is_dir() else None
-    )
-    default_np_src = os.environ.get("NUPLAN_DEVKITX_SRC")
-    if not default_np_src:
-        sibling_src = parent_root / "nuplan-devkitX" / "src"
-        if sibling_src.is_dir():
-            default_np_src = str(sibling_src)
-        else:
-            import nuplan as _np_pkg
-
-            default_np_src = str(Path(_np_pkg.__file__).resolve().parents[1])
-
+def _build_arg_parser(
+    *,
+    default_ip_base: Optional[str],
+    default_np_base: Optional[str],
+    default_np_src: str,
+) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", type=str, default=None)
     parser.add_argument("--tmp-dir", type=str, default=None)
@@ -872,7 +863,81 @@ def main() -> None:
         default=default_np_src,
         help="Path to nuplan-devkitX src/ directory (or set NUPLAN_DEVKITX_SRC).",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--trackio",
+        action="store_true",
+        default=False,
+        help="Opt-in local-only Trackio evaluation summary logging (default: off).",
+    )
+    parser.add_argument(
+        "--trackio-dir",
+        type=str,
+        default=None,
+        help="Local directory for Trackio SQLite storage.",
+    )
+    parser.add_argument(
+        "--trackio-project",
+        type=str,
+        default="interplanx-eval",
+        help="Local Trackio project name (default: interplanx-eval).",
+    )
+    parser.add_argument(
+        "--trackio-run-name",
+        type=str,
+        default=None,
+        help="Optional local Trackio run name.",
+    )
+    return parser
+
+
+def _log_report_to_trackio(
+    report: Dict[str, Any],
+    *,
+    enabled: bool,
+    trackio_dir: Optional[str] = None,
+    trackio_project: str = "interplanx-eval",
+    trackio_run_name: Optional[str] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not enabled:
+        return None
+    from interplan.tracking import log_eval_summary_trackio
+
+    return log_eval_summary_trackio(
+        report,
+        enabled=True,
+        project=trackio_project,
+        run_name=trackio_run_name,
+        trackio_dir=trackio_dir,
+        config=config,
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    parent_root = repo_root.parent
+    default_ip_base = os.environ.get("INTERPLAN_BASELINE_ROOT") or (
+        str(parent_root / "interPlan-baseline") if (parent_root / "interPlan-baseline").is_dir() else None
+    )
+    default_np_base = os.environ.get("NUPLAN_BASELINE_ROOT") or (
+        str(parent_root / "nuplan-devkit") if (parent_root / "nuplan-devkit").is_dir() else None
+    )
+    default_np_src = os.environ.get("NUPLAN_DEVKITX_SRC")
+    if not default_np_src:
+        sibling_src = parent_root / "nuplan-devkitX" / "src"
+        if sibling_src.is_dir():
+            default_np_src = str(sibling_src)
+        else:
+            import nuplan as _np_pkg
+
+            default_np_src = str(Path(_np_pkg.__file__).resolve().parents[1])
+
+    parser = _build_arg_parser(
+        default_ip_base=default_ip_base,
+        default_np_base=default_np_base,
+        default_np_src=default_np_src,
+    )
+    args = parser.parse_args(argv)
 
     if args.worker is not None:
         assert args.tmp_dir is not None
@@ -943,6 +1008,20 @@ def main() -> None:
         },
     }
     print(json.dumps(report, indent=2))
+    if args.trackio:
+        _log_report_to_trackio(
+            report,
+            enabled=True,
+            trackio_dir=args.trackio_dir,
+            trackio_project=args.trackio_project,
+            trackio_run_name=args.trackio_run_name,
+            config={
+                "benchmark": "bench_interplan",
+                "interplan_baseline": args.interplan_baseline,
+                "nuplan_baseline": args.nuplan_baseline,
+                "nuplan_devkitx_src": args.nuplan_devkitx_src,
+            },
+        )
 
 
 if __name__ == "__main__":

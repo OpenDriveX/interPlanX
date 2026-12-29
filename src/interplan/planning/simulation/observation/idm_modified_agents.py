@@ -2,7 +2,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from nuplan._fast.config import is_exact_math_mode, is_fast_enabled
-from nuplan.common.actor_state.tracked_objects import TrackedObject
+from nuplan.common.actor_state.tracked_objects import TrackedObject, TrackedObjects
 from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
 from nuplan.common.maps.maps_datatypes import TrafficLightStatusType
 from nuplan.common.utils.helpers import get_unique_incremental_track_id
@@ -47,7 +47,7 @@ class IDMAgents(AbstractObservation):
         planned_trajectory_samples: Optional[int] = None,
         planned_trajectory_sample_interval: Optional[float] = None,
         radius: float = 100,
-        IDM_agents_behavior: str = "egoist",
+        IDM_agents_behavior: str = "ASSERTIVE",
     ):
         """
         Constructor for IDMAgents
@@ -84,10 +84,20 @@ class IDMAgents(AbstractObservation):
 
         self.IDM_agents_behavior = IDM_agents_behavior
 
-        self.ego_state = scenario.initial_ego_state
+        self._ego_state: Optional[Any] = None if is_fast_enabled() else scenario.initial_ego_state
         self._cached_open_loop: Optional[
             Tuple[int, Any, Tuple[int, int], bool, List[TrackedObject]]
         ] = None
+
+    @property
+    def ego_state(self) -> Any:
+        if self._ego_state is None:
+            self._ego_state = self._scenario.initial_ego_state
+        return self._ego_state
+
+    @ego_state.setter
+    def ego_state(self, value: Any) -> None:
+        self._ego_state = value
 
     def __getstate__(self) -> Dict[str, Any]:
         """Exclude transient one-shot open-loop cache when pickling."""
@@ -181,7 +191,10 @@ class IDMAgents(AbstractObservation):
                 open_loop_detections = self._get_open_loop_track_objects(
                     self.current_iteration
                 )
-            detections.tracked_objects.tracked_objects.extend(open_loop_detections)
+            if open_loop_detections:
+                detections = DetectionsTracks(
+                    TrackedObjects(detections.tracked_objects.tracked_objects + open_loop_detections)
+                )
         return detections
 
     def update_observation(
@@ -202,14 +215,14 @@ class IDMAgents(AbstractObservation):
         traffic_light_status: Dict[TrafficLightStatusType, List[str]] = defaultdict(
             list
         )
-
         for data in traffic_light_data:
             traffic_light_status[data.status].append(str(data.lane_connector_id))
 
-        self.ego_state, _ = history.current_state
+        ego_st, _ = history.current_state
+        self._ego_state = ego_st
         open_loop_detections = self._get_open_loop_track_objects(self.current_iteration)
         self._get_idm_agent_manager().propagate_agents(
-            self.ego_state,
+            ego_st,
             tspan,
             self.current_iteration,
             traffic_light_status,
@@ -221,7 +234,7 @@ class IDMAgents(AbstractObservation):
             # populated only after propagate_agents() succeeds and keyed by strong ego_state ref + mode.
             self._cached_open_loop = (
                 self.current_iteration,
-                self.ego_state,
+                ego_st,
                 self._track_id_state(),
                 is_exact_math_mode(),
                 open_loop_detections,
@@ -250,21 +263,22 @@ class IDMAgents(AbstractObservation):
                 self._scenario, "_fast_get_tracked_objects_of_types_at_iteration", None
             )
             if fast_of_types is not None:
-                return fast_of_types(
-                    iteration,
-                    list(self._open_loop_detections_types)
-                    + [TrackedObjectType.PEDESTRIAN],
-                )
+                req_types = list(self._open_loop_detections_types)
+                if TrackedObjectType.PEDESTRIAN not in req_types:
+                    req_types.append(TrackedObjectType.PEDESTRIAN)
+                return fast_of_types(iteration, req_types)
 
         detections = self._scenario.get_tracked_objects_at_iteration(iteration)
         ol_detections = detections.tracked_objects.get_tracked_objects_of_types(self._open_loop_detections_types)  # type: ignore
 
-         # Add pedestrians to detections
+        # Add pedestrians to detections (avoid duplicating when PEDESTRIAN is already in open_loop_detections_types)
         if self._scenario.agents_modifier:
             pedestrians = self._scenario.agents_modifier.get_pedestrians_at_iteration(
                 self.current_iteration, self.ego_state)
-        else:
+        elif TrackedObjectType.PEDESTRIAN not in self._open_loop_detections_types:
             pedestrians = detections.tracked_objects.get_tracked_objects_of_type(TrackedObjectType.PEDESTRIAN)
+        else:
+            pedestrians = []
         if pedestrians:
             ol_detections.extend(pedestrians)
 

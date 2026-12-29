@@ -1,7 +1,10 @@
 import logging
+import os
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
+from nuplan._fast.config import is_fast_enabled
+from nuplan._fast.sqlite import discover_scenarios_grouped_fast
 from nuplan.common.actor_state.vehicle_parameters import VehicleParameters
 from nuplan.database.nuplan_db.nuplan_scenario_queries import get_scenarios_from_db
 from nuplan.planning.scenario_builder.abstract_scenario import AbstractScenario
@@ -13,6 +16,7 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_filter_utils imp
     scenario_dict_to_list,
 )
 from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
+    DEFAULT_SCENARIO_NAME,
     ScenarioExtractionInfo,
     ScenarioMapping,
     absolute_path_to_log_name,
@@ -20,6 +24,7 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_utils import (
 )
 from nuplan.planning.scenario_builder.scenario_filter import ScenarioFilter
 from nuplan.planning.utils.multithreading.worker_utils import WorkerPool, worker_map
+from omegaconf import OmegaConf
 
 from interplan.planning.scenario_builder.nuplan_db.modified_nuplan_scenario import (
     ModifiedNuPlanScenario,
@@ -118,41 +123,169 @@ class NuPlanModifiedScenarioBuilder(NuPlanScenarioBuilder):
             else None
         )
 
-        assert len(scenario_filter.modifications["scenario_specifics"]) == len(
+        raw_modifications = scenario_filter.modifications
+        fast_mode = is_fast_enabled()
+        if fast_mode and OmegaConf.is_config(raw_modifications):
+            raw_modifications = OmegaConf.to_container(raw_modifications, resolve=True)
+
+        scenario_specifics_list = raw_modifications["scenario_specifics"]
+        assert len(scenario_specifics_list) == len(
             scenario_filter.scenario_tokens
         ), (
             "len(scenario_filter.scenario_tokens) == len(scenario_builder.modifications.scenario_specifics) "
             + "should be true if nuplan_modifications is being used as the Scenario Builder"
         )
 
+        full_details_dict = raw_modifications.get("modification_details_dictionary") if fast_mode else None
+        base_mod_items = [
+            (k, v)
+            for k, v in raw_modifications.items()
+            if k != "scenario_specifics" and (not fast_mode or k != "modification_details_dictionary")
+        ]
+
         scenarios_modifications_dict = {}
 
-        for idx in range(len(scenario_filter.modifications["scenario_specifics"])):
-            for scenario_specific_mod in scenario_filter.modifications[
-                "scenario_specifics"
-            ][idx]:
-
+        for idx, specifics in enumerate(scenario_specifics_list):
+            tok_key = f"{scenario_filter.scenario_tokens[idx]}"
+            pruned_details = (
+                {tok_key: full_details_dict[tok_key]}
+                if (fast_mode and isinstance(full_details_dict, dict) and tok_key in full_details_dict)
+                else ({} if (fast_mode and isinstance(full_details_dict, dict)) else None)
+            )
+            tok_list = scenarios_modifications_dict.get(tok_key)
+            if tok_list is None:
+                tok_list = []
+                scenarios_modifications_dict[tok_key] = tok_list
+            for scenario_specific_mod in specifics:
                 # Create a dictionary with the modifications of a single scenario
                 modifications_dict = ModDict({})
-                for modification_category in scenario_filter.modifications.keys():
-                    if modification_category != "scenario_specifics":
-                        modifications_dict.dictionary[
-                            modification_category
-                        ] = scenario_filter.modifications[modification_category]
-                    else:
-                        modifications_dict.add_scenario_specifics(scenario_specific_mod)
+                d = modifications_dict.dictionary
+                for k, v in base_mod_items:
+                    d[k] = v
+                if pruned_details is not None:
+                    d["modification_details_dictionary"] = pruned_details
+                modifications_dict.add_scenario_specifics(scenario_specific_mod)
+                tok_list.append(modifications_dict)
 
-                # Create and add info of the scenario into a dictionary with multiple scenarios
-                if (
-                    f"{scenario_filter.scenario_tokens[idx]}"
-                    not in scenarios_modifications_dict.keys()
-                ):
-                    scenarios_modifications_dict[
-                        f"{scenario_filter.scenario_tokens[idx]}"
-                    ] = []
-                scenarios_modifications_dict[
-                    f"{scenario_filter.scenario_tokens[idx]}"
-                ].append(modifications_dict)
+        log_files = [
+            log_file
+            for log_file in self._db_files
+            if (allowable_log_names is None)
+            or (absolute_path_to_log_name(log_file) in allowable_log_names)
+        ]
+
+        if len(log_files) == 0:
+            logger.warning(
+                "No log files found! This may mean that you need to set your environment, "
+                "or that all of your log files got filtered out on this worker."
+            )
+            return {}
+
+        if (
+            fast_mode
+            and worker_map is _ORIG_WORKER_MAP
+            and get_scenarios_from_log_file is _ORIG_GET_SCENARIOS_FROM_LOG_FILE
+            and all(os.path.isfile(lf) for lf in log_files)
+        ):
+            abs_log_files = [os.path.abspath(lf) for lf in log_files]
+            n_files = len(abs_log_files)
+            worker_threads = max(1, int(worker.number_of_threads)) if worker is not None else 1
+            io_cap = min(24, max(1, n_files // 2)) if n_files >= 8 else n_files
+            n_threads = min(worker_threads, io_cap)
+            raw_dict = discover_scenarios_grouped_fast(
+                abs_log_files,
+                scenario_filter.scenario_tokens,
+                scenario_filter.scenario_types,
+                scenario_filter.map_names,
+                include_invalid_mission_goals=not scenario_filter.remove_invalid_goals,
+                include_cameras=self._include_cameras,
+                num_threads=n_threads,
+                default_scenario_name=DEFAULT_SCENARIO_NAME,
+                equisample_per_type=0,
+            )
+            if raw_dict is not None:
+                flat_rows = []
+                for entries in raw_dict.values():
+                    flat_rows.extend(entries)
+                flat_rows.sort(key=lambda r: (r[0], r[2], r[1]))
+                seen_db_tok = set()
+                dedup_rows = []
+                for row_entry in flat_rows:
+                    row_key = (row_entry[0], row_entry[1])
+                    if row_key not in seen_db_tok:
+                        seen_db_tok.add(row_key)
+                        dedup_rows.append(row_entry)
+                flat_rows = dedup_rows
+
+                scenario_dict: ScenarioDict = {}
+                log_name_cache: Dict[int, str] = {}
+                ext_info_cache: Dict[str, Optional[ScenarioExtractionInfo]] = {}
+                expand = scenario_filter.expand_scenarios
+                from_disc = ModifiedNuPlanScenario._from_discovered
+                for db_idx, tok_hex, ts, map_name in flat_rows:
+                    lf = log_files[db_idx]
+                    ln = log_name_cache.get(db_idx)
+                    if ln is None:
+                        ln = absolute_path_to_log_name(lf)
+                        log_name_cache[db_idx] = ln
+                    modifications = scenarios_modifications_dict[tok_hex]
+                    for modification in modifications:
+                        d_mod = modification.dictionary
+                        special_scenario_number = d_mod.get("special_scenario")
+                        traffic_density = d_mod.get("density")
+                        if special_scenario_number:
+                            scenario_type = d_mod["modification_details_dictionary"][tok_hex][
+                                "special_scenario"
+                            ][special_scenario_number]["type"]
+                        elif traffic_density:
+                            scenario_type = (
+                                f"{ModDict.density_modification_character_to_command[traffic_density]}"
+                                "_traffic_density"
+                            )
+                        else:
+                            scenario_type = "standard_modified_nuplan_scenario"
+
+                        if scenario_type not in scenario_dict:
+                            scenario_dict[scenario_type] = []
+
+                        if scenario_type not in ext_info_cache:
+                            base_info = (
+                                None
+                                if expand
+                                else self._scenario_mapping.get_extraction_info(scenario_type)
+                            )
+                            if base_info:
+                                ext_info = ScenarioExtractionInfo(
+                                    scenario_name=base_info.scenario_name,
+                                    scenario_duration=30.0,
+                                    extraction_offset=base_info.extraction_offset,
+                                    subsample_ratio=base_info.subsample_ratio,
+                                )
+                            else:
+                                ext_info = None
+                            ext_info_cache[scenario_type] = ext_info
+                        extraction_info = ext_info_cache[scenario_type]
+
+                        scenario_dict[scenario_type].append(
+                            from_disc(
+                                data_root=self._data_root,
+                                log_file_load_path=lf,
+                                resolved_log_file=lf,
+                                log_name=ln,
+                                initial_lidar_token=tok_hex,
+                                initial_lidar_timestamp=ts,
+                                scenario_type=scenario_type,
+                                map_root=self._map_root,
+                                map_version=self._map_version,
+                                map_name=map_name,
+                                scenario_extraction_info=extraction_info,
+                                ego_vehicle_parameters=self._vehicle_parameters,
+                                sensor_root=self._sensor_root,
+                                modification=modification,
+                                lazy_init=True,
+                            )
+                        )
+                return scenario_dict
 
         map_parameters = [
             GetScenariosFromDbFileParams(
@@ -172,17 +305,8 @@ class NuPlanModifiedScenarioBuilder(NuPlanScenarioBuilder):
                 verbose=self._verbose,
                 modifications=scenarios_modifications_dict,
             )
-            for log_file in self._db_files
-            if (allowable_log_names is None)
-            or (absolute_path_to_log_name(log_file) in allowable_log_names)
+            for log_file in log_files
         ]
-
-        if len(map_parameters) == 0:
-            logger.warning(
-                "No log files found! This may mean that you need to set your environment, "
-                "or that all of your log files got filtered out on this worker."
-            )
-            return {}
 
         dicts = worker_map(worker, get_scenarios_from_log_file, map_parameters)
 
@@ -281,3 +405,7 @@ def get_scenarios_from_db_file(params: GetScenariosFromDbFileParams) -> Scenario
             )
 
     return scenario_dict
+
+
+_ORIG_WORKER_MAP = worker_map
+_ORIG_GET_SCENARIOS_FROM_LOG_FILE = get_scenarios_from_log_file

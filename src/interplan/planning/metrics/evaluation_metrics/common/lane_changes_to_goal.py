@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, List, Optional, Tuple, Union
 
+from nuplan._fast.config import is_fast_enabled
 from nuplan.common.maps.abstract_map_objects import (
     GraphEdgeMapObject,
     LaneGraphEdgeMapObject,
@@ -57,6 +58,8 @@ class LaneChangesToGoalStatistics(MetricBase):
 
         if not self.initial_number_of_lane_changes_to_goal:
             return 0.2607
+        if self.number_of_lane_changes_to_goal is None:
+            return 0.0
         return max(
             0.0,
             (1.0
@@ -75,23 +78,29 @@ class LaneChangesToGoalStatistics(MetricBase):
         """
 
         # Get the list of lane or lane_connectors associated to expert at each time instance
-        expert_centers = extract_ego_center(
-            scenario.get_ego_state_at_iteration(iteration)
-            for iteration in range(len(history.data))
-        )
+        if is_fast_enabled():
+            expert_centers = [
+                scenario.get_ego_state_at_iteration(iteration)._car_footprint._center
+                for iteration in range(len(history.data))
+            ]
+            ego_centers = [sample.ego_state._car_footprint._center for sample in history.data]
+        else:
+            expert_centers = extract_ego_center(
+                scenario.get_ego_state_at_iteration(iteration)
+                for iteration in range(len(history.data))
+            )
+            ego_centers = extract_ego_center(history.extract_ego_state)
         expert_route = get_route(history.map_api, expert_centers)
         expert_simplified_route = [
             element[0] for element in get_route_simplified(expert_route)
         ]
-        expert_simplified_route_lane_ids = [lane.id for lane in expert_simplified_route]
+        expert_simplified_route_lane_ids = {lane.id for lane in expert_simplified_route}
         expert_simplified_route_roadblock_ids = [
             lane.get_roadblock_id() for lane in expert_simplified_route
         ]
 
         # Get the list of lane or lane_connectors associated to ego at each time instance
-        ego_route: list([NuPlanLane]) = get_route(
-            history.map_api, extract_ego_center(history.extract_ego_state)
-        )
+        ego_route: list([NuPlanLane]) = get_route(history.map_api, ego_centers)
         ego_simplified_route = [
             lane
             for element in get_route_simplified(ego_route)
@@ -112,10 +121,11 @@ class LaneChangesToGoalStatistics(MetricBase):
             ego_simplified_route_roadblock_ids[-1]
             != expert_simplified_route_roadblock_ids[-1]
         ):
+            ego_rb_id_set = set(ego_simplified_route_roadblock_ids)
             for index, id in list(enumerate(expert_simplified_route_roadblock_ids))[
                 ::-1
             ]:
-                if id in ego_simplified_route_roadblock_ids:
+                if id in ego_rb_id_set:
                     # Last_expert_lane in roadblock droven by ego
                     last_expert_lane = expert_simplified_route[index]
                     # Find last ego lane on route
@@ -126,7 +136,7 @@ class LaneChangesToGoalStatistics(MetricBase):
                             last_ego_lane_on_route = ego_simplified_route[index]
                             break
                     else:
-                        AssertionError(
+                        raise AssertionError(
                             "Ego only drove along NuPlanLaneConnectors no calculation of this metric possible"
                         )
                     break
@@ -216,7 +226,7 @@ class LaneChangesToGoalStatistics(MetricBase):
                 elif (
                     adj_lane is not None
                     and adj_lane.id not in lane_changes_for_lanes_in_roadbloack.keys()
-                    and adj_lane.id not in [item[0] for item in queue]
+                    and adj_lane.id not in [item[0].id for item in queue]
                 ):
                     queue.append((adj_lane, lane_changes + 1))
 
@@ -240,6 +250,12 @@ class LaneChangesToGoalStatistics(MetricBase):
                     )
                     for cand in candidate_lanes
                 ]
+                sde = [
+                    cand.left_boundary.discrete_path[0].distance_to(
+                        current_lane.right_boundary.discrete_path[0]
+                    )
+                    for cand in candidate_lanes
+                ]
             else:  # side == "left"
                 fde = [
                     cand.right_boundary.discrete_path[-1].distance_to(
@@ -247,10 +263,22 @@ class LaneChangesToGoalStatistics(MetricBase):
                     )
                     for cand in candidate_lanes
                 ]
+                sde = [
+                    cand.right_boundary.discrete_path[0].distance_to(
+                        current_lane.left_boundary.discrete_path[0]
+                    )
+                    for cand in candidate_lanes
+                ]
             if min(fde) > 0.1:
                 return None
-            else:
-                return candidate_lanes[fde.index(min(fde))]
+            # Deterministic geometric tie-break: prefer candidates that also start adjacent
+            # (parallel connectors share start boundaries, unlike same-incoming Y-splits),
+            # then break remaining ties deterministically by lane ID.
+            best_idx = min(
+                range(len(candidate_lanes)),
+                key=lambda i: (fde[i], sde[i], str(candidate_lanes[i].id)),
+            )
+            return candidate_lanes[best_idx]
 
         def _get_candidates(
             current_lane: LaneGraphEdgeMapObject, side: str
@@ -267,7 +295,13 @@ class LaneChangesToGoalStatistics(MetricBase):
             candidates.extend(
                 [out_edge for p in previous_lanes_of_adjacent for out_edge in p.outgoing_edges]
             )
-            return list(set([c for c in candidates if c.id != current_lane.id]))
+            seen_ids = set()
+            unique_candidates: List[LaneGraphEdgeMapObject] = []
+            for c in candidates:
+                if c.id != current_lane.id and c.id not in seen_ids:
+                    seen_ids.add(c.id)
+                    unique_candidates.append(c)
+            return unique_candidates
 
         # Search for adjacent lanes. An adjacent lane can be obtained
         # 1) by current_lane.adjacent_edges
