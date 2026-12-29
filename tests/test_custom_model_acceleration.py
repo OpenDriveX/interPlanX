@@ -393,6 +393,8 @@ def test_r2_cow_worker_scaling_honors_manual_overrides_and_fork_safety(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Verify conservative CoW worker scaling never overrides manual caps or violates fork safety."""
+    if sys.platform != "linux":
+        pytest.skip("CoW zygote is Linux-only")
     from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
     from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
 
