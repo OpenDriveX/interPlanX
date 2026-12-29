@@ -64,8 +64,12 @@ class IDMAgent(NuPlanIDMAgent):
                 initial_state.metadata,
                 initial_state.tracked_object_type,
             )
-            self._fast_path_start = float(_prebuilt_path._start_progress)
-            self._fast_path_end = float(_prebuilt_path._end_progress)
+            self._fast_path_start = float(
+                getattr(_prebuilt_path, "_start_progress", _prebuilt_path.get_start_progress())
+            )
+            self._fast_path_end = float(
+                getattr(_prebuilt_path, "_end_progress", _prebuilt_path.get_end_progress())
+            )
             self._requires_state_update = True
             self._fast_state_exact = None
             self._full_agent_state = None
